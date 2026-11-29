@@ -176,6 +176,13 @@ impl Default for Sim {
     }
 }
 
+/// How far a folder's file dots actually reach from its centre, from its (padded) layout radius,
+/// `FILE_SPACING * sqrt(files + 0.5) + 3`: its outermost file sits at `FILE_SPACING * sqrt(files - 1)`.
+fn dots_extent(radius: f32) -> f32 {
+    let files = ((radius - 3.0) / FILE_SPACING).powi(2) - 0.5;
+    FILE_SPACING * (files - 1.0).max(0.0).sqrt() + FILE_SIZE * 0.5 + 1.0
+}
+
 fn root_dir() -> Dir {
     Dir { parent: 0, children: Vec::new(), files: Vec::new(), pos: [0.0; 2], target: [0.0; 2], weight: 0, radius: 4.0, sector: (0.0, std::f32::consts::TAU), z: 0.0, tz: 0.0, axis: [0.0; 3], reach: 4.0 }
 }
@@ -491,8 +498,9 @@ impl Sim {
             if radii.len() > 24 {
                 radii.sort_by(f32::total_cmp);
                 let r = radii[radii.len() / 2];
-                let spacing = 2.0 * r + 2.0;
-                let inner = self.dirs[d].radius + r + 14.0;
+                let r = dots_extent(r);
+                let spacing = 2.0 * r + 1.5;
+                let inner = self.dirs[d].radius + r + 8.0;
                 let wide = CROWD_FAN;
                 let outer = (inner * inner + 2.0 * radii.len() as f32 * spacing * 0.85 * spacing / wide).sqrt();
                 reach = reach.max(outer + r);
@@ -529,9 +537,11 @@ impl Sim {
             let cap = radii.get(radii.len() / 2).map_or(0.0, |m| m * 1.5 + 2.0);
             let small_r = radii.iter().copied().filter(|&r| r <= cap).fold(0.0f32, f32::max);
             let smalls = radii.iter().filter(|&&r| r <= cap).count();
-            let spacing = 2.0 * small_r + 2.0;
+            // (spaced by the dots they show, not their padded radius: a crowd packs close)
+            let small_r = dots_extent(small_r);
+            let spacing = 2.0 * small_r + 1.5;
             let row_gap = 0.85 * spacing;
-            let inner = parent_radius + small_r + 14.0;
+            let inner = parent_radius + small_r + 8.0;
             let holds = |j: usize| ((width * (inner + j as f32 * row_gap) / spacing) as usize).max(1);
             let canopy = smalls > 1 && smalls > holds(0);
             let mut row_sizes: Vec<usize> = Vec::new();
