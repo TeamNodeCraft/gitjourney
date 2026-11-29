@@ -193,12 +193,15 @@
       background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
     #log-toggle svg { width: 10px; height: 10px; fill: currentColor; transition: transform .2s ease; }
     #log-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
-    #play-log { position: absolute; right: 10px; top: 42px; bottom: 10px; z-index: 1; width: min(330px, 60%); overflow: hidden;
+    #play-log { position: absolute; right: 10px; top: 42px; bottom: 10px; z-index: 1; width: min(330px, 60%);
       border: 1px solid rgb(255 255 255 / .1); border-radius: 10px; background: rgb(14 16 24 / .45);
       -webkit-backdrop-filter: blur(14px) saturate(1.3); backdrop-filter: blur(14px) saturate(1.3);
-      -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
+      overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgb(255 255 255 / .25) transparent;
+      -webkit-mask-image: linear-gradient(#000 88%, transparent); mask-image: linear-gradient(#000 88%, transparent); }
+    #play-log.at-end { -webkit-mask-image: none; mask-image: none; }
     #play-log ol { list-style: none; margin: 0; padding: 6px 0; }
-    #play-log li { overflow: hidden; }
+    #play-log li { overflow: hidden; transition: opacity .2s; }
+    #play-log li.ahead { opacity: .35; }
     #play-log li.in { animation: log-in .45s cubic-bezier(.2, .8, .2, 1) both; }
     @keyframes log-in { from { max-height: 0; opacity: 0; transform: translateY(-8px); } to { max-height: 64px; opacity: 1; transform: none; } }
     #play-log a { display: grid; grid-template-columns: 8px 1fr auto; gap: 2px 8px; align-items: baseline; padding: 5px 12px; color: #dfe2ea; text-decoration: none; font-size: 12px; line-height: 1.35; }

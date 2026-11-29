@@ -876,16 +876,20 @@ function initView3d() {
 // A blurred panel over the picture listing the commits as the playhead passes them, newest on
 // top: each new one slides in and pushes the rest down. A jump redraws it at once. Opened and
 // closed with the triangle; the choice is remembered on this device.
-const LOG_KEEP = 40;   // entries kept in the panel
+const LOG_KEEP = 200;  // entries kept in the panel (it scrolls)
 const LOG_BURST = 6;   // at most this many slide in per frame (fast playback): the rest just appear
 let logOpen = true;
 try { logOpen = localStorage.getItem('gitjourney-log') !== '0'; } catch {}
 let logNext = 0;       // fedLog index of the next commit to show
 let logAt = -Infinity; // the playhead when the log was last synced
+// scrolling the log scrubs the history: paused at the commit at the top of the panel (newer ones
+// dimmed) until play or the timeline moves the playhead, when the log is redrawn from there
+let logHeld = false, logHeldAt = 0, logTouched = 0;
 
 function resetLog() {
   logNext = 0;
   logAt = -Infinity;
+  logHeld = false;
   const ol = document.querySelector('#play-log ol');
   if (ol) ol.textContent = '';
 }
@@ -897,6 +901,15 @@ function initLog() {
     $('#play-log').hidden = !logOpen;
     if (logOpen) { logAt = -Infinity; syncLog(); }
   };
+  // (the fade at the bottom goes once you've scrolled to the end)
+  const log = $('#play-log');
+  // (only scrolling the user does moves the playhead, not the page's own adjustments)
+  const touched = () => { logTouched = performance.now(); };
+  for (const e of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) log.addEventListener(e, touched, { passive: true });
+  log.addEventListener('scroll', () => {
+    log.classList.toggle('at-end', log.scrollTop + log.clientHeight >= log.scrollHeight - 2);
+    if (performance.now() - logTouched < 1200) scrubFromLog();
+  }, { passive: true });
   t.addEventListener('click', () => {
     logOpen = !logOpen;
     try { localStorage.setItem('gitjourney-log', logOpen ? '1' : '0'); } catch {}
@@ -909,7 +922,8 @@ const fmtLogTime = (ts) => new Date(ts * 1000).toLocaleString(undefined, planSpa
   ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }
   : { year: 'numeric', month: 'short', day: 'numeric' });
 
-function logEntry(c, animate) {
+function logEntry(i, animate) {
+  const c = fedLog[i];
   const li = document.createElement('li');
   if (animate) li.className = 'in';
   const a = document.createElement('a');
@@ -924,6 +938,7 @@ function logEntry(c, animate) {
   what.title = c.msg;
   a.append(dot, who, when, what);
   li.append(a);
+  li.dataset.i = String(i);
   return li;
 }
 
@@ -934,18 +949,49 @@ function passedCount(at) {
   return lo;
 }
 
+/** The commit at the top of the panel becomes the playhead (paused). */
+function scrubFromLog() {
+  const box = $('#play-log');
+  const items = box.querySelectorAll('li');
+  if (!items.length || !player || !started) return;
+  const top = box.getBoundingClientRect().top + 4;
+  let li = items[0];
+  if (box.scrollTop > 2) for (const it of items) { if (it.getBoundingClientRect().bottom > top) { li = it; break; } }
+  const i = +li.dataset.i;
+  if (!(i >= 0)) return;
+  if (player.playing()) setUserPlaying(false);
+  logHeld = true;
+  logHeldAt = fedLog[i].ts;
+  seekTo(fedLog[i].ts, true);
+  for (const it of items) it.classList.toggle('ahead', +it.dataset.i > i);
+}
+
 function syncLog() {
   if (!logOpen || !player || !started) return;
-  const ol = document.querySelector('#play-log ol');
+  if (logHeld) {
+    // (play, the timeline or the arrow keys move the playhead away: the log follows again)
+    const moved = scrub.pending == null && Math.abs(player.time() - Math.min(Math.max(logHeldAt, range.t0 - 1), range.t1)) > 1;
+    if (!player.playing() && !scrub.down && !moved) return;
+    logHeld = false;
+    logNext = Infinity; // (redraw from the playhead)
+  }
+  const box = $('#play-log');
+  const ol = box.querySelector('ol');
   const at = player.time();
   const upTo = passedCount(at);
   if (at < logAt || upTo < logNext || upTo - logNext > LOG_KEEP * 4) {
-    // a jump: the last few commits before the playhead, at once
-    ol.textContent = '';
-    for (let i = Math.max(0, upTo - LOG_KEEP); i < upTo; i++) ol.prepend(logEntry(fedLog[i], false));
+    // a jump: the last commits before the playhead, at once, from the top
+    const frag = document.createDocumentFragment();
+    for (let i = upTo - 1; i >= Math.max(0, upTo - LOG_KEEP); i--) frag.append(logEntry(i, false));
+    ol.replaceChildren(frag);
+    box.scrollTop = 0;
   } else if (upTo > logNext) {
-    for (let i = logNext; i < upTo; i++) ol.prepend(logEntry(fedLog[i], upTo - i <= LOG_BURST));
+    // (scrolled down to read: new ones go in above without moving what you're reading)
+    const reading = box.scrollTop > 2;
+    const before = box.scrollHeight;
+    for (let i = logNext; i < upTo; i++) ol.prepend(logEntry(i, !reading && upTo - i <= LOG_BURST));
     while (ol.children.length > LOG_KEEP) ol.lastElementChild.remove();
+    if (reading) box.scrollTop += box.scrollHeight - before;
   }
   logNext = upTo;
   logAt = at;
