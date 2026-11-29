@@ -338,9 +338,23 @@
     form.repo.compact button { font-size: 14px; padding: 0 16px; border-radius: 8px; }
     /* always at the top right: sponsor, and the project on GitHub */
     .corner { position: fixed; top: 9px; right: 16px; z-index: 60; display: flex; align-items: center; gap: 8px; }
-    .corner a { display: inline-flex; align-items: center; gap: 6px; height: 36px; border-radius: 18px; border: 1px solid var(--line);
+    .corner a, .corner button { font: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; height: 36px; border-radius: 18px; border: 1px solid var(--line);
       background: color-mix(in srgb, var(--panel) 90%, transparent); color: var(--fg); text-decoration: none; font-size: 13px; font-weight: 600; }
-    .corner a:hover { border-color: var(--accent); text-decoration: none; }
+    .corner a:hover, .corner button:hover { border-color: var(--accent); text-decoration: none; }
+    /* the Support note */
+    #support { max-width: min(520px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--fg);
+      box-shadow: 0 20px 60px rgb(0 0 0 / .45); }
+    #support::backdrop { background: rgb(5 6 10 / .55); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
+    #support .support-body { padding: 26px 28px 22px; }
+    #support h2 { margin: 0 0 14px; font-size: 20px; display: flex; align-items: center; gap: 8px; }
+    #support h2 svg { color: #E75D4A; }
+    #support p { margin: 0 0 12px; line-height: 1.55; font-size: 15px; }
+    #support .support-link { display: inline-flex; align-items: center; gap: 8px; margin: 4px 0 16px; padding: 9px 16px; border-radius: 10px;
+      background: #E75D4A; color: #fff; font-weight: 600; text-decoration: none; }
+    #support .support-link:hover { filter: brightness(1.08); }
+    #support .muted { color: var(--muted); font-size: 14px; }
+    #support .support-close { display: flex; justify-content: flex-end; margin-top: 6px; }
+    #support .support-close button { font: inherit; font-size: 14px; padding: 7px 16px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--fg); cursor: pointer; }
     .corner .donate { padding: 0 14px 0 11px; }
     .corner .donate svg { color: #E75D4A; }
     .corner .gh { width: 36px; justify-content: center; }
@@ -412,14 +426,24 @@
 </div>
 <!-- always at the top right. (The links: change them here.) -->
 <div class="corner">
-  <a class="donate" href="https://github.com/sponsors/alexmitchellmus" target="_blank" rel="noopener" title="Support gitJourney">
+  <button type="button" class="donate" id="support-open" aria-haspopup="dialog" title="Support">
     <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 14.25.345 6.7a4.2 4.2 0 0 1 0-6.04 4.36 4.36 0 0 1 6.12 0L8 2.17 9.535.66a4.36 4.36 0 0 1 6.12 0 4.2 4.2 0 0 1 0 6.04Z" transform="translate(0 .8) scale(1 .95)"/></svg>
-    <span>Sponsor</span>
-  </a>
+    <span>Support</span>
+  </button>
   <a class="gh" href="https://github.com/TeamNodeCraft/gitjourney" target="_blank" rel="noopener" aria-label="View gitJourney on GitHub" title="View gitJourney on GitHub">
     <svg width="20" height="20" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>
   </a>
 </div>
+<dialog id="support" aria-labelledby="support-title">
+  <div class="support-body">
+    <h2 id="support-title"><svg width="18" height="18" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 14.25.345 6.7a4.2 4.2 0 0 1 0-6.04 4.36 4.36 0 0 1 6.12 0L8 2.17 9.535.66a4.36 4.36 0 0 1 6.12 0 4.2 4.2 0 0 1 0 6.04Z" transform="translate(0 .8) scale(1 .95)"/></svg>Why gitJourney exists</h2>
+    <p>I made gitJourney so anyone can open a git repository and see its story: who built what, and how it grew. There is so much remarkable progress happening right now, across so many amazing projects, and I wanted a simple way to watch it unfold.</p>
+    <p>If it has been useful to you and you would like to give something back, one thing would really help. My partner, Amanda, is going through treatment for advanced breast cancer, and the costs are significant. Her fundraiser is here:</p>
+    <a class="support-link" href="https://www.mycause.com.au/page/406793/one-half-marathon-3-months-of-treatment" target="_blank" rel="noopener">Amanda’s fundraiser ↗</a>
+    <p class="muted">There is no expectation at all. gitJourney is free, and always will be: use it as much as you like, and share it with anyone who might enjoy it. Thank you for being here, and I hope you have a fantastic day.</p>
+    <div class="support-close"><button type="button" id="support-close" autofocus>Close</button></div>
+  </div>
+</dialog>
 <main>
   <header class="hero">
     <h1><picture>
