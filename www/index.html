@@ -255,6 +255,8 @@
     @keyframes date-out-down { from { opacity: 1; } to { transform: translateY(65%); opacity: 0; } }
     @keyframes date-out-up { from { opacity: 1; } to { transform: translateY(-65%); opacity: 0; } }
     @media (prefers-reduced-motion: reduce) { .date-val.in, .date-val.out { animation: none; } .date-val.out { display: none; } }
+    /* (a loading message's second line: its requests, and that it is saved) */
+    #play-loader-msg, #play-loading { white-space: pre-line; }
     #play-loading { position: absolute; left: 14px; top: 40px; color: #cfd3dc; font-size: 12px; background: rgb(0 0 0 / .5); padding: 3px 8px; border-radius: 6px; pointer-events: none; }
     /* the commit log: a blurred visor over the picture's right side */
     .stage-tools { position: absolute; right: 10px; top: 10px; left: 150px; z-index: 2; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; pointer-events: none; }

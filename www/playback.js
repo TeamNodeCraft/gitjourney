@@ -941,7 +941,7 @@ async function load() {
     if (map) for (let i = 0; i + 1 < map.chain.length; i++) found(map.chain[i + 1], map.chain[i]);
     else {
       const f = deps.fmt.format;
-      const say = (n) => showLoading(`Mapping the history… ${f(Math.min(n * STEP * 100, about))} of about ${f(about)} commits · about ${f(estimate(about))} requests in all, ${f(spent)} so far · saved in this browser, so it downloads once`);
+      const say = (n) => showLoading(`Mapping the history… ${f(Math.min(n * STEP * 100, about))} of about ${f(about)} commits\nabout ${f(estimate(about))} requests in all, ${f(spent)} so far · saved in this browser, so it downloads once`);
       say(1);
       map = await mapHistory(my, say, listing.head, found);
     }
