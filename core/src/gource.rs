@@ -48,7 +48,9 @@ pub const DISC: f32 = 0.0;
 pub const LINE: f32 = 1.0;
 
 /// world units between neighbouring files on a directory's spiral
-const FILE_SPACING: f32 = 4.2;
+const FILE_SPACING: f32 = 4.8;
+/// a folder's node: the dot at its centre where its branch lines meet
+const NODE_SIZE: f32 = 2.8;
 const FILE_SIZE: f32 = 4.6;
 const AUTHOR_SIZE: f32 = 11.0;
 /// real seconds an author stays after their last touch, then fades
@@ -197,8 +199,9 @@ fn author_color(name: &str) -> [f32; 3] {
 }
 
 /// the n-th position on a sunflower spiral around (0, 0)
+/// (the first sits on the folder's centre, where its branch line ends)
 fn spiral(n: usize) -> [f32; 2] {
-    let r = FILE_SPACING * ((n as f32) + 0.5).sqrt();
+    let r = FILE_SPACING * (n as f32).sqrt();
     let a = n as f32 * 2.399_963; // the golden angle
     [r * a.cos(), r * a.sin()]
 }
@@ -625,6 +628,12 @@ impl Sim {
             out.push(Instance { a: p.pos, b: d.pos, width: 1.1, shape: LINE, color: [0.55, 0.62, 0.75, 0.35] });
             let _ = i;
         }
+        // each folder's node, where its lines meet (under its files: a folder's first file covers it)
+        for d in &self.dirs {
+            if d.weight > 0 {
+                out.push(Instance { a: d.pos, b: d.pos, width: NODE_SIZE, shape: DISC, color: [0.55, 0.62, 0.75, 0.8] });
+            }
+        }
         for f in &self.files {
             if f.fade <= 0.0 {
                 continue;
@@ -815,11 +824,13 @@ mod tests {
         let d = ((a.pos[0] + b.pos[0]).powi(2) + (a.pos[1] + b.pos[1]).powi(2)).sqrt();
         assert!(d < 1e-3, "{:?} {:?}", a.pos, b.pos);
         assert!(a.pos[0].hypot(a.pos[1]) > 15.0);
-        // spiral slots never coincide
+        // the first file sits on the folder's centre (its line's end); the slots never overlap
+        assert_eq!(spiral(0), [0.0, 0.0]);
         let pts: Vec<[f32; 2]> = (0..50).map(spiral).collect();
         for i in 0..pts.len() {
             for j in 0..i {
-                assert!((pts[i][0] - pts[j][0]).hypot(pts[i][1] - pts[j][1]) > 1.5);
+                let d = (pts[i][0] - pts[j][0]).hypot(pts[i][1] - pts[j][1]);
+                assert!(d >= FILE_SIZE * 0.9, "slots {i} and {j} are {d} apart");
             }
         }
     }
@@ -838,7 +849,7 @@ mod tests {
         // a deleted file fades out
         s.seek(3000.0);
         s.draw(&mut out);
-        let files = out.iter().filter(|i| i.shape == DISC && i.width < AUTHOR_SIZE).count();
+        let files = out.iter().filter(|i| i.shape == DISC && i.width >= FILE_SIZE && i.width < AUTHOR_SIZE).count();
         assert_eq!(files, 3);
     }
 
