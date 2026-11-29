@@ -1,0 +1,11 @@
+[package]
+name = "webapp-web"
+version = "0.1.0"
+edition = "2021"
+
+# The thin wasm layer: plain `extern "C"` exports over webapp-core, no wasm-bindgen.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+webapp-core = { path = "../core" }

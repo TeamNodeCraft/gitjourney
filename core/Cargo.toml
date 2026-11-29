@@ -1,0 +1,7 @@
+[package]
+name = "webapp-core"
+version = "0.1.0"
+edition = "2021"
+
+# The processing itself: plain Rust, no web dependencies.
+# Iterate on it natively with relax (`relax run webapp-core`, `relax test --live webapp-core`).
