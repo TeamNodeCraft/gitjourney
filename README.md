@@ -5,7 +5,8 @@ Static web pages whose processing is Rust compiled to WebAssembly, run in the br
 - `www/index.html`: **GitHub tracker.** Enter a public repo, and the page fetches its stats from the
   GitHub API (3 requests, no sign-in), builds the timeline in wasm (`core/src/timeline.rs`) and
   draws it: commits per week with a 4-week average, lines added and removed, releases, and the
-  top authors' activity lanes.
+  top authors' activity lanes. Underneath, a leaderboard ranks authors by commits for a week, a
+  month or all time (ranked in wasm: `timeline::leaderboard`). Click the timeline to pick a week.
 - `www/filter.html`: image filter demo. Nothing is uploaded.
 
 ### How long it takes

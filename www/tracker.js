@@ -8,6 +8,10 @@ const LANES = 12; // contributor rows drawn
 // the wasm result's layout (Timeline::encode)
 const HEADER = 8, WEEK_FIELDS = 6, CONTRIB_FIELDS = 6;
 const WEEK_S = 7 * 86400;
+const ENTRY_FIELDS = 5; // a leaderboard entry (timeline::encode_board)
+const BOARD_TOP = 25; // rows shown before "Show all"
+// the leaderboard's period: mode, and the week / month index per mode
+const board = { mode: 'week', week: 0, month: 0, showAll: false };
 
 let wasm = null;
 let model = null; // the shown repo: { repo, weeksTs, tl, packed, contribs, releases, hasChurn, timing }
@@ -191,10 +195,16 @@ async function track(input) {
         cells: packed.W * packed.C,
       },
     };
+    model.months = monthsOf(weeksTs);
+    const latest = tl.lastActive ?? Math.max(weeksTs.length - 1, 0);
+    board.week = latest;
+    board.month = Math.max(0, model.months.findIndex((m) => latest >= m.from && latest < m.to));
+    board.showAll = false;
     leave();
     showSummary();
     $('#result').hidden = false;
     document.body.classList.add('loaded');
+    renderBoard();
     draw();
     setStatus(contribs.length ? '' : 'No commit stats for this repo yet (empty, or GitHub has not computed them).');
   } catch (e) {
@@ -239,6 +249,113 @@ function showSummary() {
     $('#r-stats').append(d);
   }
   $('#lg-churn').hidden = !model.hasChurn;
+}
+
+// ------------------------------------------------------------ leaderboard
+
+/** Calendar months (UTC) as week ranges: a week belongs to the month it starts in. */
+function monthsOf(weeksTs) {
+  const months = [];
+  weeksTs.forEach((ts, i) => {
+    const d = new Date(ts * 1000);
+    const key = d.getUTCFullYear() * 12 + d.getUTCMonth();
+    const last = months[months.length - 1];
+    if (last && last.key === key) last.to = i + 1;
+    else months.push({ key, from: i, to: i + 1, label: d.toLocaleDateString(undefined, { year: 'numeric', month: 'long', timeZone: 'UTC' }) });
+  });
+  return months;
+}
+
+/** The selected period: weeks from..to and its label. */
+function period() {
+  const W = model.weeksTs.length;
+  if (board.mode === 'week' && W) {
+    const i = Math.min(board.week, W - 1);
+    return { from: i, to: i + 1, label: `Week of ${dateStr(model.weeksTs[i])}`, at: i, count: W };
+  }
+  if (board.mode === 'month' && model.months.length) {
+    const i = Math.min(board.month, model.months.length - 1);
+    const m = model.months[i];
+    return { from: m.from, to: m.to, label: m.label, at: i, count: model.months.length };
+  }
+  const first = model.tl.firstActive, last = model.tl.lastActive;
+  const label = first == null ? 'All time' : `All time · ${dateStr(model.weeksTs[first], { year: 'numeric', month: 'short' })} – ${dateStr(model.weeksTs[last], { year: 'numeric', month: 'short' })}`;
+  return { from: 0, to: W, label, at: 0, count: 1 };
+}
+
+function renderBoard() {
+  if (!model) return;
+  const p = period();
+  for (const b of document.querySelectorAll('.seg button')) b.setAttribute('aria-selected', String(b.dataset.mode === board.mode));
+  $('#period-label').textContent = p.label;
+  $('#prev').disabled = p.at <= 0;
+  $('#next').disabled = p.at >= p.count - 1;
+
+  const t = performance.now();
+  const len = wasm.leaderboard_build(p.from, p.to);
+  const ms = performance.now() - t;
+  const out = len > 0 ? new Float64Array(wasm.memory.buffer, wasm.leaderboard_ptr(), len).slice() : new Float64Array(0);
+  const rows = [];
+  for (let o = 0; o < out.length; o += ENTRY_FIELDS) {
+    rows.push({ index: out[o], commits: out[o + 1], additions: out[o + 2], deletions: out[o + 3], weeks: out[o + 4] });
+  }
+  const total = rows.reduce((s, r) => s + r.commits, 0);
+  const top = rows[0]?.commits || 1;
+  const shown = board.showAll ? rows : rows.slice(0, BOARD_TOP);
+  const periodWeeks = p.to - p.from;
+
+  const body = $('#board-body');
+  body.innerHTML = '';
+  $('table.board').classList.toggle('no-churn', !model.hasChurn);
+  if (!rows.length) {
+    const tr = document.createElement('tr');
+    tr.className = 'board-empty';
+    tr.innerHTML = '<td colspan="6"></td>';
+    tr.firstChild.textContent = board.mode === 'week' ? 'No commits this week.' : 'No commits in this period.';
+    body.append(tr);
+  }
+  let rank = 0, prev = -1;
+  rows.forEach((r, i) => {
+    // (equal commits share a rank: 1, 2, 2, 4)
+    if (r.commits !== prev) { rank = i + 1; prev = r.commits; }
+    r.rank = rank;
+  });
+  for (const r of shown) {
+    const author = model.contribs[r.index].author;
+    const tr = document.createElement('tr');
+    if (r.rank <= 3) tr.className = 'top';
+    tr.innerHTML = `<td class="rank"></td><td><div class="who"><img alt="" loading="lazy"><a target="_blank" rel="noopener"></a></div></td>
+      <td class="num"></td><td class="share"><div class="bar"><span></span><em></em></div></td>
+      <td class="num churn"><span class="add"></span> <span class="del"></span></td><td class="num weeks"></td>`;
+    const td = tr.children;
+    td[0].textContent = r.rank;
+    const img = td[1].querySelector('img'), a = td[1].querySelector('a');
+    if (author?.avatar_url) img.src = author.avatar_url + (author.avatar_url.includes('?') ? '&' : '?') + 's=48';
+    else img.remove();
+    a.textContent = author?.login ?? 'unknown';
+    if (author?.html_url) a.href = author.html_url; else a.removeAttribute('href');
+    td[2].textContent = fmt.format(r.commits);
+    td[3].querySelector('span').style.width = `${Math.max(2, (r.commits / top) * 70)}%`;
+    const share = (r.commits / total) * 100;
+    td[3].querySelector('em').textContent = share < 0.1 ? '<0.1%' : `${share.toFixed(share < 10 ? 1 : 0)}%`;
+    td[3].querySelector('em').style.fontStyle = 'normal';
+    if (model.hasChurn) {
+      td[4].querySelector('.add').textContent = '+' + compact.format(r.additions);
+      td[4].querySelector('.del').textContent = '−' + compact.format(r.deletions);
+    }
+    td[5].textContent = periodWeeks > 1 ? `${fmt.format(r.weeks)} / ${fmt.format(periodWeeks)}` : r.weeks ? '✓' : '';
+    body.append(tr);
+  }
+  const more = $('#board-more');
+  more.hidden = rows.length <= BOARD_TOP;
+  more.textContent = board.showAll ? `Show top ${BOARD_TOP}` : `Show all ${fmt.format(rows.length)}`;
+  $('#board-timing').textContent = `${fmt.format(rows.length)} author${rows.length === 1 ? '' : 's'}, ${fmt.format(total)} commits · ranked in ${ms < 0.1 ? 'under 0.1' : ms < 10 ? ms.toFixed(1) : ms.toFixed(0)} ms (wasm)`;
+}
+
+function setBoard(change) {
+  Object.assign(board, change);
+  renderBoard();
+  draw();
 }
 
 // ------------------------------------------------------------ drawing
@@ -293,6 +410,13 @@ function draw() {
   const bw = Math.max(1, step > 3 ? step - 1 : step);
   ctx.font = '11px system-ui, sans-serif';
   ctx.textBaseline = 'middle';
+
+  // the leaderboard's period, shaded behind everything
+  if (board.mode !== 'all' && model.months) {
+    const p = period();
+    ctx.fillStyle = withAlpha(c.accent, 0.12);
+    ctx.fillRect(x(p.from), yCom, Math.max(x(p.to) - x(p.from), 2), yAx - yCom);
+  }
 
   // commits per week: grid, bars, 4-week average
   const top = niceMax(tl.maxCommits);
@@ -491,6 +615,26 @@ $('#repo').addEventListener('input', () => { $('#go').disabled = loading || !was
 for (const b of document.querySelectorAll('.examples button')) b.addEventListener('click', () => track(b.dataset.repo));
 $('#canvas').addEventListener('mousemove', hover);
 $('#canvas').addEventListener('mouseleave', leave);
+// a click on the timeline picks that week (or its month) for the leaderboard
+$('#canvas').addEventListener('click', (e) => {
+  if (!model || !layout) return;
+  const rect = $('#canvas').getBoundingClientRect();
+  const i = Math.floor((e.clientX - rect.left - layout.L) / layout.step);
+  if (i < 0 || i >= layout.W) return;
+  const month = Math.max(0, model.months.findIndex((m) => i >= m.from && i < m.to));
+  setBoard({ mode: board.mode === 'all' ? 'week' : board.mode, week: i, month, showAll: false });
+});
+for (const b of document.querySelectorAll('.seg button')) {
+  b.addEventListener('click', () => setBoard({ mode: b.dataset.mode, showAll: false }));
+}
+const stepPeriod = (d) => {
+  if (!model) return;
+  if (board.mode === 'week') setBoard({ week: Math.max(0, Math.min(model.weeksTs.length - 1, board.week + d)), showAll: false });
+  else if (board.mode === 'month') setBoard({ month: Math.max(0, Math.min(model.months.length - 1, board.month + d)), showAll: false });
+};
+$('#prev').addEventListener('click', () => stepPeriod(-1));
+$('#next').addEventListener('click', () => stepPeriod(1));
+$('#board-more').addEventListener('click', () => { board.showAll = !board.showAll; renderBoard(); });
 let resizeFrame = 0;
 new ResizeObserver(() => { cancelAnimationFrame(resizeFrame); resizeFrame = requestAnimationFrame(draw); }).observe($('#chart'));
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);

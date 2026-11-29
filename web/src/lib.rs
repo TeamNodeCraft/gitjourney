@@ -56,9 +56,41 @@ pub unsafe extern "C" fn process(ptr: *mut u8, len: usize, code: u32, amount: i3
     0
 }
 
+/// The last timeline_build's input, kept for leaderboard_build.
+struct Stats {
+    data: Vec<u32>,
+    weeks: usize,
+    contribs: usize,
+}
+
 thread_local! {
     /// the last timeline_build's result, read through timeline_ptr until the next build
     static TIMELINE: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    static STATS: RefCell<Stats> = const { RefCell::new(Stats { data: Vec::new(), weeks: 0, contribs: 0 }) };
+    /// the last leaderboard_build's result, read through leaderboard_ptr
+    static BOARD: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Ranks the contributors over weeks `from..to` of the stats the last timeline_build was given.
+/// Returns the number of f64s at `leaderboard_ptr()` (5 per entry: index, commits, additions,
+/// deletions, active weeks; most commits first), or -1 before any timeline_build.
+#[no_mangle]
+pub extern "C" fn leaderboard_build(from: usize, to: usize) -> i32 {
+    STATS.with(|s| {
+        let s = s.borrow();
+        let Some(board) = timeline::leaderboard(s.weeks, s.contribs, &s.data, from, to) else { return -1 };
+        BOARD.with(|out| {
+            let mut out = out.borrow_mut();
+            timeline::encode_board(&board, &mut out);
+            out.len() as i32
+        })
+    })
+}
+
+/// Where the last leaderboard_build's f64s are.
+#[no_mangle]
+pub extern "C" fn leaderboard_ptr() -> *const f64 {
+    BOARD.with(|out| out.borrow().as_ptr())
 }
 
 /// Builds the timeline from `len` packed u32s (`n_contrib` contributors x `n_weeks` weeks x
@@ -71,6 +103,12 @@ thread_local! {
 pub unsafe extern "C" fn timeline_build(ptr: *const u32, len: usize, n_weeks: usize, n_contrib: usize) -> i32 {
     let data = if len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
     let Some(t) = timeline::build(n_weeks, n_contrib, data) else { return -1 };
+    STATS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.data.clear();
+        s.data.extend_from_slice(data);
+        (s.weeks, s.contribs) = (n_weeks, n_contrib);
+    });
     TIMELINE.with(|out| {
         let mut out = out.borrow_mut();
         t.encode(&mut out);

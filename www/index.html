@@ -67,6 +67,39 @@
 
     #timing { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 10px; }
     #timing b { color: var(--fg); font-weight: 600; }
+    #chart canvas { cursor: pointer; }
+
+    .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+    .seg button { font: inherit; font-size: 13px; padding: 4px 12px; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
+    .seg button + button { border-left: 1px solid var(--line); }
+    .seg button[aria-selected="true"] { background: var(--accent); color: #fff; }
+    .period { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; flex-wrap: wrap; }
+    .period button { font: inherit; font-size: 16px; line-height: 1; width: 28px; height: 28px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer; }
+    .period button:disabled { opacity: .35; cursor: default; }
+    #period-label { font-weight: 600; min-width: 11em; text-align: center; }
+    .period .hint { font-size: 12px; margin-left: auto; }
+    table.board { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    table.board th { font-size: 12px; font-weight: 500; color: var(--muted); text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+    table.board td { padding: 6px 8px; border-bottom: 1px solid var(--grid); vertical-align: middle; }
+    table.board .num { text-align: right; white-space: nowrap; }
+    table.board .rank { width: 2.5em; color: var(--muted); text-align: right; }
+    table.board tr.top td.rank { color: var(--release); font-weight: 700; }
+    .who { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .who img { width: 24px; height: 24px; border-radius: 50%; flex: none; background: var(--grid); }
+    .who a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    td.share { width: 28%; }
+    .bar { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+    .bar span { display: block; height: 8px; border-radius: 4px; background: var(--accent); min-width: 2px; }
+    table.board.no-churn .churn { display: none; }
+    .add { color: var(--add); } .del { color: var(--del); }
+    .board-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 10px; font-size: 12.5px; color: var(--muted); }
+    .board-foot button { font: inherit; font-size: 13px; padding: 4px 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer; }
+    .board-empty td { text-align: center; color: var(--muted); padding: 24px 8px; }
+    @media (max-width: 640px) {
+      table.board .share, table.board .churn, table.board .weeks { display: none; }
+      .period .hint { display: none; }
+    }
+
     footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 24px; }
     [hidden] { display: none !important; }
     @media (max-width: 560px) {
@@ -113,6 +146,31 @@
       </div>
       <div id="chart"><canvas id="canvas"></canvas><div id="cursor"></div><div id="tip"></div></div>
       <div id="timing"></div>
+    </div>
+
+    <div class="panel" id="board-panel">
+      <div class="chart-head">
+        <h3>Leaderboard</h3>
+        <div class="seg" role="tablist" aria-label="Leaderboard period">
+          <button type="button" role="tab" data-mode="week">Week</button>
+          <button type="button" role="tab" data-mode="month">Month</button>
+          <button type="button" role="tab" data-mode="all">All time</button>
+        </div>
+      </div>
+      <div class="period">
+        <button type="button" id="prev" aria-label="Previous period">‹</button>
+        <span id="period-label"></span>
+        <button type="button" id="next" aria-label="Next period">›</button>
+        <span class="muted hint">Click the timeline to pick a week</span>
+      </div>
+      <table class="board">
+        <thead><tr>
+          <th class="rank">#</th><th>Author</th><th class="num">Commits</th><th class="share">Share</th>
+          <th class="num churn">Lines</th><th class="num weeks">Active weeks</th>
+        </tr></thead>
+        <tbody id="board-body"></tbody>
+      </table>
+      <div class="board-foot"><button type="button" id="board-more" hidden></button><span id="board-timing"></span></div>
     </div>
   </section>
 

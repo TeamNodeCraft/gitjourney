@@ -133,9 +133,98 @@ impl Timeline {
     }
 }
 
+/// One contributor's row of a leaderboard: their totals over the period.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Entry {
+    /// position in the input
+    pub index: u32,
+    pub commits: u64,
+    pub additions: u64,
+    pub deletions: u64,
+    /// weeks of the period with at least one commit
+    pub weeks: u32,
+}
+
+/// f64s per encoded Entry: `[index, commits, additions, deletions, weeks]`.
+pub const ENTRY_FIELDS: usize = 5;
+
+/// The contributors with commits in weeks `from..to` (clamped to the data), most commits first;
+/// ties go to more lines changed, then input order. None when `data` is not
+/// `n_weeks * n_contrib * FIELDS` long.
+pub fn leaderboard(n_weeks: usize, n_contrib: usize, data: &[u32], from: usize, to: usize) -> Option<Vec<Entry>> {
+    if Some(data.len()) != n_weeks.checked_mul(n_contrib).and_then(|n| n.checked_mul(FIELDS)) {
+        return None;
+    }
+    let to = to.min(n_weeks);
+    let mut board = Vec::new();
+    if from >= to {
+        return Some(board);
+    }
+    for c in 0..n_contrib {
+        let row = &data[(c * n_weeks + from) * FIELDS..(c * n_weeks + to) * FIELDS];
+        let mut e = Entry { index: c as u32, ..Default::default() };
+        for f in row.chunks_exact(FIELDS) {
+            if f[0] > 0 {
+                e.weeks += 1;
+            }
+            e.commits += f[0] as u64;
+            e.additions += f[1] as u64;
+            e.deletions += f[2] as u64;
+        }
+        if e.commits > 0 {
+            board.push(e);
+        }
+    }
+    board.sort_by(|a, b| {
+        b.commits.cmp(&a.commits).then((b.additions + b.deletions).cmp(&(a.additions + a.deletions))).then(a.index.cmp(&b.index))
+    });
+    Some(board)
+}
+
+/// Appends the entries as f64s, ENTRY_FIELDS each.
+pub fn encode_board(board: &[Entry], out: &mut Vec<f64>) {
+    out.clear();
+    out.reserve(board.len() * ENTRY_FIELDS);
+    for e in board {
+        out.extend([e.index as f64, e.commits as f64, e.additions as f64, e.deletions as f64, e.weeks as f64]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaderboard_ranks_a_period() {
+        // week 2 only: contributor 1 (4 commits) above contributor 0 (1)
+        let b = leaderboard(4, 2, &sample(), 2, 3).unwrap();
+        let rows: Vec<(u32, u64, u32)> = b.iter().map(|e| (e.index, e.commits, e.weeks)).collect();
+        assert_eq!(rows, [(1, 4, 1), (0, 1, 1)]);
+        // weeks 0..2: contributor 1 has no commits there and is left out
+        let b = leaderboard(4, 2, &sample(), 0, 2).unwrap();
+        assert_eq!(b, [Entry { index: 0, commits: 2, additions: 10, deletions: 1, weeks: 1 }]);
+        // all time, `to` past the end clamped
+        let b = leaderboard(4, 2, &sample(), 0, 99).unwrap();
+        let rows: Vec<(u32, u64, u32)> = b.iter().map(|e| (e.index, e.commits, e.weeks)).collect();
+        assert_eq!(rows, [(1, 7, 2), (0, 3, 2)]);
+        // empty and bad periods
+        assert!(leaderboard(4, 2, &sample(), 3, 3).unwrap().is_empty());
+        assert!(leaderboard(4, 2, &sample(), 9, 12).unwrap().is_empty());
+        assert!(leaderboard(4, 2, &sample()[1..], 0, 4).is_none());
+    }
+
+    #[test]
+    fn leaderboard_ties_go_to_more_lines_then_input_order() {
+        // three contributors, one week, 2 commits each: lines 5, 50, 5
+        let data = [2, 5, 0, 2, 40, 10, 2, 0, 5];
+        let b = leaderboard(1, 3, &data, 0, 1).unwrap();
+        let order: Vec<u32> = b.iter().map(|e| e.index).collect();
+        assert_eq!(order, [1, 0, 2]);
+        let mut out = Vec::new();
+        encode_board(&b, &mut out);
+        assert_eq!(out.len(), 3 * ENTRY_FIELDS);
+        assert_eq!(&out[..ENTRY_FIELDS], &[1.0, 2.0, 40.0, 10.0, 1.0]);
+    }
 
     // two contributors over four weeks
     fn sample() -> Vec<u32> {
