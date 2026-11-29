@@ -687,7 +687,8 @@ impl Sim {
     }
     /// Turns the 3D view by a drag of (dx, dy) pixels; it stops turning by itself for a while.
     pub fn orbit(&mut self, dx: f32, dy: f32) {
-        self.yaw -= dx * 0.008;
+        // (dragging right turns the tree right, as if pushing it round)
+        self.yaw += dx * 0.008;
         self.pitch = (self.pitch + dy * 0.006).clamp(-1.35, 1.35);
         self.user_idle = 0.0;
     }
@@ -1211,6 +1212,22 @@ mod tests {
         // and nothing to heal on a healthy frame
         s.step(1.0 / 60.0);
         assert_eq!(s.heals(), 1);
+    }
+
+    #[test]
+    fn dragging_right_turns_the_near_side_right() {
+        let mut s = Sim::new();
+        fan(&mut s);
+        s.set_mode3d(true);
+        s.seek(2.0);
+        let pr = s.proj();
+        // a point on the camera's side of the tree's centre
+        let c = [s.cam3[0], s.cam3[1], s.cam3[2]];
+        let near = [c[0] - pr.fwd[0] * 20.0, c[1] - pr.fwd[1] * 20.0, c[2] - pr.fwd[2] * 20.0];
+        let (before, _, _) = pr.project(near).unwrap();
+        s.orbit(40.0, 0.0);
+        let (after, _, _) = s.proj().project(near).unwrap();
+        assert!(after[0] > before[0], "{before:?} -> {after:?}");
     }
 
     #[test]
