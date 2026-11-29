@@ -6,7 +6,7 @@ import { exportReport, exportCsv, exportImage, exportArcade, shapeOf } from './b
 
 const $ = (s) => document.querySelector(s);
 const API = 'https://api.github.com';
-const CACHE_MS = 10 * 60 * 1000;
+const CACHE_MS = 60 * 60 * 1000; // GitHub's answers, kept on this device for an hour
 const LANES = 12; // contributor rows drawn
 // the wasm result's layout (Timeline::encode)
 const HEADER = 8, WEEK_FIELDS = 7, CONTRIB_FIELDS = 6; // (Timeline::encode: keep in step with core/src/timeline.rs)
@@ -134,22 +134,58 @@ async function saveTokenFromForm() {
 
 // ------------------------------------------------------------ GitHub API
 
-function cacheGet(key) {
-  try {
-    const c = JSON.parse(sessionStorage.getItem(key));
-    if (c && Date.now() - c.t < CACHE_MS) return c.d;
-  } catch {}
-  return undefined;
+// (in IndexedDB, so a new tab, a reload or a later visit within the hour asks GitHub nothing
+// again; a copy in memory for this page)
+const answers = new Map();
+const answersDb = (() => {
+  let p = null;
+  return () => (p ??= new Promise((resolve) => {
+    try {
+      const r = indexedDB.open('gitjourney-api', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('answers');
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = r.onblocked = () => resolve(null);
+    } catch { resolve(null); }
+  }));
+})();
+async function cacheGet(key) {
+  let c = answers.get(key);
+  if (!c) {
+    const d = await answersDb();
+    if (d) {
+      c = await new Promise((resolve) => {
+        try {
+          const q = d.transaction('answers').objectStore('answers').get(key);
+          q.onsuccess = () => resolve(q.result);
+          q.onerror = () => resolve(undefined);
+        } catch { resolve(undefined); }
+      });
+      if (c) answers.set(key, c);
+    }
+  }
+  return c && Date.now() - c.t < CACHE_MS ? c.d : undefined;
 }
-function cacheSet(key, d) {
-  try { sessionStorage.setItem(key, JSON.stringify({ t: Date.now(), d })); } catch {}
+async function cacheSet(key, d) {
+  const c = { t: Date.now(), d };
+  answers.set(key, c);
+  const db = await answersDb();
+  if (!db) return;
+  try {
+    const st = db.transaction('answers', 'readwrite').objectStore('answers');
+    st.put(c, key);
+    // (and out with the stale ones, now and then)
+    if (Math.random() < 0.05) {
+      const q = st.openCursor();
+      q.onsuccess = () => { const cur = q.result; if (!cur) return; if (Date.now() - cur.value.t >= CACHE_MS) cur.delete(); cur.continue(); };
+    }
+  } catch {}
 }
 
 /** GET path; `stats` endpoints answer 202 while GitHub computes them: retried with backoff. */
 // (`accept`: another media type, such as a compare's patch; `text`: the answer as text, not JSON)
 async function gh(path, { stats = false, onWait, cache = true, accept = null, text = false } = {}) {
   const key = 'gh:' + path;
-  const hit = cache ? cacheGet(key) : undefined;
+  const hit = cache ? await cacheGet(key) : undefined;
   if (hit !== undefined) return { data: hit, cached: true, requests: 0 };
   let requests = 0;
   for (let attempt = 0; ; attempt++) {

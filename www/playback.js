@@ -469,6 +469,14 @@ async function mapHistory(my, onStep = () => {}, head = listing.head) {
   return tail ? { chain, tail } : null;
 }
 
+/** Whether `old` is in `head`'s history (the head only moved on since): 1 request. */
+async function isBehind(old, head) {
+  try {
+    const r = await deps.gh(`/repos/${repo}/compare/${old}...${head}?per_page=1`, { cache: false });
+    return r.data?.status === 'ahead' || r.data?.status === 'identical';
+  } catch { return false; }
+}
+
 /** Where to split older...newer when it has no merge to split at: the commit ~250 in by date
  *  (the compare lists them oldest first). */
 async function splitPoint(older, newer, my) {
@@ -493,63 +501,77 @@ async function addOne(item, my) {
 async function loadRange(older, newer, my, depth = 0) {
   if (older === newer) return;
   if (depth > 12) throw new Error('This history is too tangled to load in parts.');
+  // (a range loaded before, on this device: its commits, or how it was split; ranges end at
+  // commits, so what one holds never changes)
+  const key = `range:${repo.toLowerCase()}:${older}...${newer}`;
+  const saved = await cacheGet(key);
+  if (my !== gen) return;
+  if (saved?.commits) { fromCache += saved.commits.length; addPatched(saved.commits); flush(); return; }
+  if (saved?.parts) return loadParts(saved, my, depth);
   let text;
   try {
     text = (await deps.gh(`/repos/${repo}/compare/${older}...${newer}`, { cache: false, accept: PATCH, text: true })).data;
   } catch (e) {
     if (my !== gen) return;
-    if (e.status === 404) return loadHistory(newer, my, depth + 1); // (no common ancestor: its own history)
-    if (e.status === 422 || e.status === 406) return splitRange(older, newer, my, depth + 1);
-    throw e;
+    let how = null;
+    if (e.status === 404) how = await historyParts(newer, my); // (no common ancestor: its own history)
+    else if (e.status === 422 || e.status === 406) how = await splitParts(older, newer, my);
+    else throw e;
+    if (my !== gen) return;
+    if (!how) throw e;
+    cachePut(key, how);
+    return loadParts(how, my, depth + 1);
   }
   if (my !== gen) return;
-  addPatched(parsePatch(text));
+  const commits = parsePatch(text);
+  cachePut(key, { commits });
+  addPatched(commits);
   flush();
 }
 
-/** A whole history of its own (a branch from another root, merged in): mapped and loaded like
- *  the main one. */
-async function loadHistory(head, my, depth) {
+/** A range in parts: any commits of their own first (an extra root), then each part in order. */
+async function loadParts(how, my, depth) {
+  for (const item of how.adds ?? []) if (my === gen) await addOne(item, my);
+  for (const [o, n] of how.parts) if (my === gen) await loadRange(o, n, my, depth);
+}
+
+/** A whole history of its own (a branch from another root, merged in): mapped like the main one. */
+async function historyParts(head, my) {
   const map = await mapHistory(my, undefined, head);
-  if (my !== gen || !map) return;
-  await addOne(map.tail, my);
+  if (my !== gen || !map) return null;
   const bounds = [map.tail.sha, ...map.chain.slice().reverse()];
-  for (let i = 0; i + 1 < bounds.length && my === gen; i++) await loadRange(bounds[i], bounds[i + 1], my, depth);
+  const parts = [];
+  for (let i = 0; i + 1 < bounds.length; i++) parts.push([bounds[i], bounds[i + 1]]);
+  return { adds: [map.tail], parts };
 }
 
 /** A part too big for one patch. Big parts come from merges of long-lived or separate branches:
- *  along the newer end's first-parent line, the main line goes up to each merge, the branch it
- *  brings in loads against the line it joined (or as a history of its own), and the main line
- *  carries on from the merge. With no merge in sight, the commit ~250 in, by date. */
-async function splitRange(older, newer, my, depth) {
+ *  along the newer end's first-parent line, at its middle merge: the main line up to it, the
+ *  branch it brings in against the line it joined (or, sharing nothing with it, as a history of
+ *  its own), then the main line on from it. A part still too big splits again, so a single big
+ *  merge costs a few steps, not one per merge. With no merge in sight, the commit ~250 in, by date. */
+async function splitParts(older, newer, my) {
   const items = [];
   for (let page = 1; page <= STEP; page++) {
     const r = await deps.gh(`/repos/${repo}/commits?sha=${newer}&per_page=100&page=${page}`, { cache: false });
-    if (my !== gen) return;
+    if (my !== gen) return null;
     const it = Array.isArray(r.data) ? r.data : [];
     items.push(...it);
     if (it.length < 100) break;
   }
-  // (the merges on its first-parent line, as far as these 300 go, oldest first: each brings in a
-  // branch, and between them the main line is short)
+  // (the merges on its first-parent line, as far as these 300 go, oldest first)
   const byId = new Map(items.map((c) => [c.sha, c]));
   const line = [];
   for (let c = byId.get(newer); c; c = byId.get(c.parents?.[0]?.sha)) line.push(c);
   const merges = line.filter((c) => (c.parents?.length ?? 0) > 1).reverse();
   if (!merges.length) {
     const mid = await splitPoint(older, newer, my);
-    if (my !== gen || !mid || mid === older || mid === newer) throw new Error('GitHub could not make a patch for part of this history.');
-    await loadRange(older, mid, my, depth);
-    if (my === gen) await loadRange(mid, newer, my, depth);
-    return;
+    if (my !== gen || !mid || mid === older || mid === newer) return null;
+    return { parts: [[older, mid], [mid, newer]] };
   }
-  // (at the middle one: the main line up to it, then what it brought in, against the line it
-  // joined (or, sharing nothing with it, as a history of its own), then on from it; a part still
-  // too big splits again, so a single big merge costs a few steps, not one per merge)
   const x = merges[merges.length >> 1];
-  await loadRange(older, x.parents[0].sha, my, depth);
-  for (const p of x.parents.slice(1)) if (my === gen) await loadRange(x.parents[0].sha, p.sha, my, depth);
-  if (my === gen) await loadRange(x.sha, newer, my, depth);
+  const p1 = x.parents[0].sha;
+  return { parts: [[older, p1], ...x.parents.slice(1).map((p) => [p1, p.sha]), [x.sha, newer]] };
 }
 
 /** The next chunk, oldest first (the oldest commit itself first: nothing older to compare from). */
@@ -725,9 +747,21 @@ async function load() {
     const lastPage = lastPageOf(first.link);
     const about = lastPage > 1 ? (lastPage - 1) * 100 + 50 : items.length;
     const newest = Math.max(...items.map((c) => entryOf(c).ts).filter((t) => !Number.isNaN(t)));
-    const map = await mapHistory(my, (n) => showLoading(`Mapping the history… ${deps.fmt.format(Math.min(n * STEP * 100, about))} of about ${deps.fmt.format(about)} commits`));
+    // the map: saved on this device from an earlier visit (extended by the commits since, when
+    // the old head is behind the new one), or walked afresh
+    const mapKey = `map:${repo.toLowerCase()}`;
+    const saved = await cacheGet(mapKey);
+    if (my !== gen) return;
+    let map = null;
+    if (saved?.chain?.length && saved.tail) {
+      if (saved.chain[0] === listing.head) map = saved;
+      else if (items.some((c) => c.sha === saved.chain[0]) || (await isBehind(saved.chain[0], listing.head))) map = { chain: [listing.head, ...saved.chain], tail: saved.tail };
+      if (my !== gen) return;
+    }
+    if (!map) map = await mapHistory(my, (n) => showLoading(`Mapping the history… ${deps.fmt.format(Math.min(n * STEP * 100, about))} of about ${deps.fmt.format(about)} commits`));
     if (my !== gen) return;
     if (!map) { stopWith(new Error('This repository has no commits.')); return; }
+    cachePut(mapKey, { chain: map.chain, tail: map.tail });
     appendPage([map.tail]);
     if (!plan.length) { stopWith(new Error('This repository has no dated commits.')); return; }
     const bounds = [map.tail.sha, ...map.chain.slice().reverse()];

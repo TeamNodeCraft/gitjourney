@@ -74,8 +74,14 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   (5,188 commits) 43; bevyengine/bevy (12,625) 89; tangency-labs/solidcraft (16,441, two roots and
   thousands of merges) ~150. The free 60 requests an hour cover small and medium projects; a
   token covers the rest. The download is the patches' code as well: ~4.7 MB per 300 of relax's
-  commits, uncompressed. Each commit's files are kept in IndexedDB, but a new visit asks for the
-  patches again.
+  commits, uncompressed.
+
+  Everything loaded is kept on the device (IndexedDB): the map, and each range's commits (or how
+  it was split). A range ends at commits, so what it holds never changes. A later visit asks for
+  the newest page (1 request), and if the head moved on, extends the map by the new range: relax
+  again with nothing new, 1 request; with 40 new commits, 2.
+- **The overview's answers** (the repository, its stats, releases, languages, a period's commits)
+  are kept on the device for an hour too, so a reload or another tab asks GitHub nothing.
 
 ## Layout
 
