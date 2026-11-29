@@ -1,5 +1,5 @@
 // GitHub tracker: fetches a public repo's stats from the GitHub API, builds its timeline in wasm
-// (webapp_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
+// (gitstory_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
 
 import { initPlayback, resetPlayback, playbackTokenChanged } from './playback.js';
 
@@ -1373,7 +1373,7 @@ new ResizeObserver(() => {
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
 
 try {
-  const { instance } = await WebAssembly.instantiateStreaming(fetch('webapp_web.wasm'), {});
+  const { instance } = await WebAssembly.instantiateStreaming(fetch('gitstory_web.wasm'), {});
   wasm = instance.exports;
   setStatus('');
   $('#go').disabled = !$('#repo').value.trim();

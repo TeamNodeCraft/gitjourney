@@ -1,11 +1,11 @@
 [package]
-name = "webapp-web"
+name = "gitstory-web"
 version = "0.1.0"
 edition = "2021"
 
-# The thin wasm layer: plain `extern "C"` exports over webapp-core, no wasm-bindgen.
+# The thin wasm layer: plain `extern "C"` exports over gitstory-core, no wasm-bindgen.
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-webapp-core = { path = "../core" }
+gitstory-core = { path = "../core" }

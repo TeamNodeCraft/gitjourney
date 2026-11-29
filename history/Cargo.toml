@@ -1,12 +1,12 @@
 [package]
-name = "webapp-history"
+name = "gitstory-history"
 version = "0.1.0"
 edition = "2021"
 
 # The playback's history helper: serves a repository's whole commit history (which files each
 # commit touched) from a history-only git clone, so the page needs no GitHub API requests for it.
-# Standard library only; runs with `cargo run -p webapp-history` or under relax.
+# Standard library only; runs with `cargo run -p gitstory-history` or under relax.
 
 [[bin]]
-name = "webapp-history"
+name = "gitstory-history"
 path = "src/main.rs"

@@ -15,7 +15,7 @@
 // stats, so the whole range shows without listing it.
 
 const $ = (s) => document.querySelector(s);
-/** The history helper (history/: `cargo run -p webapp-history`): when it runs, the whole history
+/** The history helper (history/: `cargo run -p gitstory-history`): when it runs, the whole history
  * comes from git in one response and the playback uses no API requests at all. */
 const HELPERS = ['http://127.0.0.1:8787'];
 let helper = null; // the helper's base URL, when one answered
@@ -124,7 +124,7 @@ async function findHelper() {
   for (const base of HELPERS) {
     try {
       const r = await fetch(base + '/health', { signal: AbortSignal.timeout(500), cache: 'no-store' });
-      if (r.ok && (await r.text()).startsWith('webapp-history')) { helper = base; showCost(); return base; }
+      if (r.ok && (await r.text()).startsWith('gitstory-history')) { helper = base; showCost(); return base; }
     } catch {}
   }
   helper = null;
@@ -183,7 +183,7 @@ async function ensurePlayer() {
   if (player) return player;
   if (!creating) {
     creating = (async () => {
-      viz = await import('./viz/webapp_viz.js');
+      viz = await import('./viz/gitstory_viz.js');
       await viz.default();
       const canvas = $('#play-canvas');
       sizeCanvas();
@@ -227,7 +227,7 @@ function db() {
   if (!dbOpen) {
     dbOpen = new Promise((resolve) => {
       try {
-        const r = indexedDB.open('gh-tracker-playback', 1);
+        const r = indexedDB.open('gitstory-playback', 1);
         r.onupgradeneeded = () => r.result.createObjectStore('commits');
         r.onsuccess = () => resolve(r.result);
         r.onerror = () => resolve(null);

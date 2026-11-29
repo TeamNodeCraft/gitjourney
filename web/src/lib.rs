@@ -1,30 +1,13 @@
-//! The wasm exports the pages call. The JS asks for a buffer (`alloc` / `alloc_u32`), copies its
-//! input into it, calls the function, reads the result and frees the buffer.
+//! The wasm exports www/tracker.js calls. The JS asks for a buffer (`alloc_u32`), copies its
+//! input into it, calls the function, reads the result and frees the buffer (`dealloc_u32`).
 //!
-//! - Image filter (www/filter.js): `process` filters RGBA pixels in place.
-//! - GitHub tracker (www/tracker.js): `timeline_build` turns packed per-contributor weekly stats
-//!   into the flat f64 timeline at `timeline_ptr()` (layout: webapp_core::timeline::Timeline::encode).
+//! - `timeline_build` turns packed per-contributor weekly stats into the flat f64 timeline at
+//!   `timeline_ptr()` (layout: gitstory_core::timeline::Timeline::encode); `leaderboard_build` and
+//!   `author_detail` read the same stats, kept here.
+//! - `days_summary`, `punch_summary`, `rolling_mean`: the day-level detail, at `result_ptr()`.
 
+use gitstory_core::timeline;
 use std::cell::RefCell;
-use webapp_core::{timeline, Filter};
-
-/// A buffer of `len` bytes in linear memory, for the JS to fill.
-#[no_mangle]
-pub extern "C" fn alloc(len: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(len);
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
-    ptr
-}
-
-/// Frees a buffer from `alloc` of the same `len`.
-///
-/// # Safety
-/// `ptr` and `len` must come from one `alloc` call, freed once.
-#[no_mangle]
-pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
-    drop(Vec::from_raw_parts(ptr, 0, len));
-}
 
 /// A buffer of `n` u32s (4-byte aligned), for the JS to fill.
 #[no_mangle]
@@ -42,18 +25,6 @@ pub extern "C" fn alloc_u32(n: usize) -> *mut u32 {
 #[no_mangle]
 pub unsafe extern "C" fn dealloc_u32(ptr: *mut u32, n: usize) {
     drop(Vec::from_raw_parts(ptr, 0, n));
-}
-
-/// Applies filter `code` (0 grayscale, 1 invert, 2 brightness by `amount`) to `len` bytes of RGBA
-/// pixels in place. Returns 0, or -1 for an unknown code.
-///
-/// # Safety
-/// `ptr..ptr+len` must be a buffer from `alloc`.
-#[no_mangle]
-pub unsafe extern "C" fn process(ptr: *mut u8, len: usize, code: u32, amount: i32) -> i32 {
-    let Some(f) = Filter::from_code(code, amount) else { return -1 };
-    f.apply(std::slice::from_raw_parts_mut(ptr, len));
-    0
 }
 
 /// The last timeline_build's input, kept for leaderboard_build.
@@ -115,7 +86,7 @@ pub extern "C" fn result_ptr() -> *const f64 {
 #[no_mangle]
 pub unsafe extern "C" fn days_summary(ptr: *const u32, len: usize) -> i32 {
     let counts = if len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
-    let d = webapp_core::activity::days(counts);
+    let d = gitstory_core::activity::days(counts);
     let o = |v: Option<usize>| v.map_or(-1.0, |v| v as f64);
     put_result([d.total as f64, d.active as f64, d.longest_streak as f64, o(d.longest_end), d.current_streak as f64, o(d.busiest), d.max as f64])
 }
@@ -128,7 +99,7 @@ pub unsafe extern "C" fn days_summary(ptr: *const u32, len: usize) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn punch_summary(ptr: *const u32, len: usize) -> i32 {
     let cells = if len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
-    let Some(p) = webapp_core::activity::punch(cells) else { return -1 };
+    let Some(p) = gitstory_core::activity::punch(cells) else { return -1 };
     let o = |v: Option<usize>| v.map_or(-1.0, |v| v as f64);
     let head = [p.total as f64, o(p.peak_day), o(p.peak_hour), p.max as f64, p.weekend as f64];
     put_result(head.into_iter().chain(p.by_day.map(|v| v as f64)).chain(p.by_hour.map(|v| v as f64)))
@@ -141,7 +112,7 @@ pub unsafe extern "C" fn punch_summary(ptr: *const u32, len: usize) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn rolling_mean(ptr: *const u32, len: usize, window: usize) -> i32 {
     let counts = if len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
-    put_result(webapp_core::activity::rolling_mean(counts, window).into_iter().map(|v| v as f64))
+    put_result(gitstory_core::activity::rolling_mean(counts, window).into_iter().map(|v| v as f64))
 }
 
 /// Contributor `index`'s detail over the stats the last timeline_build was given: 9 f64s at

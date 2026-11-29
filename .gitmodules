@@ -1,0 +1,5 @@
+[submodule "vendor/relax"]
+	path = vendor/relax
+	url = https://github.com/makepad/relax.git
+	branch = main
+	shallow = true

@@ -1,0 +1,61 @@
+# Builds the site (www/ plus the two wasm builds) and publishes it to GitHub Pages.
+# The relax submodule is not needed for this: it is the dev JIT only.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # nightly with rust-src: build.sh builds std for wasm32 (-Z build-std)
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-09-30
+          components: rust-src
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: pages-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: pages-${{ runner.os }}-
+
+      # the version viz/Cargo.toml pins
+      - name: wasm-bindgen CLI
+        run: command -v wasm-bindgen >/dev/null 2>&1 || cargo install wasm-bindgen-cli --version 0.2.100 --locked
+
+      - name: Build
+        run: ./build.sh
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: www
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

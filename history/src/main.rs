@@ -9,10 +9,10 @@
 //!   `git log --reverse --no-renames --name-status`, one commit per block:
 //!   `C<TAB>sha<TAB>unix-time<TAB>author<TAB>subject`, then `A|M|D|T<TAB>path` lines.
 //!   (No rename detection: that would need file contents. A rename is a D and an A.)
-//! - `GET /health`: `webapp-history 1`, for the page to find the helper.
+//! - `GET /health`: `gitstory-history 1`, for the page to find the helper.
 //!
 //! It listens on 127.0.0.1 only (HISTORY_ADDR to change it) and keeps its clones in
-//! HISTORY_CACHE (default: ~/.cache/webapp-history). Public repositories only: git is run with
+//! HISTORY_CACHE (default: ~/.cache/gitstory-history). Public repositories only: git is run with
 //! no credentials and no prompts.
 
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ fn cache_dir() -> PathBuf {
         return PathBuf::from(d);
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    home.join(".cache").join("webapp-history")
+    home.join(".cache").join("gitstory-history")
 }
 
 /// `owner/name` with GitHub's allowed characters only (it becomes a path and a URL).
@@ -155,7 +155,7 @@ fn handle(mut s: TcpStream) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     match (method, path) {
         ("OPTIONS", _) => respond(&mut s, "204 No Content", "text/plain", b"", &[("Access-Control-Allow-Methods", "GET".into()), ("Access-Control-Allow-Headers", "*".into())]),
-        ("GET", "/health") => respond(&mut s, "200 OK", "text/plain", b"webapp-history 1", &[]),
+        ("GET", "/health") => respond(&mut s, "200 OK", "text/plain", b"gitstory-history 1", &[]),
         ("GET", "/history") => {
             let Some(repo) = query_param(query, "repo").filter(|r| valid_repo(r)) else {
                 return respond(&mut s, "400 Bad Request", "text/plain", b"repo=owner/name", &[]);

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["core", "web", "viz", "history"]
+# (relax, the dev JIT, is a submodule with its own workspace: scripts/relax.sh builds it)
+exclude = ["vendor"]
 
 # The wasm the page loads: small, no unwinding.
 [profile.release]
