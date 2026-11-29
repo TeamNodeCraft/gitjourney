@@ -17,10 +17,14 @@ Static web pages whose processing is Rust compiled to WebAssembly, run in the br
   files they touch. It is simulated in `core/src/gource.rs` (plain Rust, tested, runs under relax)
   and drawn by `viz/` with wgpu, on WebGPU or else WebGL2. Each frame is one instanced draw call:
   3,000 files take about 0.1 ms of CPU a frame. The renderer (577 KB gzipped) loads only when
-  someone opens the playback. It covers the latest N commits (listing them costs 1 request per
-  100). Which files a commit touched costs 1 request per commit, so those load on demand, always
-  as one run from the oldest commit:
-  - **playing:** just ahead of the playhead (about 6 s of playback);
+  someone opens the playback. It covers the repository's whole history (default branch), all
+  loaded lazily. The commit list: GitHub's first page says how many pages there are and the oldest
+  page comes next, so 2 requests give the whole range; later pages (pinned to the head commit) are
+  listed only as needed, 100 commits a request. The density bars come from the tracker's weekly
+  stats. Which files a commit touched costs 1 request per commit, loaded as one run from the
+  oldest commit:
+  - **playing:** just ahead of the playhead (about 6 s of playback, at most 60 commits); the auto
+    speed plays about 10 commits a second;
   - **moving the playhead** (click, drag, keys) past what has loaded: up to that point, then it
     jumps there ("Cancel loading" stops it);
   - **paused:** nothing.

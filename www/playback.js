@@ -1,23 +1,31 @@
 // History playback: a Gource-style animation of which files each commit touched, simulated in
 // Rust (core/src/gource.rs) and drawn with wgpu (viz/), both loaded only when someone opens it.
 //
-// Data: GitHub lists commits 100 at a time (cheap: the whole range is known up front), but which
-// files a commit touched needs one request per commit (/commits/{sha}). So files load on demand,
-// always as one run from the oldest commit (the picture at any moment is everything before it):
-// - while playing, just ahead of the playhead (the next few seconds of playback);
-// - when the playhead is moved past what has loaded, up to that point, then it jumps there;
-// - while paused, nothing.
+// It covers the repository's whole history (its default branch), all loaded lazily:
+// - The commit list: GitHub's first answer says how many pages of 100 there are, and the oldest
+//   page comes next, so 2 requests give the whole time range. Further pages are listed (pinned to
+//   the head commit, so the pages stay put) only as the loading below needs them.
+// - Each commit's files (1 request per commit): always as one run from the oldest commit (the
+//   picture at any moment is everything before it), and only
+//   - while playing: just ahead of the playhead (a few seconds of playback, at most MAX_AHEAD);
+//   - when the playhead is moved past what has loaded: up to there, then it jumps there;
+//   - while paused: never.
 // A commit's files never change, so each one fetched is kept on this device (IndexedDB) and never
-// asked for again, here or on a later visit.
+// asked for again, here or on a later visit. The density bars come from the tracker's weekly
+// stats, so the whole range shows without listing it.
 
 const $ = (s) => document.querySelector(s);
 const CONCURRENCY = 6;
-/** real seconds of playback to have loaded ahead of the playhead, and at least this many commits */
+/** real seconds of playback to have loaded ahead of the playhead: at least MIN_AHEAD commits,
+ * at most MAX_AHEAD */
 const LOOKAHEAD_S = 6;
 const MIN_AHEAD = 8;
+const MAX_AHEAD = 60;
+/** the auto speed: commits a second, on average */
+const AUTO_RATE = 10;
 const PENDING = Symbol('pending');
 
-let deps = null; // { gh, fmt, hasToken, getRate }
+let deps = null; // { gh, fmt, hasToken, getRate, weekly }
 let viz = null; // the wasm-bindgen module
 let player = null;
 let creating = null;
@@ -26,18 +34,24 @@ let gen = 0; // bumped to drop a history (another repository, or a new load)
 let raf = 0, last = 0, visible = true;
 let frameMs = 0, spd = 1, autoSpeed = true;
 
-// the history: plan[i] = { sha, ts, author, msg }, oldest first, from the commit list;
-// got[i]: undefined (not asked), PENDING, the commit's files ({ ts, author, paths, actions }),
-// or false (skipped)
+// the listing: the head commit it is pinned to, the next page to list (pages count from the
+// newest; 0: all listed), the newest page kept from the first request, and the commit total
+const listing = { head: null, nextPage: 0, firstPage: null, total: 0, busy: false };
+// the whole range (oldest and newest commit times), known after the first 2 requests
+let range = null;
+// the listed commits, oldest first: { sha, ts, k, author, msg } (k: ts, kept non-decreasing, for
+// lookups); got[i]: undefined (not asked), PENDING, the commit's files, or false (skipped)
 let plan = [];
 let got = [];
 let fed = 0; // plan[0..fed) are in the player
-let target = 0; // the loader works until plan[0..target) are in hand
 let nextAsk = 0; // asks go in order: the first not yet asked
 let inflight = 0;
+// what the loader works toward: every listed commit up to time `ts`, and at least `min` commits,
+// but no more than `max` (the playing lookahead's cap)
+let goal = { ts: -Infinity, min: 0, max: Infinity };
 let failed = null; // a rate-limit (or token) error: loading stops until the next play or move
 let started = false;
-let fromCache = 0, fromNet = 0;
+let fromCache = 0;
 // a playhead position past the loaded history: the player jumps there once it has loaded
 let pendingSeek = null, pendWasPlaying = false;
 let userPaused = false;
@@ -47,16 +61,15 @@ const scrub = { down: false, wasPlaying: false, hoverX: null, pending: null, gho
 
 export function initPlayback(d) {
   deps = d;
-  $('#play-load').addEventListener('click', () => load(+$('#play-n').value));
-  $('#play-n').addEventListener('change', showCost);
+  $('#play-load').addEventListener('click', () => load());
   $('#play-toggle').addEventListener('click', () => {
     if (!player) return;
     if (pendingSeek != null) cancelPending();
     else setUserPlaying(!player.playing());
   });
   $('#play-restart').addEventListener('click', () => {
-    if (!player || !plan.length) return;
-    seekTo(plan[0].ts - 1);
+    if (!player || !range) return;
+    seekTo(range.t0 - 1);
     setUserPlaying(true);
   });
   initScrubber();
@@ -67,12 +80,15 @@ export function initPlayback(d) {
 
 function clearHistory() {
   gen++;
+  Object.assign(listing, { head: null, nextPage: 0, firstPage: null, total: 0, busy: false });
+  range = null;
   plan = [];
   got = [];
-  fed = target = nextAsk = inflight = 0;
+  fed = nextAsk = inflight = 0;
+  goal = { ts: -Infinity, min: 0, max: Infinity };
   failed = null;
   started = false;
-  fromCache = fromNet = 0;
+  fromCache = 0;
   pendingSeek = null;
   userPaused = false;
   scrub.ghost = scrub.pending = null;
@@ -89,39 +105,20 @@ export function resetPlayback(newRepo) {
   $('#play-intro').hidden = false;
   $('#play-load').disabled = false;
   $('#play-msg').textContent = '';
-  fillCounts();
-}
-
-function fillCounts() {
-  const sel = $('#play-n');
-  const prev = +sel.value;
-  const opts = deps.hasToken() ? [100, 250, 500, 1000, 2000, 5000] : [50, 100, 200];
-  sel.innerHTML = '';
-  for (const n of opts) {
-    const o = document.createElement('option');
-    o.value = n;
-    o.textContent = `latest ${deps.fmt.format(n)} commits`;
-    sel.append(o);
-  }
-  sel.value = opts.includes(prev) ? prev : deps.hasToken() ? 1000 : 100;
   showCost();
 }
 
 function showCost() {
-  const n = +$('#play-n').value;
   const rate = deps.getRate();
-  let text = `${deps.fmt.format(Math.ceil(n / 100))} requests to list them; each commit’s files then load as the playhead reaches them (1 request each, kept on this device)`;
+  let text = 'Starts with 2 requests. Then 1 request lists 100 more commits and 1 loads a commit’s files, only as the playhead reaches them (kept on this device)';
   if (rate) text += `. You have ${deps.fmt.format(rate.rem)} left this hour`;
   text += deps.hasToken() ? '.' : '. Add a token above for 5,000 an hour.';
   $('#play-cost').textContent = text;
 }
 
-/** Status of the tracker changed (a token was added or removed). */
-let hadToken = null;
+/** Status of the tracker changed (a token was added or removed, or a request was made). */
 export function playbackTokenChanged() {
-  if (!deps) return;
-  // (called on every API response: rebuild the choices only when the token came or went)
-  if (deps.hasToken() !== hadToken) { hadToken = deps.hasToken(); fillCounts(); } else showCost();
+  if (deps) showCost();
 }
 
 async function ensurePlayer() {
@@ -236,24 +233,99 @@ async function commitFiles(sha) {
   if (hit) { fromCache++; return hit; }
   const r = await deps.gh(`/repos/${repo}/commits/${sha}`, { cache: false });
   const d = strip(r.data);
-  fromNet++;
   cachePut(key, d);
   return d;
 }
 
-// ------------------------------------------------------------ the loader
+// ------------------------------------------------------------ the listing
 
-/** commits at or before `ts` */
-function countUpTo(ts) {
-  let lo = 0, hi = plan.length;
-  while (lo < hi) { const mid = (lo + hi) >> 1; if (plan[mid].ts <= ts) lo = mid + 1; else hi = mid; }
-  return lo;
+function entryOf(c) {
+  return {
+    sha: c.sha,
+    ts: Date.parse(c.commit?.author?.date ?? c.commit?.committer?.date ?? '') / 1000,
+    author: c.author?.login ?? c.commit?.author?.name ?? 'unknown',
+    msg: (c.commit?.message ?? '').split('\n')[0],
+  };
 }
 
-/** Asks for the next commits below the target, a few at a time. */
-function pump() {
+const seen = new Set();
+/** Adds a page of the listing (newest first, as GitHub gives it) to the end of the plan. */
+function appendPage(items) {
+  const page = items.map(entryOf).filter((c) => !Number.isNaN(c.ts) && !seen.has(c.sha)).sort((a, b) => a.ts - b.ts);
+  let k = plan.length ? plan[plan.length - 1].k : -Infinity;
+  for (const c of page) {
+    seen.add(c.sha);
+    k = Math.max(k, c.ts);
+    c.k = k;
+    plan.push(c);
+  }
+}
+
+function lastPageOf(link) {
+  const m = /[?&]page=(\d+)>;\s*rel="last"/.exec(link ?? '');
+  return m ? +m[1] : 1;
+}
+
+/** Lists the next page (one request), then goes on loading. */
+async function listNextPage() {
+  if (listing.busy || listing.nextPage < 1) return;
   const my = gen;
-  while (!failed && inflight < CONCURRENCY && nextAsk < target) {
+  listing.busy = true;
+  try {
+    let items;
+    if (listing.nextPage === 1 && listing.firstPage) {
+      items = listing.firstPage;
+    } else {
+      const r = await deps.gh(`/repos/${repo}/commits?sha=${listing.head}&per_page=100&page=${listing.nextPage}`, { cache: false });
+      items = Array.isArray(r.data) ? r.data : [];
+    }
+    if (my !== gen) return;
+    appendPage(items);
+    listing.nextPage--;
+  } catch (e) {
+    if (my === gen) failed = e;
+  } finally {
+    if (my === gen) {
+      listing.busy = false;
+      pump();
+      flush();
+      showProgress();
+    }
+  }
+}
+
+// ------------------------------------------------------------ the loader
+
+/** listed commits at or before `ts` */
+function countUpTo(ts) {
+  let lo = 0, hi = plan.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (plan[mid].k <= ts) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+/** how many commits (from the oldest) the goal needs, of those listed */
+function goalCount() {
+  return Math.min(Math.max(countUpTo(goal.ts), goal.min), goal.max, plan.length);
+}
+/** whether the goal reaches past the listed commits */
+function goalPastListing() {
+  if (listing.nextPage < 1) return false;
+  const lastK = plan.length ? plan[plan.length - 1].k : -Infinity;
+  return goal.min > plan.length || (lastK < goal.ts && plan.length < goal.max);
+}
+/** whether everything up to `ts` is in the player */
+function loadedThrough(ts) {
+  const lastK = plan.length ? plan[plan.length - 1].k : -Infinity;
+  return (listing.nextPage < 1 || lastK >= ts) && fed >= countUpTo(ts);
+}
+
+/** Asks for the next commits toward the goal, a few at a time, listing more as it goes. */
+function pump() {
+  if (failed || !range) return;
+  const my = gen;
+  // (list ahead of the asks, so they never wait on the listing)
+  if (goalPastListing() && nextAsk + CONCURRENCY >= plan.length) listNextPage();
+  const n = goalCount();
+  while (!failed && inflight < CONCURRENCY && nextAsk < n) {
     const i = nextAsk++;
     got[i] = PENDING;
     inflight++;
@@ -290,13 +362,12 @@ function flush() {
   }
   if (!started && player.commit_count() > 0) {
     started = true;
-    applySpeed();
-    player.seek(plan[0].ts - 1);
+    player.seek(range.t0 - 1);
     player.set_playing(!userPaused && pendingSeek == null);
     syncToggle();
     tick();
   }
-  if (pendingSeek != null && fed >= countUpTo(pendingSeek)) {
+  if (pendingSeek != null && loadedThrough(pendingSeek)) {
     const ts = pendingSeek;
     pendingSeek = null;
     if (started) {
@@ -312,25 +383,30 @@ function flush() {
   }
 }
 
-/** Raises the target (and starts loading); `explicit` (a move by the user) also clears a stop. */
-function want(n, explicit = false) {
+/** Sets what the loader works toward; `explicit` (a move by the user) also clears a stop. */
+function aim(g, explicit = false) {
   if (explicit) { failed = null; $('#play-msg').textContent = ''; }
-  n = Math.min(n, plan.length);
-  if (n > target) target = n;
+  goal = { ts: -Infinity, min: 0, max: Infinity, ...g };
   pump();
   showProgress();
 }
 
+/** Stops asking for more (what is already on its way still lands). */
+function freeze() {
+  goal = { ts: -Infinity, min: Math.max(fed, nextAsk), max: Infinity };
+}
+
 function cancelPending() {
   pendingSeek = null;
-  target = Math.max(fed, Math.min(target, nextAsk));
+  freeze();
   syncToggle();
   showProgress();
   drawScrub();
 }
 
-async function load(n) {
+async function load() {
   clearHistory();
+  seen.clear();
   const my = gen;
   const msg = $('#play-msg');
   msg.textContent = '';
@@ -346,45 +422,48 @@ async function load(n) {
   if (my !== gen) return;
   msg.textContent = '';
   player.reset();
-  autoSpeed = $('#play-speed').value === 'auto';
   $('#play-intro').hidden = true;
   $('#play-stage').hidden = false;
   $('#play-controls').hidden = false;
   $('#play-scrub-wrap').hidden = false;
   resize();
-  showLoading(`Listing the latest ${deps.fmt.format(n)} commits…`);
+  showLoading('Finding the start of the history…');
 
-  // the commits, newest first, 100 a page: the whole range, before any files load
-  const list = [];
+  // the newest page (with how many pages there are), then the oldest: the whole range
   try {
-    for (let page = 1; list.length < n; page++) {
-      const r = await deps.gh(`/repos/${repo}/commits?per_page=100&page=${page}`, { cache: false });
+    const first = await deps.gh(`/repos/${repo}/commits?per_page=100`, { cache: false });
+    if (my !== gen) return;
+    const items = Array.isArray(first.data) ? first.data : [];
+    if (!items.length) { stopWith(new Error('This repository has no commits.')); return; }
+    listing.head = items[0].sha;
+    listing.firstPage = items;
+    const lastPage = lastPageOf(first.link);
+    const newest = Math.max(...items.map((c) => entryOf(c).ts).filter((t) => !Number.isNaN(t)));
+    if (lastPage > 1) {
+      const r = await deps.gh(`/repos/${repo}/commits?sha=${listing.head}&per_page=100&page=${lastPage}`, { cache: false });
       if (my !== gen) return;
-      const items = Array.isArray(r.data) ? r.data : [];
-      list.push(...items);
-      if (items.length < 100) break;
+      const oldest = Array.isArray(r.data) ? r.data : [];
+      appendPage(oldest);
+      listing.total = (lastPage - 1) * 100 + oldest.length;
+      listing.nextPage = lastPage - 1;
+    } else {
+      appendPage(items);
+      listing.total = items.length;
+      listing.nextPage = 0;
     }
+    if (!plan.length) { stopWith(new Error('This repository has no dated commits.')); return; }
+    range = { t0: plan[0].ts, t1: Math.max(newest, plan[plan.length - 1].ts, plan[0].ts + 60) };
   } catch (e) {
     if (my === gen) stopWith(e);
     return;
   }
-  plan = list
-    .slice(0, n)
-    .map((c) => ({
-      sha: c.sha,
-      ts: Date.parse(c.commit?.author?.date ?? c.commit?.committer?.date ?? '') / 1000,
-      author: c.author?.login ?? c.commit?.author?.name ?? 'unknown',
-      msg: (c.commit?.message ?? '').split('\n')[0],
-    }))
-    .filter((c) => !Number.isNaN(c.ts))
-    .sort((a, b) => a.ts - b.ts);
-  got = new Array(plan.length);
-  if (!plan.length) { stopWith(new Error('This repository has no commits.')); return; }
+  got = [];
   applySpeed();
+  $('#play-date').textContent = fmtPlayhead(range.t0);
   drawScrub();
   tick();
   // the first few, to start playing
-  want(MIN_AHEAD);
+  aim({ min: MIN_AHEAD });
 }
 
 function stopWith(e) {
@@ -405,13 +484,13 @@ function showLoading(text) {
 }
 
 function showProgress() {
-  if (!plan.length) return;
+  if (!range) return;
   const f = deps.fmt.format;
   if (pendingSeek != null) {
-    const need = countUpTo(pendingSeek);
-    showLoading(`Loading history up to ${fmtPlayhead(pendingSeek)}: ${f(fed)} of ${f(need)} commits`);
-  } else if (player && player.playing() && player.at_end() && fed < plan.length && !failed) {
-    showLoading(`Loading ahead… ${f(fed)} of ${f(plan.length)} commits`);
+    const listed = listing.nextPage < 1 || (plan.length && plan[plan.length - 1].k >= pendingSeek);
+    showLoading(`Loading history up to ${fmtPlayhead(pendingSeek)}: ${f(fed)}${listed ? ` of ${f(countUpTo(pendingSeek))}` : ''} commits`);
+  } else if (player && player.playing() && player.at_end() && fed < listing.total && !failed) {
+    showLoading(`Loading ahead… ${f(fed)} commits in`);
   } else if (fed === 0 && !failed) {
     showLoading('Loading the first commits…');
   } else {
@@ -428,8 +507,7 @@ function setUserPlaying(play) {
     failed = null;
     $('#play-msg').textContent = '';
   } else {
-    // paused: nothing more is asked for (what is already on its way still lands)
-    target = Math.max(fed, Math.min(target, nextAsk));
+    freeze();
   }
   player.set_playing(play && pendingSeek == null);
   syncToggle();
@@ -449,7 +527,7 @@ function syncToggle() {
   t.setAttribute('aria-pressed', String(!!playing));
 }
 
-/** Seconds per day: the chosen one, or (auto) the whole range in about a minute. */
+/** Seconds per day: the chosen one, or (auto) about AUTO_RATE commits a second on average. */
 function applySpeed() {
   if (!player) return;
   const v = $('#play-speed').value;
@@ -457,7 +535,8 @@ function applySpeed() {
   spd = +v;
   if (autoSpeed) {
     const days = Math.max(planSpan() / 86400, 1);
-    spd = Math.min(Math.max(60 / days, 0.02), 8);
+    const perDay = Math.max(listing.total, 1) / days;
+    spd = Math.min(Math.max(perDay / AUTO_RATE, 0.005), 20);
   }
   player.set_seconds_per_day(spd);
 }
@@ -466,6 +545,12 @@ const fmtDate = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { year
 const fmtDateTime = (ts) => new Date(ts * 1000).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 /** the playhead's label: with the time of day when the history spans only a few days */
 const fmtPlayhead = (ts) => (planSpan() < 4 * 86400 ? fmtDateTime(ts) : fmtDate(ts));
+/** where the playhead is: before the first commits arrive the player has no clock, so the start */
+function playheadTs() {
+  if (pendingSeek != null) return pendingSeek;
+  if (started) return Math.max(player.time(), range.t0);
+  return range ? range.t0 : null;
+}
 
 function tick() {
   if (raf || !player || !visible || $('#play-stage').hidden) return;
@@ -481,10 +566,10 @@ function tick() {
     }
     // playing: keep the next few seconds loaded (the only loading that happens on its own)
     if (started && player.playing() && !userPaused && !scrub.down && pendingSeek == null && !failed) {
+      const base = countUpTo(player.time());
       const horizon = player.time() + LOOKAHEAD_S * (86400 / Math.max(spd, 1e-3));
-      // (counted from the playhead, not from what has loaded, or it would run ahead of itself)
-      const n = Math.max(countUpTo(horizon), countUpTo(player.time()) + MIN_AHEAD);
-      if (n > target) want(n);
+      const g = { ts: horizon, min: base + MIN_AHEAD, max: base + MAX_AHEAD };
+      if (g.ts > goal.ts || g.min > goal.min || g.max !== goal.max) aim(g);
     }
     const t0 = performance.now();
     try {
@@ -497,11 +582,12 @@ function tick() {
     drawLabels();
     drawScrub();
     showProgress();
-    $('#play-date').textContent = fmtPlayhead(pendingSeek ?? player.time());
+    const at = playheadTs();
+    $('#play-date').textContent = at == null ? '' : fmtPlayhead(at);
     $('#play-stats').textContent =
-      `${deps.fmt.format(fed)} of ${deps.fmt.format(plan.length)} commits loaded (${deps.fmt.format(fromCache)} from this device) · ` +
+      `${deps.fmt.format(fed)} of ${deps.fmt.format(listing.total)} commits loaded (${deps.fmt.format(fromCache)} from this device) · ` +
       `${deps.fmt.format(player.live_files())} files · ${deps.fmt.format(player.instance_count())} shapes · ${frameMs.toFixed(1)} ms/frame`;
-    if (player.at_end() && fed >= plan.length && player.playing() && !scrub.down) {
+    if (player.at_end() && fed >= listing.total && listing.nextPage < 1 && player.playing() && !scrub.down) {
       player.set_playing(false);
       syncToggle();
     }
@@ -536,9 +622,7 @@ function drawLabels() {
 const SCRUB_PAD = 10;
 
 function planRange() {
-  if (!plan.length) return [0, 1];
-  const t0 = plan[0].ts, t1 = plan[plan.length - 1].ts;
-  return [t0, Math.max(t1, t0 + 60)];
+  return range ? [range.t0, range.t1] : [0, 1];
 }
 function planSpan() {
   const [t0, t1] = planRange();
@@ -555,12 +639,14 @@ function tsAt(x, w) {
 }
 /** the time of the last commit in the player (-Infinity: none yet) */
 function loadedEnd() {
-  return fed > 0 ? plan[fed - 1].ts : -Infinity;
+  return fed > 0 ? plan[fed - 1].k : -Infinity;
 }
-/** the plan's commit nearest `ts` */
+/** the listed commit nearest `ts`, or null past the listing */
 function nearestCommit(ts) {
+  if (!plan.length) return null;
+  if (listing.nextPage >= 1 && ts > plan[plan.length - 1].k + 86400) return null;
   let lo = 0, hi = plan.length - 1;
-  while (lo < hi) { const mid = (lo + hi) >> 1; if (plan[mid].ts < ts) lo = mid + 1; else hi = mid; }
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (plan[mid].k < ts) lo = mid + 1; else hi = mid; }
   if (lo > 0 && Math.abs(plan[lo - 1].ts - ts) <= Math.abs(plan[lo].ts - ts)) lo--;
   return plan[lo];
 }
@@ -572,14 +658,13 @@ function nearestCommit(ts) {
  *   there and plays on if it was playing (`wasPlaying`). A drag only marks the spot; the load
  *   starts when it is let go. */
 function seekTo(ts, coalesce = false, wasPlaying = null) {
-  if (!player || !plan.length) return;
-  ts = Math.min(Math.max(ts, plan[0].ts - 1), plan[plan.length - 1].ts);
-  const need = countUpTo(ts);
-  if (need <= fed) {
+  if (!player || !range) return;
+  ts = Math.min(Math.max(ts, range.t0 - 1), range.t1);
+  if (loadedThrough(ts)) {
     scrub.ghost = null;
     if (pendingSeek != null) { pendingSeek = null; syncToggle(); }
     // (an earlier far move stops loading; playing asks for its few seconds ahead again)
-    target = Math.max(fed, Math.min(target, nextAsk));
+    freeze();
     if (!started) return;
     if (coalesce) { scrub.pending = ts; tick(); return; }
     scrub.pending = null;
@@ -593,8 +678,8 @@ function seekTo(ts, coalesce = false, wasPlaying = null) {
   if (pendingSeek == null) pendWasPlaying = wasPlaying ?? (player.playing() && !userPaused);
   pendingSeek = ts;
   player.set_playing(false);
-  target = Math.max(fed, Math.min(target, nextAsk));
-  want(need, true);
+  aim({ ts }, true);
+  flush(); // (all of it may be on this device already)
   syncToggle();
   drawScrub();
   tick();
@@ -604,7 +689,7 @@ function initScrubber() {
   const c = $('#play-scrub');
   const xIn = (e) => e.clientX - c.getBoundingClientRect().left;
   c.addEventListener('pointerdown', (e) => {
-    if (!player || !plan.length) return;
+    if (!player || !range) return;
     c.setPointerCapture(e.pointerId);
     scrub.down = true;
     scrub.wasPlaying = pendingSeek != null ? pendWasPlaying : player.playing() && !userPaused;
@@ -627,7 +712,7 @@ function initScrubber() {
       seekTo(g, false, scrub.wasPlaying);
     } else if (scrub.wasPlaying && pendingSeek == null && !userPaused && player) {
       if (scrub.pending != null) { player.seek(scrub.pending); scrub.pending = null; }
-      if (!(player.at_end() && fed >= plan.length)) player.set_playing(true);
+      player.set_playing(true);
     }
     syncToggle();
     showTip();
@@ -636,13 +721,13 @@ function initScrubber() {
   c.addEventListener('pointercancel', release);
   c.addEventListener('pointerleave', () => { scrub.hoverX = null; showTip(); if (!raf) drawScrub(); });
   c.addEventListener('keydown', (e) => {
-    if (!player || !plan.length) return;
+    if (!player || !range) return;
     const span = planSpan();
-    const stepBy = (f) => seekTo((scrub.pending ?? pendingSeek ?? player.time()) + f * span);
+    const stepBy = (f) => seekTo((scrub.pending ?? pendingSeek ?? playheadTs()) + f * span);
     switch (e.key) {
       case 'ArrowRight': stepBy(e.shiftKey ? 0.1 : 0.01); break;
       case 'ArrowLeft': stepBy(e.shiftKey ? -0.1 : -0.01); break;
-      case 'Home': seekTo(plan[0].ts - 1); break;
+      case 'Home': seekTo(range.t0 - 1); break;
       // (End: the end of what has loaded; further is a click or a drag away)
       case 'End': if (fed) seekTo(loadedEnd()); break;
       case ' ': if (pendingSeek != null) cancelPending(); else setUserPlaying(!player.playing()); break;
@@ -656,13 +741,17 @@ function initScrubber() {
 function showTip() {
   const tip = $('#play-tip');
   const c = $('#play-scrub');
-  if (scrub.hoverX == null || !plan.length) { tip.hidden = true; return; }
+  if (scrub.hoverX == null || !range) { tip.hidden = true; return; }
   const ts = tsAt(scrub.hoverX, c.clientWidth);
   const near = nearestCommit(ts);
-  const more = countUpTo(ts) - fed;
   tip.innerHTML = '<b></b> <span class="muted"></span><span class="msg"></span>';
-  tip.querySelector('b').textContent = fmtDateTime(scrub.down && scrub.ghost == null && player ? player.time() : ts);
-  const note = more > 0 ? ` · ${scrub.down ? 'let go' : 'click'} to load ${deps.fmt.format(more)} more commit${more === 1 ? '' : 's'} up to here` : '';
+  tip.querySelector('b').textContent = fmtDateTime(scrub.down && scrub.ghost == null && started ? playheadTs() : ts);
+  let note = '';
+  if (!loadedThrough(ts)) {
+    const listed = listing.nextPage < 1 || (plan.length && plan[plan.length - 1].k >= ts);
+    const more = countUpTo(ts) - fed;
+    note = ` · ${scrub.down ? 'let go' : 'click'} to load ${listed ? `${deps.fmt.format(more)} more commit${more === 1 ? '' : 's'}` : 'the history'} up to here`;
+  }
   tip.querySelector('.muted').textContent = near ? `· ${near.author}${note}` : note;
   tip.querySelector('.msg').textContent = near ? near.msg : '';
   tip.hidden = false;
@@ -722,7 +811,7 @@ function drawScrub() {
   const accent = v('--accent'), muted = v('--muted'), grid = v('--grid'), fg = v('--fg'), line = v('--line');
   ctx.fillStyle = grid;
   ctx.fillRect(0, 0, w, h - 18);
-  if (!plan.length) {
+  if (!range) {
     ctx.fillStyle = muted;
     ctx.font = '12px system-ui, sans-serif';
     ctx.textBaseline = 'middle';
@@ -735,8 +824,15 @@ function drawScrub() {
 
   // commit density over the whole range: loaded bins bright, the rest dim
   const nb = Math.max(12, Math.floor((w - 2 * SCRUB_PAD) / 4));
-  const bins = new Uint32Array(nb);
-  for (const cm of plan) bins[Math.min(nb - 1, Math.floor(((cm.ts - t0) / (t1 - t0)) * nb))]++;
+  const bins = new Float64Array(nb);
+  const binOf = (ts) => Math.min(nb - 1, Math.max(0, Math.floor(((ts - t0) / (t1 - t0)) * nb)));
+  const weekly = deps.weekly();
+  if (weekly && weekly.weeksTs.length) {
+    // (the tracker's weekly counts: the whole range without listing it)
+    weekly.weeksTs.forEach((ws, i) => { if (ws + 7 * 86400 >= t0 && ws <= t1) bins[binOf(ws + 3.5 * 86400)] += weekly.commits[i]; });
+  } else {
+    for (const cm of plan) bins[binOf(cm.ts)]++;
+  }
   let max = 1;
   for (const b of bins) max = Math.max(max, b);
   const bw = (w - 2 * SCRUB_PAD) / nb;
@@ -757,12 +853,13 @@ function drawScrub() {
     ctx.fillStyle = accent;
     ctx.fillRect(SCRUB_PAD, base + 1, Math.max(0, xOf(doneTo, w) - SCRUB_PAD), 3);
   }
-  // what is on its way: the rail from the loaded end to the target, faint
-  if (target > fed && target > 0) {
+  // what is on its way: the rail from the loaded end to where the loader is headed, faint
+  const headed = pendingSeek ?? (nextAsk > fed ? plan[nextAsk - 1].k : null);
+  if (headed != null && headed > doneTo) {
     const from = doneTo > -Infinity ? xOf(doneTo, w) : SCRUB_PAD;
     ctx.globalAlpha = 0.4;
     ctx.fillStyle = accent;
-    ctx.fillRect(from, base + 1, Math.max(2, xOf(plan[target - 1].ts, w) - from), 3);
+    ctx.fillRect(from, base + 1, Math.max(2, xOf(headed, w) - from), 3);
     ctx.globalAlpha = 1;
   }
 

@@ -162,7 +162,7 @@ async function gh(path, { stats = false, onWait, cache = true } = {}) {
     if (!r.ok) throw new Error(`GitHub API error ${r.status}.`);
     const data = await r.json();
     if (cache) cacheSet(key, data);
-    return { data, cached: false, requests };
+    return { data, cached: false, requests, link: r.headers.get('link') };
   }
 }
 
@@ -1170,7 +1170,11 @@ $('#token-clear').addEventListener('click', () => {
   showTokenState();
   if (model) showTiming();
 });
-initPlayback({ gh, fmt, hasToken: () => !!token, getRate: () => rate });
+initPlayback({
+  gh, fmt, hasToken: () => !!token, getRate: () => rate,
+  // (the tracker's weekly commit counts: the playback's density bars over all time, free)
+  weekly: () => (model ? { weeksTs: model.weeksTs, commits: model.tl.weeks.map((w) => w.commits) } : null),
+});
 $('#token-remember').addEventListener('change', (e) => { if (token) storeToken(token, e.target.checked); });
 showTokenState();
 $('#board-more').addEventListener('click', () => { board.showAll = !board.showAll; renderBoard(); });

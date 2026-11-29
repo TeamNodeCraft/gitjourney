@@ -233,9 +233,8 @@
       <div class="chart-head"><h3>History playback</h3><span class="muted small" id="play-backend"></span></div>
       <div id="play-intro">
         <p class="muted small">Watch the project grow: every file a commit touched, by who touched it, Gource-style, drawn on your GPU (wgpu: WebGPU, or WebGL2).
-          GitHub gives a commit’s files one request at a time, so it plays the latest commits.</p>
+          It covers the whole history; each commit’s files load as the playhead reaches them.</p>
         <div class="play-row">
-          <select id="play-n" aria-label="How many commits"></select>
           <button type="button" id="play-load" class="primary">Load playback</button>
           <span id="play-cost" class="muted small"></span>
         </div>
@@ -254,7 +253,8 @@
         <button type="button" id="play-restart">Restart</button>
         <span class="muted small play-hint">Drag the timeline to scrub · ← → step · Space plays</span>
         <select id="play-speed" aria-label="Speed">
-          <option value="auto">Speed: auto (~1 min)</option>
+          <option value="auto">Speed: auto (~10 commits/s)</option>
+          <option value="0.01">1 day = 0.01 s</option>
           <option value="0.05">1 day = 0.05 s</option>
           <option value="0.25">1 day = 0.25 s</option>
           <option value="1">1 day = 1 s</option>
