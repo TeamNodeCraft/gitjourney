@@ -996,13 +996,23 @@ fn frame(u: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     (v, cross(u, v))
 }
 
-/// the n-th spot of a folder's ball of files (3D): the first on the folder's centre, then shells
-/// outward, spread by the golden angle
+/// the n-th spot of a folder's ball of files (3D): the first on the folder's centre, then outward
+/// (the radius grows as the cube root, so the ball fills evenly). The direction comes from the R2
+/// low-discrepancy sequence, whose two coordinates are independent: driving height and angle
+/// from one sequence (as a sunflower does in 2D) lines consecutive files up into twisted sheets.
 fn spiral3(n: usize) -> [f32; 3] {
-    let r = SPACING3 * (n as f32).cbrt();
-    let z = 1.0 - 2.0 * ((n as f32 * 0.618_034).fract());
-    let a = n as f32 * 2.399_963;
+    if n == 0 {
+        return [0.0; 3];
+    }
+    // (the plastic number's reciprocals)
+    const A1: f64 = 0.754_877_666_246_692_8;
+    const A2: f64 = 0.569_840_290_998_053_3;
+    let u = (0.5 + n as f64 * A1).fract() as f32;
+    let v = (0.5 + n as f64 * A2).fract() as f32;
+    let z = 1.0 - 2.0 * u;
+    let a = std::f32::consts::TAU * v;
     let s = (1.0 - z * z).max(0.0).sqrt();
+    let r = SPACING3 * (n as f32).cbrt();
     [r * s * a.cos(), r * s * a.sin(), r * z]
 }
 
@@ -1201,6 +1211,29 @@ mod tests {
         // and nothing to heal on a healthy frame
         s.step(1.0 / 60.0);
         assert_eq!(s.heals(), 1);
+    }
+
+    #[test]
+    fn three_d_file_balls_are_round_and_even() {
+        let pts: Vec<[f32; 3]> = (0..400).map(spiral3).collect();
+        // round: about the same spread along every axis, and no leaning between them
+        let mean = |f: &dyn Fn(&[f32; 3]) -> f32| pts.iter().map(f).sum::<f32>() / pts.len() as f32;
+        let var: Vec<f32> = (0..3).map(|i| mean(&|p| p[i] * p[i])).collect();
+        let (lo, hi) = var.iter().fold((f32::MAX, f32::MIN), |(l, h), &v| (l.min(v), h.max(v)));
+        assert!(hi / lo < 1.25, "axis spreads {var:?}");
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            let cov = mean(&|p| p[i] * p[j]) / (var[i] * var[j]).sqrt();
+            assert!(cov.abs() < 0.1, "axes {i},{j} lean together ({cov})");
+        }
+        // even: consecutive files are not lined up (no sheets): neighbours in order sit apart
+        let mut close = 0;
+        for w in pts.windows(2).skip(8) {
+            let d = (w[0][0] - w[1][0]).hypot(w[0][1] - w[1][1]).hypot(w[0][2] - w[1][2]);
+            if d < SPACING3 {
+                close += 1;
+            }
+        }
+        assert!(close < pts.len() / 10, "{close} consecutive pairs bunched");
     }
 
     #[test]

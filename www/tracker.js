@@ -999,6 +999,9 @@ async function restoreLines(m) {
       if (m === model) renderLinesBox();
       if (!base) return null;
       try {
+        // (a count already running in the helper: show its progress here)
+        const st = await (await fetch(`${base}/lines/status?repo=${encodeURIComponent(repo)}`, { cache: 'no-store' })).json();
+        if ((st.state === 'cloning' || st.state === 'counting') && m === model && !linesJob) countLocally(false);
         const r = await fetch(`${base}/lines?repo=${encodeURIComponent(repo)}`, { cache: 'no-store' });
         return r.ok ? parseLocalLines(await r.text()) : null;
       } catch { return null; }
@@ -1127,7 +1130,9 @@ async function countWithGraphql() {
   }
 }
 
-async function countLocally() {
+/** A local count: started here, or (`start` false) one the helper is already running, whose
+ * progress the page picks up when it opens. */
+async function countLocally(start = true) {
   const m = model;
   const base = await historyHelper();
   if (!base) { helperUp = false; renderLinesBox(); return; }
@@ -1135,9 +1140,9 @@ async function countLocally() {
   linesJob = { kind: 'local', abort: () => { stop = true; } };
   renderLinesBox();
   const q = `repo=${encodeURIComponent(m.repo)}`;
-  linesProgress(0, 'Starting the full clone…');
+  linesProgress(0, start ? 'Starting the full clone…' : 'Counting already under way…');
   try {
-    await fetch(`${base}/lines/start?${q}`, { cache: 'no-store' });
+    if (start) await fetch(`${base}/lines/start?${q}`, { cache: 'no-store' });
     for (;;) {
       await sleep(1000);
       if (stop || m !== model) throw new Error('cancelled');
