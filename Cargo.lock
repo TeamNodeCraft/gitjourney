@@ -192,21 +192,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
-name = "gitstory-core"
+name = "gitjourney-core"
 version = "0.1.0"
 
 [[package]]
-name = "gitstory-history"
+name = "gitjourney-history"
 version = "0.1.0"
 dependencies = [
- "gitstory-core",
+ "gitjourney-core",
 ]
 
 [[package]]
-name = "gitstory-viz"
+name = "gitjourney-viz"
 version = "0.1.0"
 dependencies = [
- "gitstory-core",
+ "gitjourney-core",
  "js-sys",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -215,10 +215,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "gitstory-web"
+name = "gitjourney-web"
 version = "0.1.0"
 dependencies = [
- "gitstory-core",
+ "gitjourney-core",
 ]
 
 [[package]]

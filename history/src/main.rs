@@ -17,12 +17,12 @@
 //!   `git log --numstat` once, keeps only the counts and deletes the clone;
 //!   `GET /lines/status?repo=` reports it (`{"state":"cloning|counting|done|error|idle",
 //!   "percent":…,"detail":…}`); `GET /lines?repo=` serves the saved counts (404 until counted):
-//!   `#gitstory-lines 1 <head> <counted-at>`, then `sha<TAB>time<TAB>added<TAB>removed<TAB>files`
+//!   `#gitjourney-lines 1 <head> <counted-at>`, then `sha<TAB>time<TAB>added<TAB>removed<TAB>files`
 //!   per commit, oldest first.
-//! - `GET /health`: `gitstory-history 1`, for the page to find the helper.
+//! - `GET /health`: `gitjourney-history 1`, for the page to find the helper.
 //!
 //! It listens on 127.0.0.1 only (HISTORY_ADDR to change it) and keeps its clones in
-//! HISTORY_CACHE (default: ~/.cache/gitstory-history). Public repositories only: git is run with
+//! HISTORY_CACHE (default: ~/.cache/gitjourney-history). Public repositories only: git is run with
 //! no credentials and no prompts.
 
 use std::collections::HashMap;
@@ -41,7 +41,7 @@ fn cache_dir() -> PathBuf {
         return PathBuf::from(d);
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    home.join(".cache").join("gitstory-history")
+    home.join(".cache").join("gitjourney-history")
 }
 
 /// `owner/name` with GitHub's allowed characters only (it becomes a path and a URL).
@@ -175,7 +175,7 @@ fn loc(repo: &str) -> Result<String, String> {
         let mut m = meta.split(' ');
         let (mode, kind, oid) = (m.next().unwrap_or(""), m.next().unwrap_or(""), m.next().unwrap_or(""));
         // (blobs only, no symlinks; and only the languages counted)
-        if kind == "blob" && mode != "120000" && gitstory_core::loc::language_of(path).is_some() {
+        if kind == "blob" && mode != "120000" && gitjourney_core::loc::language_of(path).is_some() {
             files.push((oid.to_string(), path.to_string()));
         }
     }
@@ -193,7 +193,7 @@ fn loc(repo: &str) -> Result<String, String> {
         }
     });
     let mut out = BufReader::new(child.stdout.take().ok_or("no stdout")?);
-    let mut tally = gitstory_core::loc::Tally::default();
+    let mut tally = gitjourney_core::loc::Tally::default();
     let mut header = String::new();
     let mut buf = Vec::new();
     for (_, path) in &files {
@@ -370,7 +370,7 @@ fn count_lines(repo: &str) -> Result<(), String> {
     let out = BufReader::new(child.stdout.take().ok_or("no stdout")?);
     let mut result = String::new();
     let counted_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    result.push_str(&format!("#gitstory-lines 1 {head} {counted_at}\n"));
+    result.push_str(&format!("#gitjourney-lines 1 {head} {counted_at}\n"));
     let (mut cur, mut adds, mut dels, mut files, mut n) = (String::new(), 0u64, 0u64, 0u64, 0u64);
     let flush = |result: &mut String, cur: &str, adds: u64, dels: u64, files: u64| {
         if !cur.is_empty() {
@@ -469,7 +469,7 @@ fn handle(mut s: TcpStream) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     match (method, path) {
         ("OPTIONS", _) => respond(&mut s, "204 No Content", "text/plain", b"", &[("Access-Control-Allow-Methods", "GET".into()), ("Access-Control-Allow-Headers", "*".into())]),
-        ("GET", "/health") => respond(&mut s, "200 OK", "text/plain", b"gitstory-history 1", &[]),
+        ("GET", "/health") => respond(&mut s, "200 OK", "text/plain", b"gitjourney-history 1", &[]),
         ("GET", "/history") => {
             let Some(repo) = query_param(query, "repo").filter(|r| valid_repo(r)) else {
                 return respond(&mut s, "400 Bad Request", "text/plain", b"repo=owner/name", &[]);

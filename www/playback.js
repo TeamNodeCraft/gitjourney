@@ -15,7 +15,7 @@
 // stats, so the whole range shows without listing it.
 
 const $ = (s) => document.querySelector(s);
-/** The history helper (history/: `cargo run -p gitstory-history`): when it runs, the whole history
+/** The history helper (history/: `cargo run -p gitjourney-history`): when it runs, the whole history
  * comes from git in one response and the playback uses no API requests at all. */
 const HELPERS = ['http://127.0.0.1:8787'];
 let helper = null; // the helper's base URL, when one answered
@@ -139,7 +139,7 @@ async function findHelper() {
   for (const base of HELPERS) {
     try {
       const r = await fetch(base + '/health', { signal: AbortSignal.timeout(500), cache: 'no-store' });
-      if (r.ok && (await r.text()).startsWith('gitstory-history')) { helper = base; if (deps) showCost(); return base; }
+      if (r.ok && (await r.text()).startsWith('gitjourney-history')) { helper = base; if (deps) showCost(); return base; }
     } catch {}
   }
   helper = null;
@@ -198,7 +198,7 @@ async function ensurePlayer() {
   if (player) return player;
   if (!creating) {
     creating = (async () => {
-      viz = await import('./viz/gitstory_viz.js');
+      viz = await import('./viz/gitjourney_viz.js');
       await viz.default();
       const canvas = $('#play-canvas');
       sizeCanvas();
@@ -244,7 +244,7 @@ function db() {
   if (!dbOpen) {
     dbOpen = new Promise((resolve) => {
       try {
-        const r = indexedDB.open('gitstory-playback', 1);
+        const r = indexedDB.open('gitjourney-playback', 1);
         r.onupgradeneeded = () => r.result.createObjectStore('commits');
         r.onsuccess = () => resolve(r.result);
         r.onerror = () => resolve(null);
@@ -823,12 +823,12 @@ async function recover(why) {
 // In both, drag on the picture to turn it; pinch (or Ctrl + scroll) to zoom. The choice is
 // remembered on this device.
 let dim = '2';
-try { dim = localStorage.getItem('gitstory-dim') || (localStorage.getItem('gitstory-3d') === '1' ? '3' : '2'); } catch {}
+try { dim = localStorage.getItem('gitjourney-dim') || (localStorage.getItem('gitjourney-3d') === '1' ? '3' : '2'); } catch {}
 if (!['2', '3', '4'].includes(dim)) dim = '2';
 
 function setDim(d) {
   dim = d;
-  try { localStorage.setItem('gitstory-dim', d); } catch {}
+  try { localStorage.setItem('gitjourney-dim', d); } catch {}
   for (const b of document.querySelectorAll('#play-dim button')) b.setAttribute('aria-selected', String(b.dataset.dim === d));
   $('#play-stage').classList.toggle('three-d', d !== '2');
   if (player) {

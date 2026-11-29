@@ -1,11 +1,11 @@
 [package]
-name = "gitstory-web"
+name = "gitjourney-web"
 version = "0.1.0"
 edition = "2021"
 
-# The thin wasm layer: plain `extern "C"` exports over gitstory-core, no wasm-bindgen.
+# The thin wasm layer: plain `extern "C"` exports over gitjourney-core, no wasm-bindgen.
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-gitstory-core = { path = "../core" }
+gitjourney-core = { path = "../core" }

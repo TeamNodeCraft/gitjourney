@@ -1,5 +1,5 @@
 // GitHub tracker: fetches a public repo's stats from the GitHub API, builds its timeline in wasm
-// (gitstory_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
+// (gitjourney_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
 
 import { initPlayback, resetPlayback, playbackTokenChanged, historyHelper } from './playback.js';
 
@@ -930,7 +930,7 @@ const linesDbOpen = (() => {
   let p = null;
   return () => (p ??= new Promise((resolve) => {
     try {
-      const r = indexedDB.open('gitstory-lines', 1);
+      const r = indexedDB.open('gitjourney-lines', 1);
       r.onupgradeneeded = () => r.result.createObjectStore('counts');
       r.onsuccess = () => resolve(r.result);
       r.onerror = r.onblocked = () => resolve(null);
@@ -950,7 +950,7 @@ async function linesCache(repo, value) {
   });
 }
 
-/** The helper's saved counts: "#gitstory-lines 1 <head> <at>", then sha, time, added, removed, files. */
+/** The helper's saved counts: "#gitjourney-lines 1 <head> <at>", then sha, time, added, removed, files. */
 function parseLocalLines(text) {
   const lines = text.split('\n');
   const head = lines[0].split(' ');
@@ -1736,7 +1736,7 @@ new ResizeObserver(() => {
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
 
 try {
-  const { instance } = await WebAssembly.instantiateStreaming(fetch('gitstory_web.wasm'), {});
+  const { instance } = await WebAssembly.instantiateStreaming(fetch('gitjourney_web.wasm'), {});
   wasm = instance.exports;
   setStatus('');
   $('#go').disabled = !$('#repo').value.trim();

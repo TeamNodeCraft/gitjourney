@@ -3,11 +3,11 @@
 # project's native crates, building relax the first time. relax is for the edit-run loop only:
 # the site itself is built by cargo (build.sh).
 #
-#   scripts/relax.sh run gitstory-core          the processing harness; edits patch in live
-#   scripts/relax.sh test --live gitstory-core  tests re-run on save
-#   scripts/relax.sh run gitstory-history       the history helper (the playback's local git)
+#   scripts/relax.sh run gitjourney-core          the processing harness; edits patch in live
+#   scripts/relax.sh test --live gitjourney-core  tests re-run on save
+#   scripts/relax.sh run gitjourney-history       the history helper (the playback's local git)
 #
-# A gitstory-* package is run from its own folder, as relax wants.
+# A gitjourney-* package is run from its own folder, as relax wants.
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 relax="$root/vendor/relax"
@@ -24,12 +24,12 @@ if [ ! -x "$bin" ]; then
   cargo build --release --manifest-path "$relax/Cargo.toml" -p relax-runner --bin relax >&2
 fi
 
-# run from the package's folder: the last gitstory-* argument names it
+# run from the package's folder: the last gitjourney-* argument names it
 pkg=""
 for a in "$@"; do
-  case "$a" in gitstory-*) pkg="$a" ;; esac
+  case "$a" in gitjourney-*) pkg="$a" ;; esac
 done
-if [ -n "$pkg" ] && [ -d "$root/${pkg#gitstory-}" ]; then
-  cd "$root/${pkg#gitstory-}"
+if [ -n "$pkg" ] && [ -d "$root/${pkg#gitjourney-}" ]; then
+  cd "$root/${pkg#gitjourney-}"
 fi
 exec "$bin" "$@"

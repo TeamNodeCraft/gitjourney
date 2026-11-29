@@ -2,11 +2,11 @@
 //! input into it, calls the function, reads the result and frees the buffer (`dealloc_u32`).
 //!
 //! - `timeline_build` turns packed per-contributor weekly stats into the flat f64 timeline at
-//!   `timeline_ptr()` (layout: gitstory_core::timeline::Timeline::encode); `leaderboard_build` and
+//!   `timeline_ptr()` (layout: gitjourney_core::timeline::Timeline::encode); `leaderboard_build` and
 //!   `author_detail` read the same stats, kept here.
 //! - `days_summary`, `punch_summary`, `rolling_mean`: the day-level detail, at `result_ptr()`.
 
-use gitstory_core::timeline;
+use gitjourney_core::timeline;
 use std::cell::RefCell;
 
 /// A buffer of `n` u32s (4-byte aligned), for the JS to fill.
@@ -86,7 +86,7 @@ pub extern "C" fn result_ptr() -> *const f64 {
 #[no_mangle]
 pub unsafe extern "C" fn days_summary(ptr: *const u32, len: usize) -> i32 {
     let counts = if len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
-    let d = gitstory_core::activity::days(counts);
+    let d = gitjourney_core::activity::days(counts);
     let o = |v: Option<usize>| v.map_or(-1.0, |v| v as f64);
     put_result([d.total as f64, d.active as f64, d.longest_streak as f64, o(d.longest_end), d.current_streak as f64, o(d.busiest), d.max as f64])
 }
@@ -99,7 +99,7 @@ pub unsafe extern "C" fn days_summary(ptr: *const u32, len: usize) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn punch_summary(ptr: *const u32, len: usize) -> i32 {
     let cells = if len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
-    let Some(p) = gitstory_core::activity::punch(cells) else { return -1 };
+    let Some(p) = gitjourney_core::activity::punch(cells) else { return -1 };
     let o = |v: Option<usize>| v.map_or(-1.0, |v| v as f64);
     let head = [p.total as f64, o(p.peak_day), o(p.peak_hour), p.max as f64, p.weekend as f64];
     put_result(head.into_iter().chain(p.by_day.map(|v| v as f64)).chain(p.by_hour.map(|v| v as f64)))
@@ -112,7 +112,7 @@ pub unsafe extern "C" fn punch_summary(ptr: *const u32, len: usize) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn rolling_mean(ptr: *const u32, len: usize, window: usize) -> i32 {
     let counts = if len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
-    put_result(gitstory_core::activity::rolling_mean(counts, window).into_iter().map(|v| v as f64))
+    put_result(gitjourney_core::activity::rolling_mean(counts, window).into_iter().map(|v| v as f64))
 }
 
 /// Contributor `index`'s detail over the stats the last timeline_build was given: 9 f64s at

@@ -1,10 +1,10 @@
-//! A native harness for the processing: `scripts/relax.sh run gitstory-core` (from core/) runs this
+//! A native harness for the processing: `scripts/relax.sh run gitjourney-core` (from core/) runs this
 //! under the JIT, so an edit to timeline.rs or gource.rs patches into the running loop. Each pass
 //! times the timeline on synthetic repositories (contributors x weeks) and the playback's
 //! simulation on a synthetic history, and prints checksums so a change in the output shows.
 
-use gitstory_core::gource::{Action, Sim};
-use gitstory_core::timeline;
+use gitjourney_core::gource::{Action, Sim};
+use gitjourney_core::timeline;
 use std::time::{Duration, Instant};
 
 fn ms(t: Instant) -> f64 {

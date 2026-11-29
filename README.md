@@ -59,11 +59,11 @@ commits and trees, no file contents) per repository and answers
 default branch, and `GET /loc?repo=owner/name` with lines of code by language in the latest
 commit (counted from a depth-1 snapshot clone, cached per commit; `core/src/loc.rs`). It listens
 on 127.0.0.1 only and clones public repositories only. Clones live in
-`~/.cache/gitstory-history` (`HISTORY_CACHE` to change it).
+`~/.cache/gitjourney-history` (`HISTORY_CACHE` to change it).
 
 ```sh
-scripts/relax.sh run gitstory-history     # under relax
-cargo run --release -p gitstory-history   # or plain cargo
+scripts/relax.sh run gitjourney-history     # under relax
+cargo run --release -p gitjourney-history   # or plain cargo
 ```
 
 The page finds it by itself, served locally or from GitHub Pages. (From the https Pages site,
@@ -80,7 +80,7 @@ history/  the history helper (native)
 www/      the site: index.html, tracker.js, playback.js, brand/ (the wordmark, light and dark)
 brand-source/   the traced wordmark; scripts/wordmark.py cleans it into www/brand/
 vendor/relax   relax, the developer JIT, as a git submodule (development only)
-scripts/relax.sh   builds relax from the submodule once and runs it on a gitstory-* package
+scripts/relax.sh   builds relax from the submodule once and runs it on a gitjourney-* package
 .github/workflows/pages.yml   builds the site and publishes it to GitHub Pages
 ```
 
@@ -102,9 +102,9 @@ is a submodule (`git clone --recurse-submodules`, or `git submodule update --ini
 first time `scripts/relax.sh` runs:
 
 ```sh
-scripts/relax.sh run gitstory-core          # the harness (core/src/main.rs): timeline + playback timings
-scripts/relax.sh test --live gitstory-core  # tests re-run on save
-scripts/relax.sh run gitstory-history       # the history helper
+scripts/relax.sh run gitjourney-core          # the harness (core/src/main.rs): timeline + playback timings
+scripts/relax.sh test --live gitjourney-core  # tests re-run on save
+scripts/relax.sh run gitjourney-history       # the history helper
 ```
 
 `PASSES=100` keeps the harness running, so you can edit `core/src/*.rs` while it runs. The site

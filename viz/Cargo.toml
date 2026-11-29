@@ -1,16 +1,16 @@
 [package]
-name = "gitstory-viz"
+name = "gitjourney-viz"
 version = "0.1.0"
 edition = "2021"
 
-# The Gource-style playback: the simulation is gitstory-core's (gource.rs); this crate draws it with
+# The Gource-style playback: the simulation is gitjourney-core's (gource.rs); this crate draws it with
 # wgpu (WebGPU, or WebGL2 where the browser has no WebGPU). Loaded by the page only when someone
 # opens the playback, so its size never slows the rest of the page.
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-gitstory-core = { path = "../core" }
+gitjourney-core = { path = "../core" }
 wgpu = { version = "24", default-features = false, features = ["wgsl", "webgpu", "webgl"] }
 # (pinned: the wasm-bindgen CLI that build.sh runs must be the same version)
 wasm-bindgen = "=0.2.100"
