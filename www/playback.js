@@ -996,9 +996,8 @@ function stopRecording(now = false) {
   syncRecordButton();
 }
 
-// The outro: the last frame fades out (0.8 s), the end card fades in (0.6 s) and holds:
-// "visualisation / made with" over the gitJourney wordmark, the git-pipes throbber running as on
-// the page, and the repository.
+// The outro: the last frame fades out (0.8 s), the end card fades in (0.6 s) and holds: the
+// gitJourney wordmark, the git-pipes throbber running as on the page, and the repository.
 const OUTRO = { fade: 0.8, cardIn: 0.6, total: 4.4 };
 const wordmark = new Image();
 wordmark.src = 'brand/gitjourney-dark.svg';
@@ -1025,15 +1024,10 @@ function outroFrame() {
   const a = Math.min(1, Math.max(0, (t - OUTRO.fade) / OUTRO.cardIn));
   if (a > 0) {
     g.globalAlpha = a;
-    // "visualisation / made with" over the wordmark, centred a little above the middle
+    // the wordmark, centred a little above the middle
     const ww = Math.min(W * 0.62, 560 * k), wh = ww * (619 / 2012);
-    const cy = H * 0.46;
+    const cy = H * 0.44;
     g.textAlign = 'center';
-    g.textBaseline = 'alphabetic';
-    g.fillStyle = 'rgba(232,234,240,0.82)';
-    g.font = `500 ${17 * k}px system-ui, -apple-system, sans-serif`;
-    g.fillText('visualisation', W / 2, cy - wh / 2 - 34 * k);
-    g.fillText('made with', W / 2, cy - wh / 2 - 12 * k);
     if (wordmark.complete && wordmark.naturalWidth) g.drawImage(wordmark, (W - ww) / 2, cy - wh / 2, ww, wh);
     // the throbber under it, timed from when the card appears, and the repository
     drawThrobber(g, W / 2, cy + wh / 2 + 34 * k, 180 * k, t - OUTRO.fade);
@@ -1100,7 +1094,7 @@ function drawThrobber(g, cx, cy, w, t) {
   g.restore();
 }
 
-/** This frame into the recording: the picture, the names over it, the date, a small mark. */
+/** This frame into the recording: the picture, the names over it, the date, the logo and repository. */
 function recordFrame() {
   if (!rec) return;
   const src = $('#play-canvas'), c = rec.canvas, g = rec.ctx;
@@ -1112,14 +1106,20 @@ function recordFrame() {
   const k = c.width / Math.max(1, $('#play-stage').clientWidth);
   if (logOpen && !$('#play-log').hidden) drawLogInto(g, k);
   drawDateInto(g, k);
+  // the gitJourney logo in the top right with the repository beside it (the buttons there aren't
+  // recorded; one line, clear of the commit log under that corner)
   g.save();
   g.scale(k, k);
+  const lw = 96, lh = lw * (619 / 2012), right = c.width / k - 14, top = 10;
+  g.globalAlpha = 0.9;
+  if (wordmark.complete && wordmark.naturalWidth) g.drawImage(wordmark, right - lw, top, lw, lh);
   g.font = '600 12px system-ui, -apple-system, sans-serif';
-  g.fillStyle = 'rgba(255,255,255,0.55)';
-  // (top right: the buttons there aren't recorded, and the commit log may take the bottom)
+  g.fillStyle = 'rgba(255,255,255,0.7)';
+  g.shadowColor = '#000';
+  g.shadowBlur = 3;
   g.textAlign = 'right';
-  g.textBaseline = 'top';
-  g.fillText(`gitJourney · ${repo}`, c.width / k - 14, 16);
+  g.textBaseline = 'middle';
+  g.fillText(repo, right - lw - 10, top + lh / 2 + 1);
   g.restore();
 }
 
