@@ -24,7 +24,10 @@
     body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, -apple-system, sans-serif; }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
-    main { max-width: 1200px; margin: 0 auto; padding: 0 16px 48px; }
+    /* (at least the window's height, so with little on it, such as before a repository is loaded,
+       the footer sits at the bottom: the spacer before it takes up what's left) */
+    main { max-width: 1200px; margin: 0 auto; padding: 0 16px 48px; min-height: 100vh; min-height: 100dvh; box-sizing: border-box; display: flex; flex-direction: column; }
+    main > .foot-spacer { flex: 1; }
 
     header.hero { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 48px 0 24px; transition: padding .2s; }
     body.loaded header.hero { padding-top: 24px; }
@@ -664,6 +667,7 @@
     </div>
   </section>
 
+  <div class="foot-spacer" aria-hidden="true"></div>
   <footer>
     <p class="foot-lead">gitJourney · data from the public GitHub API (or your local git, with the history helper), processed in this tab: Rust compiled to WebAssembly, the playback drawn with wgpu.</p>
     <div class="foot-cols">
