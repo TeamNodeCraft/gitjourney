@@ -178,7 +178,15 @@
     #play-labels { pointer-events: none; }
     #play-date { position: absolute; left: 14px; top: 10px; color: #fff; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; text-shadow: 0 1px 3px #000; pointer-events: none; }
     #play-loading { position: absolute; right: 12px; top: 12px; color: #cfd3dc; font-size: 12px; background: rgb(0 0 0 / .5); padding: 3px 8px; border-radius: 6px; pointer-events: none; }
-    #play-seek { flex: 1; min-width: 140px; accent-color: var(--accent); }
+    #play-scrub-wrap { position: relative; margin: 0 0 8px; }
+    #play-scrub { display: block; width: 100%; height: 64px; cursor: ew-resize; touch-action: none; border-radius: 6px; }
+    #play-scrub:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    #play-tip { position: absolute; bottom: 70px; transform: translateX(-50%); max-width: min(420px, 90%); pointer-events: none; z-index: 3;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; box-shadow: 0 4px 16px rgb(0 0 0 / .18); }
+    #play-tip b { font-variant-numeric: tabular-nums; }
+    #play-tip .msg { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #play-controls .play-hint { margin-right: auto; }
+    #play-speed { margin-left: auto; }
     .play-foot { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
     #play-msg { color: var(--del); }
 
@@ -237,10 +245,14 @@
         <div id="play-date"></div>
         <div id="play-loading" hidden></div>
       </div>
+      <div id="play-scrub-wrap" hidden>
+        <canvas id="play-scrub" tabindex="0" role="slider" aria-label="Playback position: drag, click, or use the arrow keys"></canvas>
+        <div id="play-tip" hidden></div>
+      </div>
       <div id="play-controls" class="play-row" hidden>
         <button type="button" id="play-toggle" aria-pressed="true">Pause</button>
         <button type="button" id="play-restart">Restart</button>
-        <input type="range" id="play-seek" step="1" aria-label="Playback position">
+        <span class="muted small play-hint">Drag the timeline to scrub · ← → step · Space plays</span>
         <select id="play-speed" aria-label="Speed">
           <option value="auto">Speed: auto (~1 min)</option>
           <option value="0.05">1 day = 0.05 s</option>

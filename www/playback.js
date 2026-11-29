@@ -14,7 +14,12 @@ let player = null;
 let creating = null;
 let repo = null;
 let gen = 0; // bumped to cancel a load (another repo, or a new load)
-let raf = 0, last = 0, visible = true, dragging = false;
+let raf = 0, last = 0, visible = true;
+// the commits the playback will cover, oldest first, from the commit list (before their files
+// load): { ts, author, msg }; the scrubber draws their density over the whole range
+let plan = [];
+// the scrubber: pointer state, hover x, and a seek waiting for the next frame
+const scrub = { down: false, wasPlaying: false, hoverX: null, pending: null };
 let loaded = 0, wanted = 0, autoSpeed = true;
 let frameMs = 0;
 
@@ -28,9 +33,7 @@ export function initPlayback(d) {
     syncToggle();
   });
   $('#play-restart').addEventListener('click', () => { if (player) { player.seek(player.start() - 1); player.set_playing(true); syncToggle(); } });
-  const seek = $('#play-seek');
-  seek.addEventListener('input', () => { dragging = true; if (player) player.seek(+seek.value); });
-  seek.addEventListener('change', () => { dragging = false; });
+  initScrubber();
   $('#play-speed').addEventListener('change', applySpeed);
   new ResizeObserver(resize).observe($('#play-stage'));
   new IntersectionObserver((es) => { visible = es[0].isIntersecting; if (visible) tick(); }).observe($('#play-stage'));
@@ -42,8 +45,10 @@ export function resetPlayback(newRepo) {
   repo = newRepo;
   loaded = wanted = 0;
   if (player) player.reset();
+  plan = [];
   $('#play-stage').hidden = true;
   $('#play-controls').hidden = true;
+  $('#play-scrub-wrap').hidden = true;
   $('#play-intro').hidden = false;
   $('#play-load').disabled = false;
   $('#play-msg').textContent = '';
@@ -169,8 +174,10 @@ async function load(n) {
   wanted = n;
   autoSpeed = $('#play-speed').value === 'auto';
   $('#play-intro').hidden = true;
+  plan = [];
   $('#play-stage').hidden = false;
   $('#play-controls').hidden = false;
+  $('#play-scrub-wrap').hidden = false;
   resize();
   showLoading(`Listing the latest ${deps.fmt.format(n)} commits…`);
 
@@ -188,7 +195,17 @@ async function load(n) {
     if (my === gen) stopWith(e);
     return;
   }
-  const shas = list.slice(0, n).map((c) => c.sha).reverse(); // oldest first
+  const chosen = list.slice(0, n).reverse(); // oldest first
+  const shas = chosen.map((c) => c.sha);
+  plan = chosen
+    .map((c) => ({
+      ts: Date.parse(c.commit?.author?.date ?? c.commit?.committer?.date ?? '') / 1000,
+      author: c.author?.login ?? c.commit?.author?.name ?? 'unknown',
+      msg: (c.commit?.message ?? '').split('\n')[0],
+    }))
+    .filter((c) => !Number.isNaN(c.ts))
+    .sort((a, b) => a.ts - b.ts);
+  drawScrub();
   wanted = shas.length;
   if (!shas.length) { stopWith(new Error('This repository has no commits.')); return; }
 
@@ -245,6 +262,7 @@ function stopWith(e) {
   if (!player || player.commit_count() === 0) {
     $('#play-stage').hidden = true;
     $('#play-controls').hidden = true;
+    $('#play-scrub-wrap').hidden = true;
     $('#play-intro').hidden = false;
   }
 }
@@ -274,6 +292,9 @@ function applySpeed() {
 }
 
 const fmtDate = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+const fmtDateTime = (ts) => new Date(ts * 1000).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+/** the playhead's label: with the time of day when the history spans only a few days */
+const fmtPlayhead = (ts) => (planSpan() < 4 * 86400 ? fmtDateTime(ts) : fmtDate(ts));
 
 function tick() {
   if (raf || !player || !visible || $('#play-stage').hidden) return;
@@ -284,6 +305,10 @@ function tick() {
     const dt = Math.min((now - last) / 1000, 0.1);
     last = now;
     if (autoSpeed && wanted && loaded < wanted) applySpeed();
+    if (scrub.pending != null) {
+      player.seek(scrub.pending);
+      scrub.pending = null;
+    }
     const t0 = performance.now();
     try {
       player.frame(dt);
@@ -293,15 +318,12 @@ function tick() {
     }
     frameMs = frameMs * 0.9 + (performance.now() - t0) * 0.1;
     drawLabels();
-    const seek = $('#play-seek');
-    seek.min = player.start();
-    seek.max = Math.max(player.end(), player.start() + 1);
-    if (!dragging) seek.value = player.time();
-    $('#play-date').textContent = fmtDate(player.time());
+    drawScrub();
+    $('#play-date').textContent = fmtPlayhead(player.time());
     $('#play-stats').textContent =
       `${deps.fmt.format(player.commit_count())} commits · ${deps.fmt.format(player.live_files())} files · ` +
       `${deps.fmt.format(player.instance_count())} shapes · ${frameMs.toFixed(1)} ms/frame`;
-    if (player.at_end() && loaded >= wanted && player.playing()) {
+    if (player.at_end() && loaded >= wanted && player.playing() && !scrub.down) {
       player.set_playing(false);
       syncToggle();
     }
@@ -329,4 +351,243 @@ function drawLabels() {
     ctx.fillText(name, v[i + 1] + 13, v[i + 2]);
   }
   ctx.globalAlpha = 1;
+}
+
+// ------------------------------------------------------------ the scrubber
+
+const SCRUB_PAD = 10;
+
+function planRange() {
+  if (!plan.length) return [0, 1];
+  const t0 = plan[0].ts, t1 = plan[plan.length - 1].ts;
+  return [t0, Math.max(t1, t0 + 60)];
+}
+function planSpan() {
+  const [t0, t1] = planRange();
+  return t1 - t0;
+}
+function xOf(ts, w) {
+  const [t0, t1] = planRange();
+  return SCRUB_PAD + ((ts - t0) / (t1 - t0)) * (w - 2 * SCRUB_PAD);
+}
+function tsAt(x, w) {
+  const [t0, t1] = planRange();
+  const f = Math.min(Math.max((x - SCRUB_PAD) / Math.max(w - 2 * SCRUB_PAD, 1), 0), 1);
+  return t0 + f * (t1 - t0);
+}
+/** the playback can only go where its files have loaded */
+function clampLoaded(ts) {
+  if (!player || player.commit_count() === 0) return null;
+  return Math.min(Math.max(ts, player.start() - 1), player.end());
+}
+/** the plan's commit nearest `ts` */
+function nearestCommit(ts) {
+  let lo = 0, hi = plan.length - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (plan[mid].ts < ts) lo = mid + 1; else hi = mid; }
+  if (lo > 0 && Math.abs(plan[lo - 1].ts - ts) <= Math.abs(plan[lo].ts - ts)) lo--;
+  return plan[lo];
+}
+
+/** Seeks: at once (a click, a key), or (`coalesce`, while dragging) at the next frame, so a fast
+ * drag replays the history once a frame rather than once a pointer event. */
+function seekTo(ts, coalesce = false) {
+  const t = clampLoaded(ts);
+  if (t == null) return;
+  if (coalesce) {
+    scrub.pending = t;
+    tick();
+    return;
+  }
+  scrub.pending = null;
+  player.seek(t);
+  drawScrub();
+  $('#play-date').textContent = fmtPlayhead(player.time());
+}
+
+function initScrubber() {
+  const c = $('#play-scrub');
+  const xIn = (e) => e.clientX - c.getBoundingClientRect().left;
+  c.addEventListener('pointerdown', (e) => {
+    if (!player || !plan.length) return;
+    c.setPointerCapture(e.pointerId);
+    scrub.down = true;
+    scrub.wasPlaying = player.playing();
+    player.set_playing(false);
+    seekTo(tsAt(xIn(e), c.clientWidth));
+    e.preventDefault();
+  });
+  c.addEventListener('pointermove', (e) => {
+    scrub.hoverX = xIn(e);
+    if (scrub.down) seekTo(tsAt(scrub.hoverX, c.clientWidth), true);
+    showTip();
+    if (!raf) drawScrub();
+  });
+  const release = () => {
+    if (!scrub.down) return;
+    scrub.down = false;
+    if (scrub.wasPlaying && player && !player.at_end()) player.set_playing(true);
+    syncToggle();
+  };
+  c.addEventListener('pointerup', release);
+  c.addEventListener('pointercancel', release);
+  c.addEventListener('pointerleave', () => { scrub.hoverX = null; showTip(); if (!raf) drawScrub(); });
+  c.addEventListener('keydown', (e) => {
+    if (!player || !plan.length) return;
+    const span = planSpan();
+    const stepBy = (f) => seekTo((scrub.pending ?? player.time()) + f * span);
+    switch (e.key) {
+      case 'ArrowRight': stepBy(e.shiftKey ? 0.1 : 0.01); break;
+      case 'ArrowLeft': stepBy(e.shiftKey ? -0.1 : -0.01); break;
+      case 'Home': seekTo(player.start() - 1); break;
+      case 'End': seekTo(player.end()); break;
+      case ' ': player.set_playing(!player.playing()); syncToggle(); break;
+      default: return;
+    }
+    e.preventDefault();
+  });
+  new ResizeObserver(() => drawScrub()).observe(c);
+}
+
+function showTip() {
+  const tip = $('#play-tip');
+  const c = $('#play-scrub');
+  if (scrub.hoverX == null || !plan.length) { tip.hidden = true; return; }
+  const ts = tsAt(scrub.hoverX, c.clientWidth);
+  const near = nearestCommit(ts);
+  const loadedEnd = player && player.commit_count() ? player.end() : -Infinity;
+  tip.innerHTML = '<b></b> <span class="muted"></span><span class="msg"></span>';
+  tip.querySelector('b').textContent = fmtDateTime(scrub.down && player ? player.time() : ts);
+  tip.querySelector('.muted').textContent = near ? `· ${near.author}${near.ts > loadedEnd ? ' · not loaded yet' : ''}` : '';
+  tip.querySelector('.msg').textContent = near ? near.msg : '';
+  tip.hidden = false;
+  const w = c.clientWidth, tw = tip.offsetWidth;
+  tip.style.left = Math.min(Math.max(scrub.hoverX, tw / 2), w - tw / 2) + 'px';
+}
+
+/** Tick spacing (seconds) and label for the range: hours, days, weeks, months or years. */
+function ticksFor(t0, t1, width) {
+  const span = t1 - t0, H = 3600, D = 86400;
+  const steps = [H, 3 * H, 6 * H, 12 * H, D, 2 * D, 7 * D, 14 * D, 30.44 * D, 91.3 * D, 365.25 * D, 2 * 365.25 * D, 5 * 365.25 * D];
+  const step = steps.find((s) => (s / span) * width >= 78) ?? steps[steps.length - 1];
+  const out = [];
+  const d = new Date(t0 * 1000);
+  let t;
+  if (step < D) {
+    const hours = step / H;
+    t = new Date(d.getFullYear(), d.getMonth(), d.getDate(), Math.ceil((d.getHours() + d.getMinutes() / 60) / hours) * hours);
+  } else if (step < 28 * D) {
+    t = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
+  } else if (step < 365 * D) {
+    t = new Date(d.getFullYear(), d.getMonth() + 1, 1);
+  } else {
+    t = new Date(d.getFullYear() + 1, 0, 1);
+  }
+  for (let guard = 0; t.getTime() / 1000 <= t1 && guard < 400; guard++) {
+    const ts = t.getTime() / 1000;
+    let label;
+    if (step < D) label = t.getHours() === 0 ? t.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : `${String(t.getHours()).padStart(2, '0')}:00`;
+    else if (step < 28 * D) label = t.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    else if (step < 365 * D) label = t.getMonth() === 0 ? String(t.getFullYear()) : t.toLocaleDateString(undefined, { month: 'short' });
+    else label = String(t.getFullYear());
+    out.push({ ts, label });
+    if (step < D) t = new Date(t.getTime() + step * 1000);
+    else if (step < 28 * D) t = new Date(t.getFullYear(), t.getMonth(), t.getDate() + Math.round(step / D));
+    else if (step < 365 * D) t = new Date(t.getFullYear(), t.getMonth() + Math.round(step / (30.44 * D)), 1);
+    else t = new Date(t.getFullYear() + Math.round(step / (365.25 * D)), 0, 1);
+  }
+  return out;
+}
+
+function drawScrub() {
+  const c = $('#play-scrub');
+  if ($('#play-scrub-wrap').hidden) return;
+  const w = c.clientWidth, h = c.clientHeight;
+  if (!w || !h) return;
+  const dpr = window.devicePixelRatio || 1;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+  }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const cs = getComputedStyle(document.documentElement);
+  const v = (n) => cs.getPropertyValue(n).trim();
+  const accent = v('--accent'), muted = v('--muted'), grid = v('--grid'), fg = v('--fg'), line = v('--line');
+  ctx.fillStyle = grid;
+  ctx.fillRect(0, 0, w, h - 18);
+  if (!plan.length) {
+    ctx.fillStyle = muted;
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('Listing commits…', SCRUB_PAD, (h - 18) / 2);
+    return;
+  }
+  const [t0, t1] = planRange();
+  const top = 6, barsH = h - 18 - top - 4, base = top + barsH;
+  const loadedEnd = player && player.commit_count() ? player.end() : -Infinity;
+
+  // commit density over the whole range: loaded bins bright, the rest dim
+  const nb = Math.max(12, Math.floor((w - 2 * SCRUB_PAD) / 4));
+  const bins = new Uint32Array(nb);
+  for (const cm of plan) bins[Math.min(nb - 1, Math.floor(((cm.ts - t0) / (t1 - t0)) * nb))]++;
+  let max = 1;
+  for (const b of bins) max = Math.max(max, b);
+  const bw = (w - 2 * SCRUB_PAD) / nb;
+  for (let i = 0; i < nb; i++) {
+    if (!bins[i]) continue;
+    const bh = Math.max(2, Math.sqrt(bins[i] / max) * barsH);
+    const binEnd = t0 + ((i + 1) / nb) * (t1 - t0);
+    ctx.globalAlpha = binEnd <= loadedEnd + (t1 - t0) / nb ? 0.75 : 0.25;
+    ctx.fillStyle = binEnd <= loadedEnd + (t1 - t0) / nb ? accent : muted;
+    ctx.fillRect(SCRUB_PAD + i * bw, base - bh, Math.max(1, bw - 1), bh);
+  }
+  ctx.globalAlpha = 1;
+  // the loaded part of the range, as a rail under the bars
+  ctx.fillStyle = line;
+  ctx.fillRect(SCRUB_PAD, base + 1, w - 2 * SCRUB_PAD, 3);
+  if (loadedEnd > -Infinity) {
+    ctx.fillStyle = accent;
+    ctx.fillRect(SCRUB_PAD, base + 1, Math.max(0, xOf(loadedEnd, w) - SCRUB_PAD), 3);
+  }
+
+  // time ticks
+  ctx.font = '10.5px system-ui, sans-serif';
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = muted;
+  let lastX = -1e9;
+  for (const tk of ticksFor(t0, t1, w - 2 * SCRUB_PAD)) {
+    const x = xOf(tk.ts, w);
+    if (x - lastX < 40 || x < SCRUB_PAD + 12 || x > w - SCRUB_PAD - 12) continue;
+    ctx.fillRect(Math.round(x), base + 4, 1, 3);
+    ctx.fillText(tk.label, x, h - 13);
+    lastX = x;
+  }
+
+  // hover line
+  if (scrub.hoverX != null && !scrub.down) {
+    ctx.fillStyle = muted;
+    ctx.globalAlpha = 0.6;
+    ctx.fillRect(Math.round(scrub.hoverX), top, 1, barsH);
+    ctx.globalAlpha = 1;
+  }
+  // the playhead
+  if (player && player.commit_count()) {
+    const now = player.time();
+    const x = Math.round(xOf(now, w)) + 0.5;
+    ctx.fillStyle = fg;
+    ctx.fillRect(x - 1, top - 2, 2, barsH + 6);
+    ctx.beginPath();
+    ctx.arc(x, top + 1, scrub.down ? 7 : 6, 0, Math.PI * 2);
+    ctx.fillStyle = accent;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#fff';
+    ctx.stroke();
+    c.setAttribute('aria-valuemin', String(Math.round(t0)));
+    c.setAttribute('aria-valuemax', String(Math.round(t1)));
+    c.setAttribute('aria-valuenow', String(Math.round(now)));
+    c.setAttribute('aria-valuetext', fmtDateTime(now));
+  }
 }
