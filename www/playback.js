@@ -89,6 +89,7 @@ export function initPlayback(d) {
   initLog();
   initNames();
   initFullscreen();
+  initRecord();
   syncToggle();
   $('#play-speed').addEventListener('change', applySpeed);
   new ResizeObserver(resize).observe($('#play-stage'));
@@ -111,6 +112,7 @@ function clearHistory() {
   scrub.ghost = scrub.pending = null;
   view = null;
   fedLog = [];
+  stopRecording();
   setLive(false);
   knownShas = null;
   labelNames = [];
@@ -884,6 +886,10 @@ function tick() {
     settlePending();
     // (the range bar's window stays where it was put: playing never moves it)
     drawLabels();
+    if (rec) {
+      recordFrame();
+      syncRecordButton();
+    }
     syncLiveButton();
     syncLog();
     drawScrub();
@@ -897,6 +903,8 @@ function tick() {
     if (player.at_end() && fed >= listing.total && listing.nextPage < 1 && player.playing() && !scrub.down) {
       player.set_playing(false);
       syncToggle();
+      // (a recording ends with the history)
+      if (rec) stopRecording();
     }
     // the playhead at the right end (played there, or moved there): live, by itself
     if (!live && started && range && !scrub.down && pendingSeek == null) {
@@ -914,6 +922,113 @@ function tick() {
 // Contributor names over the picture: shown unless the eye is turned off (remembered on this device).
 let showNames = true;
 try { showNames = localStorage.getItem('gitjourney-names') !== '0'; } catch {}
+// Recording: a video of the picture as it plays. Each frame the picture, the contributor names,
+// the date and a small mark are copied into a canvas whose stream a MediaRecorder encodes (MP4
+// where the browser can, else WebM); stopping saves the file. It stops by itself at the end of
+// the history.
+let rec = null; // { recorder, chunks, canvas, ctx, mime, t0 }
+
+function recordingType() {
+  if (typeof MediaRecorder === 'undefined') return null;
+  for (const t of ['video/mp4;codecs=avc1.640028', 'video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']) {
+    if (MediaRecorder.isTypeSupported(t)) return t;
+  }
+  return null;
+}
+
+function initRecord() {
+  const b = $('#rec-toggle');
+  const can = !!recordingType() && !!HTMLCanvasElement.prototype.captureStream;
+  b.hidden = !can;
+  if (can) b.addEventListener('click', () => (rec ? stopRecording() : startRecording()));
+}
+
+function startRecording() {
+  if (rec || !player || !started) return;
+  const mime = recordingType();
+  const src = $('#play-canvas');
+  const canvas = document.createElement('canvas');
+  canvas.width = src.width;
+  canvas.height = src.height;
+  const ctx = canvas.getContext('2d');
+  const stream = canvas.captureStream(60);
+  const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 10_000_000 });
+  const chunks = [];
+  recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = () => {
+    const type = mime.split(';')[0];
+    const blob = new Blob(chunks, { type });
+    const slug = String(repo).replace(/[^A-Za-z0-9]+/g, '-');
+    const day = new Date().toISOString().slice(0, 10);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${slug}-gitjourney-${day}.${type === 'video/mp4' ? 'mp4' : 'webm'}`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  };
+  rec = { recorder, chunks, canvas, ctx, mime, t0: performance.now() };
+  recordFrame();
+  recorder.start(1000);
+  if (!player.playing()) {
+    if (live) setLive(false);
+    setUserPlaying(true);
+  }
+  syncRecordButton();
+}
+
+function stopRecording() {
+  if (!rec) return;
+  const r = rec;
+  rec = null;
+  try { r.recorder.stop(); } catch {}
+  syncRecordButton();
+}
+
+/** This frame into the recording: the picture, the names over it, the date, a small mark. */
+function recordFrame() {
+  if (!rec) return;
+  const src = $('#play-canvas'), c = rec.canvas, g = rec.ctx;
+  if (c.width !== src.width || c.height !== src.height) { c.width = src.width; c.height = src.height; }
+  g.fillStyle = '#090a0e';
+  g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(src, 0, 0);
+  g.drawImage($('#play-labels'), 0, 0, c.width, c.height);
+  const k = c.width / Math.max(1, $('#play-stage').clientWidth);
+  const at = playheadTs();
+  g.save();
+  g.scale(k, k);
+  g.font = '600 18px system-ui, -apple-system, sans-serif';
+  g.fillStyle = '#fff';
+  g.shadowColor = '#000';
+  g.shadowBlur = 3;
+  g.textBaseline = 'top';
+  if (at != null) g.fillText(fmtPlayhead(at), 14, 12);
+  g.font = '600 12px system-ui, -apple-system, sans-serif';
+  g.fillStyle = 'rgba(255,255,255,0.55)';
+  g.textAlign = 'right';
+  g.textBaseline = 'bottom';
+  g.fillText(`gitJourney · ${repo}`, c.width / k - 12, c.height / k - 10);
+  g.restore();
+}
+
+function syncRecordButton() {
+  const b = $('#rec-toggle');
+  if (!b) return;
+  b.setAttribute('aria-pressed', String(!!rec));
+  if (rec) {
+    const s = Math.floor((performance.now() - rec.t0) / 1000);
+    const text = `REC ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    const t = b.querySelector('.rec-time');
+    if (t.textContent !== text) t.textContent = text;
+    b.title = 'Stop recording and save the video';
+  } else {
+    b.querySelector('.rec-time').textContent = 'Record';
+    b.title = 'Record a video of the playback';
+  }
+}
+
 /** Full screen: just the picture (date, eye, log and this button stay on it); Esc or the button
  * comes back. Where the browser can't, the button isn't shown. */
 function initFullscreen() {

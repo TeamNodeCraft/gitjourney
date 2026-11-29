@@ -238,6 +238,13 @@
     #play-panel #names-toggle { width: 30px; height: 27px; padding: 0; display: grid; place-items: center;
       border: 1px solid rgb(255 255 255 / .12); border-radius: 8px; color: #e8eaf0;
       background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+    /* record: a video of the picture, saved to the computer */
+    #play-panel #rec-toggle { height: 27px; padding: 0 10px 0 8px; display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600;
+      border: 1px solid rgb(255 255 255 / .12); border-radius: 8px; color: #e8eaf0; font-variant-numeric: tabular-nums;
+      background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+    #rec-toggle .rec-dot { width: 9px; height: 9px; border-radius: 50%; background: #e5484d; }
+    #play-panel #rec-toggle[aria-pressed="true"] { border-color: #e5484d; background: rgb(229 72 77 / .25); }
+    #rec-toggle[aria-pressed="true"] .rec-dot { animation: live-pulse 1.2s ease-in-out infinite; }
     #play-panel #fs-toggle { width: 30px; height: 27px; padding: 0; display: grid; place-items: center;
       border: 1px solid rgb(255 255 255 / .12); border-radius: 8px; color: #e8eaf0;
       background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
@@ -275,6 +282,8 @@
     /* (narrow: the toolbar gets its own row under the date, the full width) */
     @container stage (max-width: 480px) {
       .stage-tools { left: 10px; top: 44px; gap: 6px; }
+      #rec-toggle[aria-pressed="false"] .rec-time { display: none; }
+      #play-panel #rec-toggle[aria-pressed="false"] { padding: 0 9px; }
       #play-panel #play-dim button { padding: 0 8px; }
       #play-panel #log-toggle { padding: 4px 8px 4px 6px; }
     }
@@ -520,6 +529,7 @@
         <!-- the commit log: each commit as the playhead passes it, newest on top -->
         <!-- the picture's toolbar: full screen, the view (2D/3D/4D), names, the commit log -->
         <div class="stage-tools">
+          <button type="button" id="rec-toggle" aria-pressed="false" title="Record a video of the playback"><span class="rec-dot"></span><span class="rec-time">Record</span></button>
           <button type="button" id="fs-toggle" aria-pressed="false" aria-label="Full screen" title="Full screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="fs-open" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><path class="fs-close" d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>
           <div class="seg" id="play-dim" role="tablist" aria-label="View">
             <button type="button" role="tab" data-dim="2" aria-selected="true">2D</button>
