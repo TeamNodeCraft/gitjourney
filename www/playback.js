@@ -552,7 +552,7 @@ async function load() {
   }
   if (source === 'local') {
     applySpeed();
-    $('#play-date').textContent = fmtPlayhead(range.t0);
+    showDate(range.t0);
     $('#play-backend').textContent = `Drawn with wgpu on ${player.backend()} · history from local git`;
     drawScrub();
     tick();
@@ -591,7 +591,7 @@ async function load() {
   }
   got = [];
   applySpeed();
-  $('#play-date').textContent = fmtPlayhead(range.t0);
+  showDate(range.t0);
   drawScrub();
   tick();
   // the first few, to start playing
@@ -711,6 +711,55 @@ const fmtDate = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { year
 const fmtDateTime = (ts) => new Date(ts * 1000).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 /** the playhead's label: with the time of day when the history spans only a few days */
 const fmtPlayhead = (ts) => (planSpan() < 4 * 86400 ? fmtDateTime(ts) : fmtDate(ts));
+// The playhead's date, top left: each part (day, month, year; the time on a short history) in its
+// own slot. A part that changes drops in from above as the old value drops out below, so only
+// what changed moves. Updated every frame, but the page is only touched when a part changes.
+const dateFmt = { long: new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' }),
+  short: new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) };
+let dateShape = '', dateSlots = [], dateAt = null;
+
+function showDate(ts) {
+  const el = $('#play-date');
+  if (ts == null) { el.textContent = ''; dateShape = ''; dateSlots = []; return; }
+  const parts = (planSpan() < 4 * 86400 ? dateFmt.short : dateFmt.long).formatToParts(new Date(ts * 1000));
+  const shape = parts.map((p) => (p.type === 'literal' ? `'${p.value}'` : p.type)).join(' ');
+  if (shape !== dateShape) {
+    // (a new layout, e.g. another repository: built afresh, nothing animated)
+    dateShape = shape;
+    dateAt = ts;
+    el.textContent = '';
+    dateSlots = parts.map((p) => {
+      if (p.type === 'literal') { el.append(p.value); return null; }
+      const slot = document.createElement('span');
+      slot.className = 'date-slot';
+      const v = document.createElement('span');
+      v.className = 'date-val';
+      v.textContent = p.value;
+      slot.append(v);
+      el.append(slot);
+      return { slot, value: p.value };
+    });
+    return;
+  }
+  // (later in time drops in from above; earlier, after a jump back, rises from below)
+  const down = !(dateAt > ts);
+  dateAt = ts;
+  parts.forEach((p, i) => {
+    const s = dateSlots[i];
+    if (!s || s.value === p.value) return;
+    s.value = p.value;
+    for (const old of s.slot.querySelectorAll('.date-val:not(.out)')) {
+      old.classList.add('out', down ? 'down' : 'up');
+      old.addEventListener('animationend', () => old.remove(), { once: true });
+      setTimeout(() => old.remove(), 600);
+    }
+    const v = document.createElement('span');
+    v.className = `date-val in ${down ? 'down' : 'up'}`;
+    v.textContent = p.value;
+    s.slot.append(v);
+  });
+}
+
 /** where the playhead is: before the first commits arrive the player has no clock, so the start */
 function playheadTs() {
   if (scrub.down && scrub.ghost != null) return scrub.ghost;
@@ -757,7 +806,7 @@ function tick() {
     drawScrub();
     showProgress();
     const at = playheadTs();
-    $('#play-date').textContent = at == null ? '' : fmtPlayhead(at);
+    showDate(at);
     $('#play-stats').textContent =
       `${deps.fmt.format(fed)} of ${deps.fmt.format(listing.total)} commits loaded (${source === 'local' ? 'from local git, no API requests' : `${deps.fmt.format(fromCache)} from this device`}) · ` +
       `${deps.fmt.format(player.live_files())} files · ${deps.fmt.format(player.instance_count())} shapes · ${frameMs.toFixed(1)} ms/frame`;
@@ -1072,7 +1121,7 @@ function seekTo(ts, coalesce = false, wasPlaying = null) {
     scrub.pending = null;
     player.seek(ts);
     drawScrub();
-    $('#play-date').textContent = fmtPlayhead(player.time());
+    showDate(player.time());
     return;
   }
   // (dragging: the playhead follows the pointer; the load starts when it is let go)

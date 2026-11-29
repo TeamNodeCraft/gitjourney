@@ -186,6 +186,18 @@
     #play-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
     #play-labels { pointer-events: none; }
     #play-date { position: absolute; left: 14px; top: 10px; color: #fff; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; text-shadow: 0 1px 3px #000; pointer-events: none; }
+    /* each part of the date in a slot; a new value drops in, the old drops out */
+    .date-slot { display: inline-grid; overflow: hidden; vertical-align: bottom; padding: 0 1px; }
+    .date-val { grid-area: 1 / 1; }
+    .date-val.in.down { animation: date-in-down .32s cubic-bezier(.2, .9, .3, 1.15) both; }
+    .date-val.in.up { animation: date-in-up .32s cubic-bezier(.2, .9, .3, 1.15) both; }
+    .date-val.out.down { animation: date-out-down .26s ease-in both; }
+    .date-val.out.up { animation: date-out-up .26s ease-in both; }
+    @keyframes date-in-down { from { transform: translateY(-90%); opacity: 0; } to { transform: none; opacity: 1; } }
+    @keyframes date-in-up { from { transform: translateY(90%); opacity: 0; } to { transform: none; opacity: 1; } }
+    @keyframes date-out-down { to { transform: translateY(90%); opacity: 0; } }
+    @keyframes date-out-up { to { transform: translateY(-90%); opacity: 0; } }
+    @media (prefers-reduced-motion: reduce) { .date-val.in, .date-val.out { animation: none; } .date-val.out { display: none; } }
     #play-loading { position: absolute; left: 14px; top: 40px; color: #cfd3dc; font-size: 12px; background: rgb(0 0 0 / .5); padding: 3px 8px; border-radius: 6px; pointer-events: none; }
     /* the commit log: a blurred visor over the picture's right side */
     #play-panel #log-toggle { position: absolute; right: 10px; top: 10px; z-index: 2; display: flex; align-items: center; gap: 6px;
