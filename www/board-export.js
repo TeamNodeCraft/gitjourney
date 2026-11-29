@@ -244,7 +244,9 @@ function frame(W, H, shape) {
   const s = Math.min(cw / W, ch / H);
   g.scale(s, s);
   const bg = { w: cw / s, h: ch / s };
-  return { c, g, bg, content: () => g.translate((bg.w - W) / 2, (bg.h - H) / 2) };
+  // (content(): into the content's units; toFrame(): back to the whole frame's, for what sits at
+  // its edges, like the wordmark along the bottom)
+  return { c, g, bg, content: () => g.translate((bg.w - W) / 2, (bg.h - H) / 2), toFrame: () => g.setTransform(s, 0, 0, s, 0, 0) };
 }
 
 /** An image size from the menu: 'auto' (null: the content's size), a ratio 'w:h' (the longer
@@ -261,6 +263,22 @@ export function shapeOf(choice, customW, customH) {
   return a >= b ? { w: long, h: Math.round((long * b) / a) } : { w: Math.round((long * a) / b), h: long };
 }
 
+/** The gitJourney wordmark (light git, for dark backgrounds), for the images' footers. */
+let wordmarkImg = null;
+function wordmark() {
+  wordmarkImg ??= new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = 'brand/gitjourney-dark.svg';
+  });
+  return wordmarkImg;
+}
+/** The wordmark `w` wide, centred on x, its top at y (nothing if it didn't load). */
+function drawWordmark(g, img, cx, y, w) {
+  if (img) g.drawImage(img, cx - w / 2, y, w, w * (619 / 2012));
+}
+
 async function savePng(canvas, name) {
   const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
   if (blob) save(blob, name);
@@ -270,9 +288,9 @@ async function savePng(canvas, name) {
 
 export async function exportImage(data, { top = 10, shape = null } = {}) {
   const rows = data.rows.slice(0, top);
-  const W = 900, rowH = 64, headH = 120, footH = 50;
+  const W = 900, rowH = 64, headH = 120, footH = 96;
   const H = headH + rows.length * rowH + footH;
-  const { c, g, bg, content } = frame(W, H, shape);
+  const { c, g, bg, content, toFrame } = frame(W, H, shape);
   const font = (w, px) => `${w} ${px}px system-ui, -apple-system, "Segoe UI", sans-serif`;
   g.fillStyle = '#0e1016';
   g.fillRect(0, 0, bg.w, bg.h);
@@ -323,11 +341,13 @@ export async function exportImage(data, { top = 10, shape = null } = {}) {
     g.fillText(whole.format(r.commits), W - 40, y + 38);
     g.textAlign = 'left';
   });
+  // the gitJourney wordmark, centred along the bottom of the whole image; the date small on the right
+  toFrame();
+  drawWordmark(g, await wordmark(), bg.w / 2, bg.h - 70, 170);
   g.fillStyle = '#5d6272';
   g.font = font(500, 13);
-  g.fillText('gitJourney', 40, H - 22);
   g.textAlign = 'right';
-  g.fillText(new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }), W - 40, H - 22);
+  g.fillText(new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }), bg.w - 40, bg.h - 22);
   await savePng(c, `${fileBase(data)}.png`);
 }
 
@@ -430,9 +450,9 @@ function arcadeBackdrop(g, W, H) {
 
 export async function exportArcade(data, { top = 8, shape = null } = {}) {
   const rows = data.rows.slice(0, top);
-  const W = 960, headH = 220, rowH = 96, footH = 130;
+  const W = 960, headH = 220, rowH = 96, footH = 190;
   const H = headH + rows.length * rowH + footH;
-  const { c, g, bg, content } = frame(W, H, shape);
+  const { c, g, bg, content, toFrame } = frame(W, H, shape);
   arcadeBackdrop(g, bg.w, bg.h);
   content();
 
@@ -500,10 +520,9 @@ export async function exportArcade(data, { top = 8, shape = null } = {}) {
   });
 
   // footer
-  text3D(g, 'PRESS START', W / 2, H - 62, { size: 30, depth: 4, align: 'center', face: ['#ffffff', '#ffd1f0'], side: '#7a1f5b' });
-  g.font = `700 14px ${DISPLAY}`;
-  g.fillStyle = '#7fe8ff';
-  g.textAlign = 'center';
-  g.fillText('gitJourney', W / 2, H - 28);
+  text3D(g, 'PRESS START', W / 2, H - 118, { size: 30, depth: 4, align: 'center', face: ['#ffffff', '#ffd1f0'], side: '#7a1f5b' });
+  // the gitJourney wordmark along the bottom of the whole image
+  toFrame();
+  drawWordmark(g, await wordmark(), bg.w / 2, bg.h - 92, 220);
   await savePng(c, `${fileBase(data)}-arcade.png`);
 }
