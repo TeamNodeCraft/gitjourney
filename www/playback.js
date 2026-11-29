@@ -89,6 +89,7 @@ export function initPlayback(d) {
   });
   initScrubber();
   initView3d();
+  initLog();
   syncToggle();
   $('#play-speed').addEventListener('change', applySpeed);
   new ResizeObserver(resize).observe($('#play-stage'));
@@ -111,6 +112,7 @@ function clearHistory() {
   scrub.ghost = scrub.pending = null;
   view = null;
   fedLog = [];
+  resetLog();
   if (player) player.reset();
 }
 
@@ -434,7 +436,7 @@ function flush() {
   while (fed < plan.length && got[fed] !== undefined && got[fed] !== PENDING) {
     const d = got[fed];
     if (d && d.paths) {
-      const c = { ts: d.ts ?? plan[fed].ts, author: d.author, paths: d.paths, actions: d.actions };
+      const c = { ts: d.ts ?? plan[fed].ts, k: plan[fed].k, sha: plan[fed].sha, msg: d.msg ?? plan[fed].msg ?? '', author: d.author, paths: d.paths, actions: d.actions };
       player.add_commit(c.ts, c.author, c.paths, Uint8Array.from(c.actions));
       fedLog.push(c);
     }
@@ -751,6 +753,7 @@ function tick() {
     settlePending();
     // (the range bar's window stays where it was put: playing never moves it)
     drawLabels();
+    syncLog();
     drawScrub();
     showProgress();
     const at = playheadTs();
@@ -866,6 +869,86 @@ function initView3d() {
     player.zoom_by(Math.exp(-e.deltaY * 0.01));
     tick();
   }, { passive: false });
+}
+
+// ------------------------------------------------------------ the commit log
+
+// A blurred panel over the picture listing the commits as the playhead passes them, newest on
+// top: each new one slides in and pushes the rest down. A jump redraws it at once. Opened and
+// closed with the triangle; the choice is remembered on this device.
+const LOG_KEEP = 40;   // entries kept in the panel
+const LOG_BURST = 6;   // at most this many slide in per frame (fast playback): the rest just appear
+let logOpen = true;
+try { logOpen = localStorage.getItem('gitjourney-log') !== '0'; } catch {}
+let logNext = 0;       // fedLog index of the next commit to show
+let logAt = -Infinity; // the playhead when the log was last synced
+
+function resetLog() {
+  logNext = 0;
+  logAt = -Infinity;
+  const ol = document.querySelector('#play-log ol');
+  if (ol) ol.textContent = '';
+}
+
+function initLog() {
+  const t = $('#log-toggle');
+  const show = () => {
+    t.setAttribute('aria-expanded', String(logOpen));
+    $('#play-log').hidden = !logOpen;
+    if (logOpen) { logAt = -Infinity; syncLog(); }
+  };
+  t.addEventListener('click', () => {
+    logOpen = !logOpen;
+    try { localStorage.setItem('gitjourney-log', logOpen ? '1' : '0'); } catch {}
+    show();
+  });
+  show();
+}
+
+const fmtLogTime = (ts) => new Date(ts * 1000).toLocaleString(undefined, planSpan() < 30 * 86400
+  ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }
+  : { year: 'numeric', month: 'short', day: 'numeric' });
+
+function logEntry(c, animate) {
+  const li = document.createElement('li');
+  if (animate) li.className = 'in';
+  const a = document.createElement('a');
+  a.href = `https://github.com/${repo}/commit/${c.sha}`;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  const colour = player.author_css(c.author);
+  const dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = colour;
+  const who = document.createElement('span'); who.className = 'who'; who.style.color = colour; who.textContent = c.author;
+  const when = document.createElement('span'); when.className = 'when'; when.textContent = fmtLogTime(c.ts);
+  const what = document.createElement('span'); what.className = 'what'; what.textContent = c.msg || '(no message)';
+  what.title = c.msg;
+  a.append(dot, who, when, what);
+  li.append(a);
+  return li;
+}
+
+/** How many fed commits the playhead has passed (fedLog is in history order: k never drops). */
+function passedCount(at) {
+  let lo = 0, hi = fedLog.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if ((fedLog[m].k ?? fedLog[m].ts) <= at) lo = m + 1; else hi = m; }
+  return lo;
+}
+
+function syncLog() {
+  if (!logOpen || !player || !started) return;
+  const ol = document.querySelector('#play-log ol');
+  const at = player.time();
+  const upTo = passedCount(at);
+  if (at < logAt || upTo < logNext || upTo - logNext > LOG_KEEP * 4) {
+    // a jump: the last few commits before the playhead, at once
+    ol.textContent = '';
+    for (let i = Math.max(0, upTo - LOG_KEEP); i < upTo; i++) ol.prepend(logEntry(fedLog[i], false));
+  } else if (upTo > logNext) {
+    for (let i = logNext; i < upTo; i++) ol.prepend(logEntry(fedLog[i], upTo - i <= LOG_BURST));
+    while (ol.children.length > LOG_KEEP) ol.lastElementChild.remove();
+  }
+  logNext = upTo;
+  logAt = at;
 }
 
 // ------------------------------------------------------------ the scrubber

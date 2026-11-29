@@ -243,6 +243,11 @@ pub fn file_color(path: &str) -> [f32; 3] {
     hsv((h % 360) as f32 / 360.0, 0.55 + (h >> 9 & 3) as f32 * 0.1, 0.95)
 }
 
+/// An author's colour in the picture (for anything shown beside it, such as a commit log).
+pub fn author_colour(name: &str) -> [f32; 3] {
+    author_color(name)
+}
+
 fn author_color(name: &str) -> [f32; 3] {
     let h = hash(name);
     hsv((h % 1000) as f32 / 1000.0, 0.45, 1.0)

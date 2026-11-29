@@ -364,6 +364,11 @@ impl Player {
     pub fn live_files(&self) -> u32 {
         self.sim.live_files() as u32
     }
+    /// An author's colour in the picture, as CSS (`rgb(r g b)`).
+    pub fn author_css(&self, name: &str) -> String {
+        let c = gitjourney_core::gource::author_colour(name);
+        format!("rgb({} {} {})", (c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8)
+    }
     pub fn author_name(&self, i: u32) -> String {
         self.sim.author_name(i as usize).to_string()
     }
