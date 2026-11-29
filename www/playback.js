@@ -1028,20 +1028,29 @@ function recordFrame() {
   const k = c.width / Math.max(1, $('#play-stage').clientWidth);
   if (logOpen && !$('#play-log').hidden) drawLogInto(g, k);
   drawDateInto(g, k);
-  // the gitJourney logo in the top right with the repository beside it (the buttons there aren't
-  // recorded; one line, clear of the commit log under that corner)
+  // the gitJourney logo with the repository beside it: bottom left on a wide picture (the commit
+  // log takes the right side, full height); top right on a narrow one (the log takes the bottom)
   g.save();
   g.scale(k, k);
-  const lw = 96, lh = lw * (619 / 2012), right = c.width / k - 14, top = 10;
+  const wide = getComputedStyle($('.stage-tools')).display !== 'grid';
+  const lw = 96, lh = lw * (619 / 2012);
   g.globalAlpha = 0.9;
-  if (wordmark.complete && wordmark.naturalWidth) g.drawImage(wordmark, right - lw, top, lw, lh);
   g.font = '600 12px system-ui, -apple-system, sans-serif';
   g.fillStyle = 'rgba(255,255,255,0.7)';
   g.shadowColor = '#000';
   g.shadowBlur = 3;
-  g.textAlign = 'right';
   g.textBaseline = 'middle';
-  g.fillText(repo, right - lw - 10, top + lh / 2 + 1);
+  if (wide) {
+    const left = 14, top = c.height / k - 12 - lh;
+    if (wordmark.complete && wordmark.naturalWidth) g.drawImage(wordmark, left, top, lw, lh);
+    g.textAlign = 'left';
+    g.fillText(repo, left + lw + 10, top + lh / 2 + 1);
+  } else {
+    const right = c.width / k - 14, top = 10;
+    if (wordmark.complete && wordmark.naturalWidth) g.drawImage(wordmark, right - lw, top, lw, lh);
+    g.textAlign = 'right';
+    g.fillText(repo, right - lw - 10, top + lh / 2 + 1);
+  }
   g.restore();
 }
 
@@ -1094,7 +1103,13 @@ function drawDateInto(g, k) {
 function drawLogInto(g, k) {
   const stage = $('#play-stage').getBoundingClientRect();
   const panel = $('#play-log'), box = panel.getBoundingClientRect();
-  const x = (box.left - stage.left) * k, y = (box.top - stage.top) * k, w = box.width * k, h = box.height * k, r = 10 * k;
+  // (beside the picture, the panel starts under the buttons on screen; they aren't recorded, so
+  // in the video it runs the full height: from the top margin, its entries moved up to match,
+  // the ones just below its bottom edge coming into view)
+  const beside = box.left - stage.left > 20;
+  const vTop = beside ? stage.top + 10 : box.top;
+  const dy = box.top - vTop;
+  const x = (box.left - stage.left) * k, y = (vTop - stage.top) * k, w = box.width * k, h = (box.bottom - vTop) * k, r = 10 * k;
   const round = () => {
     g.beginPath();
     g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
@@ -1114,17 +1129,18 @@ function drawLogInto(g, k) {
   g.fillRect(x, y, w, h);
   // the entries in view, faded towards the bottom as on screen
   const scroller = panel.querySelector('.log-scroll');
-  const fadeTop = box.top + box.height * (scroller.classList.contains('at-end') ? 1 : 0.84);
+  const fadeTop = vTop + (box.bottom - vTop) * (scroller.classList.contains('at-end') ? 1 : 0.84);
   for (const li of panel.querySelectorAll('li')) {
-    const rb = li.getBoundingClientRect();
-    if (rb.bottom < box.top || rb.top > box.bottom) continue;
+    const q = li.getBoundingClientRect();
+    const rb = { top: q.top - dy, bottom: q.bottom - dy };
+    if (rb.bottom < vTop || rb.top > box.bottom) continue;
     const a = li.querySelector('a');
     if (!a) continue;
     let alpha = +getComputedStyle(li).opacity;
     if (rb.top > fadeTop) alpha *= Math.max(0, 1 - (rb.top - fadeTop) / (box.bottom - fadeTop));
     if (alpha <= 0.01) continue;
     g.globalAlpha = alpha;
-    const at = (el) => { const q = el.getBoundingClientRect(); return { x: (q.left - stage.left) * k, y: (q.top - stage.top) * k, w: q.width * k, h: q.height * k }; };
+    const at = (el) => { const q = el.getBoundingClientRect(); return { x: (q.left - stage.left) * k, y: (q.top - dy - stage.top) * k, w: q.width * k, h: q.height * k }; };
     const dot = li.querySelector('.dot'), who = li.querySelector('.who'), when = li.querySelector('.when'), what = li.querySelector('.what');
     const d = at(dot);
     g.fillStyle = dot.style.background;

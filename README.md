@@ -1,4 +1,9 @@
-# gitJourney
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="www/brand/gitjourney-dark.svg">
+    <img src="www/brand/gitjourney.svg" alt="gitJourney" width="420">
+  </picture>
+</h1>
 
 A GitHub project's story, in the browser: enter a public repository and see its timeline,
 leaderboard and day-to-day rhythm, and watch its history grow in a GPU-drawn playback. The
