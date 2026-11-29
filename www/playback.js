@@ -87,6 +87,7 @@ export function initPlayback(d) {
   initScrubber();
   initView3d();
   initLog();
+  initLogResize();
   initNames();
   initFullscreen();
   initRecord();
@@ -1403,6 +1404,55 @@ function resetLog() {
   logHeld = false;
   const ol = document.querySelector('#play-log ol');
   if (ol) ol.textContent = '';
+}
+
+/** The log panel's inner edge drags it smaller or larger (up to half the picture): the left edge
+ * beside the picture, the top edge along the bottom (thin views). Remembered for each layout;
+ * arrow keys on the grip work too. */
+function initLogResize() {
+  const grip = $('#play-log .log-grip'), panel = $('#play-log'), stage = $('#play-stage');
+  const along = () => panel.getBoundingClientRect().left - stage.getBoundingClientRect().left < 20; // along the bottom
+  try {
+    const w = localStorage.getItem('gitjourney-log-w'), h = localStorage.getItem('gitjourney-log-h');
+    if (w) stage.style.setProperty('--log-w', w);
+    if (h) stage.style.setProperty('--log-h', h);
+  } catch {}
+  const set = (px) => {
+    const s = stage.getBoundingClientRect();
+    if (along()) {
+      const h = Math.round(Math.min(Math.max(px, 90), s.height / 2));
+      stage.style.setProperty('--log-h', `${h}px`);
+      try { localStorage.setItem('gitjourney-log-h', `${h}px`); } catch {}
+    } else {
+      const w = Math.round(Math.min(Math.max(px, 200), s.width / 2));
+      stage.style.setProperty('--log-w', `${w}px`);
+      try { localStorage.setItem('gitjourney-log-w', `${w}px`); } catch {}
+    }
+  };
+  let drag = false;
+  grip.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    try { grip.setPointerCapture(e.pointerId); } catch {}
+    grip.classList.add('dragging');
+    drag = true;
+  });
+  grip.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const s = stage.getBoundingClientRect();
+    // (the panel sits 10 px in from the picture's edge)
+    set(along() ? s.bottom - 10 - e.clientY : s.right - 10 - e.clientX);
+  });
+  const end = () => { drag = false; grip.classList.remove('dragging'); };
+  grip.addEventListener('pointerup', end);
+  grip.addEventListener('pointercancel', end);
+  grip.addEventListener('keydown', (e) => {
+    const grow = { ArrowLeft: 1, ArrowUp: 1, ArrowRight: -1, ArrowDown: -1 }[e.key];
+    if (!grow) return;
+    e.preventDefault();
+    const r = panel.getBoundingClientRect();
+    set((along() ? r.height : r.width) + grow * 24);
+  });
 }
 
 function initLog() {

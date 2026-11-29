@@ -259,10 +259,15 @@
     #names-toggle[aria-pressed="false"] { color: #9aa0b0; }
     #names-toggle[aria-pressed="true"] .slash { display: none; }
     #log-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
-    #play-log { position: absolute; right: 10px; top: 42px; bottom: 10px; z-index: 1; width: min(330px, 60%);
+    #play-log { position: absolute; right: 10px; top: 42px; bottom: 10px; z-index: 1; width: var(--log-w, min(330px, 50%)); max-width: 50%; min-width: 200px;
       border: 1px solid rgb(255 255 255 / .1); border-radius: 10px; background: rgb(14 16 24 / .45);
       -webkit-backdrop-filter: blur(14px) saturate(1.3); backdrop-filter: blur(14px) saturate(1.3); overflow: hidden; }
     /* (the list scrolls inside, and only it fades at the bottom: the blur covers the whole panel) */
+    /* the grip: drag the inner edge to make the panel smaller or larger (up to half the picture) */
+    #play-log .log-grip { position: absolute; z-index: 2; left: 0; top: 0; bottom: 0; width: 10px; cursor: ew-resize; touch-action: none; }
+    #play-log .log-grip::after { content: ''; position: absolute; left: 3px; top: 50%; width: 3px; height: 36px; transform: translateY(-50%);
+      border-radius: 2px; background: rgb(255 255 255 / .28); opacity: 0; transition: opacity .15s; }
+    #play-log:hover .log-grip::after, #play-log .log-grip.dragging::after { opacity: 1; }
     #play-log .log-scroll { height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgb(255 255 255 / .25) transparent;
       -webkit-mask-image: linear-gradient(#000 88%, transparent); mask-image: linear-gradient(#000 88%, transparent); }
     #play-log .log-scroll.at-end { -webkit-mask-image: none; mask-image: none; }
@@ -292,7 +297,9 @@
       #play-panel #log-toggle { padding: 4px 8px 4px 6px; }
     }
     @container stage (max-width: 640px) {
-      #play-log { top: auto; left: 10px; right: 10px; bottom: 10px; width: auto; height: 36%; }
+      #play-log { top: auto; left: 10px; right: 10px; bottom: 10px; width: auto; min-width: 0; max-width: none; height: var(--log-h, 36%); max-height: 50%; min-height: 90px; }
+      #play-log .log-grip { left: 0; right: 0; top: 0; bottom: auto; width: auto; height: 10px; cursor: ns-resize; }
+      #play-log .log-grip::after { left: 50%; top: 3px; width: 36px; height: 3px; transform: translateX(-50%); }
       #play-log .log-scroll { -webkit-mask-image: linear-gradient(#000 80%, transparent); mask-image: linear-gradient(#000 80%, transparent); }
     }
     #play-scrub-wrap { position: relative; margin: 0 0 8px; }
@@ -550,7 +557,7 @@
           <button type="button" id="names-toggle" aria-pressed="false" aria-label="Show contributor names" title="Show contributor names"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="eye" d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12Z"/><circle class="eye" cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg></button>
           <button type="button" id="log-toggle" aria-expanded="false" aria-controls="play-log"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5 L7.5 5 L3 8.5 Z"/></svg>Commits</button>
         </div>
-        <div id="play-log" hidden><div class="log-scroll"><ol></ol></div></div>
+        <div id="play-log" hidden><div class="log-grip" role="separator" aria-label="Resize the commit log" tabindex="0"></div><div class="log-scroll"><ol></ol></div></div>
         <!-- the loader: until the first picture is drawn, then it fades out -->
         <div id="play-loader" class="play-loader" hidden role="status" aria-live="polite">
           <div class="pl-inner">
