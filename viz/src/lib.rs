@@ -110,6 +110,9 @@ struct Gpu {
     instances: wgpu::Buffer,
     capacity: usize,
     backend: &'static str,
+    /// a lost device or a GPU error, reported in the background (WebGPU doesn't throw): the
+    /// page rebuilds the player when it sees one, instead of drawing nothing from then on
+    problem: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -169,6 +172,20 @@ pub async fn create_player(canvas: web_sys::HtmlCanvasElement) -> Result<Player,
         )
         .await
         .map_err(js_err)?;
+    let problem = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    {
+        let p = problem.clone();
+        device.on_uncaptured_error(Box::new(move |e| {
+            let mut p = p.lock().unwrap_or_else(|e| e.into_inner());
+            if p.is_none() {
+                *p = Some(format!("GPU error: {e}"));
+            }
+        }));
+        let p = problem.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            *p.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("GPU device lost ({reason:?}): {message}"));
+        });
+    }
 
     let caps = surface.get_capabilities(&adapter);
     // (a non-sRGB target: the colours are given in sRGB already)
@@ -236,12 +253,22 @@ pub async fn create_player(canvas: web_sys::HtmlCanvasElement) -> Result<Player,
     });
     let capacity = 4096;
     let instances = instance_buffer(&device, capacity);
-    let gpu = Gpu { surface, device, queue, config, pipeline, uniforms, bind_group, instances, capacity, backend };
+    let gpu = Gpu { surface, device, queue, config, pipeline, uniforms, bind_group, instances, capacity, backend, problem };
     Ok(Player { sim: Sim::new(), gpu, scratch: Vec::new(), dpr: 1.0 })
 }
 
 #[wasm_bindgen]
 impl Player {
+    /// A GPU problem (device lost, or an error), once there has been one: the page rebuilds the
+    /// player then.
+    pub fn gpu_problem(&self) -> Option<String> {
+        self.gpu.problem.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    /// How many times the simulation rebuilt its picture after an invalid number (0 normally).
+    pub fn heals(&self) -> u32 {
+        self.sim.heals()
+    }
+
     /// "WebGPU" or "WebGL2".
     pub fn backend(&self) -> String {
         self.gpu.backend.to_string()
@@ -250,7 +277,9 @@ impl Player {
     /// Forgets the history (another repository), keeping the GPU set up.
     pub fn reset(&mut self) {
         let (playing, spd) = (self.sim.playing, self.sim.seconds_per_day);
+        let mode3d = self.sim.mode3d();
         self.sim = Sim::new();
+        self.sim.set_mode3d(mode3d);
         self.sim.set_aspect(self.gpu.config.width as f32 / self.gpu.config.height.max(1) as f32);
         self.sim.playing = playing;
         self.sim.seconds_per_day = spd;
@@ -286,6 +315,22 @@ impl Player {
     pub fn set_seconds_per_day(&mut self, s: f64) {
         self.sim.seconds_per_day = s;
     }
+    /// 3D mode on or off (the tree eases into its new shape).
+    pub fn set_mode3d(&mut self, on: bool) {
+        self.sim.set_mode3d(on);
+    }
+    pub fn mode3d(&self) -> bool {
+        self.sim.mode3d()
+    }
+    /// Turns the 3D view by a drag of (dx, dy) CSS pixels.
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.sim.orbit(dx, dy);
+    }
+    /// Zooms the 3D view in (f > 1) or out.
+    pub fn zoom_by(&mut self, f: f32) {
+        self.sim.zoom_by(f);
+    }
+
     /// Moves the clock forward to `ts`, playing the events on the way (see Sim::advance_to).
     pub fn advance_to(&mut self, ts: f64) {
         self.sim.advance_to(ts);
@@ -362,11 +407,19 @@ impl Player {
         if !self.scratch.is_empty() {
             gpu.queue.write_buffer(&gpu.instances, 0, bytes_of(&self.scratch));
         }
+        // (an outdated or lost surface is configured again and drawn to in the same frame,
+        // rather than skipping it)
         let frame = match gpu.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
                 gpu.surface.configure(&gpu.device, &gpu.config);
-                return Ok(());
+                match gpu.surface.get_current_texture() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        *gpu.problem.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("the drawing surface was lost: {e}"));
+                        return Ok(());
+                    }
+                }
             }
             Err(e) => return Err(js_err(e)),
         };

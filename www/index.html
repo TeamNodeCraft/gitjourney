@@ -213,7 +213,12 @@
     #play-tip b { font-variant-numeric: tabular-nums; }
     #play-tip .msg { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #play-controls .play-hint { margin-right: auto; }
-    #play-speed { margin-left: auto; }
+    #play-dim { margin-left: auto; }
+    #play-panel #play-dim button { border: 0; border-radius: 0; padding: 4px 12px; }
+    #play-panel #play-dim button + button { border-left: 1px solid var(--line); }
+    #play-panel #play-dim button[aria-selected="true"] { background: var(--accent); color: #fff; }
+    #play-stage.three-d #play-canvas { cursor: grab; touch-action: none; }
+    #play-stage.three-d #play-canvas.turning { cursor: grabbing; }
     .play-foot { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
     #play-msg { color: var(--del); }
 
@@ -279,7 +284,7 @@
     .lines-opt button { font: inherit; font-size: 13px; padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer; }
     .lines-opt button:hover:not(:disabled) { border-color: var(--accent); }
     .lines-opt button:disabled { opacity: .5; cursor: default; }
-    .lines-progress { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+    .lines-progress { display: flex; align-items: center; gap: 10px; margin: 4px 0 2px; flex-wrap: wrap; width: 100%; }
     .lines-bar { flex: 1; min-width: 160px; max-width: 420px; height: 6px; border-radius: 3px; background: var(--grid); overflow: hidden; }
     .lines-bar span { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
 
@@ -402,6 +407,10 @@
       <div id="play-controls" class="play-row" hidden>
         <button type="button" id="play-restart">Restart</button>
         <span class="muted small play-hint">Drag the timeline to scrub · drag the bar’s handles to zoom · ← → step · Space plays</span>
+        <div class="seg" id="play-dim" role="tablist" aria-label="View">
+          <button type="button" role="tab" data-dim="2" aria-selected="true">2D</button>
+          <button type="button" role="tab" data-dim="3" aria-selected="false">3D</button>
+        </div>
         <select id="play-speed" aria-label="Speed">
           <option value="auto">Speed: auto (~10 commits/s)</option>
           <option value="0.01">1 day = 0.01 s</option>

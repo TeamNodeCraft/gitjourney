@@ -1034,8 +1034,13 @@ function renderLinesBox() {
     : 'No tokens, but needs the history helper running on this computer (see the README): it downloads the whole repository, counts, and deletes it.';
 }
 
-function linesProgress(frac, text) {
+/** The progress bar, in the column of the way of counting that runs (under its button). */
+function linesProgress(frac, text, kind = linesJob?.kind) {
   const p = $('#lines-progress');
+  if (kind) {
+    const opt = $(kind === 'graphql' ? '#lines-gql' : '#lines-local').parentElement;
+    if (p.parentElement !== opt) opt.insertBefore(p, opt.querySelector('.muted'));
+  }
   p.hidden = frac == null;
   if (frac == null) return;
   $('#lines-bar').style.width = `${Math.round(Math.min(Math.max(frac, 0), 1) * 100)}%`;
@@ -1141,7 +1146,9 @@ async function countLocally() {
       if (st.state === 'done') break;
       // (downloading is most of the time; counting the rest)
       const frac = st.state === 'counting' ? 0.85 + 0.15 * (st.percent / 100) : 0.85 * (st.percent / 100);
-      linesProgress(frac, `${st.state === 'counting' ? 'Counting' : 'Downloading'}: ${st.detail}`);
+      // (the helper says what it is doing: "downloading: 32 MiB | 2 MiB/s", "counting lines: …")
+      const detail = String(st.detail || st.state);
+      linesProgress(frac, detail.charAt(0).toUpperCase() + detail.slice(1));
     }
     const r = await fetch(`${base}/lines?${q}`, { cache: 'no-store' });
     if (!r.ok) throw new Error('the helper has no counts');

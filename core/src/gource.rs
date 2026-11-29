@@ -80,6 +80,11 @@ struct Dir {
     radius: f32,
     /// angular sector (start, width) its children share
     sector: (f32, f32),
+    /// depth (3D mode; 0 in 2D) and its target
+    z: f32,
+    tz: f32,
+    /// 3D: the direction it grew in from its parent: its sub-folders spread on a cone around it
+    axis: [f32; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +101,9 @@ struct File {
     pos: [f32; 2],
     /// its place on the folder's spiral (eased when its slot changes)
     off: [f32; 2],
+    /// depth, and its spot's depth (3D mode: the folder's cluster is a ball)
+    z: f32,
+    oz: f32,
     placed: bool,
 }
 
@@ -103,6 +111,8 @@ struct File {
 struct Actor {
     pos: [f32; 2],
     target: [f32; 2],
+    z: f32,
+    tz: f32,
     color: [f32; 3],
     /// real seconds since their last touch
     idle: f32,
@@ -145,6 +155,16 @@ pub struct Sim {
     cam: [f32; 4],
     /// the view's width / height: the layout stretches to fill it
     aspect: f32,
+    /// 3D mode: the tree grows in depth, seen by an orbiting perspective camera
+    mode3d: bool,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    /// real seconds since the user last turned the view (it turns by itself after a while)
+    user_idle: f32,
+    /// 3D: the centre and radius the camera keeps in view
+    cam3: [f32; 4],
+    heals: u32,
 }
 
 impl Default for Sim {
@@ -154,7 +174,7 @@ impl Default for Sim {
 }
 
 fn root_dir() -> Dir {
-    Dir { parent: 0, children: Vec::new(), files: Vec::new(), pos: [0.0; 2], target: [0.0; 2], weight: 0, radius: 4.0, sector: (0.0, std::f32::consts::TAU) }
+    Dir { parent: 0, children: Vec::new(), files: Vec::new(), pos: [0.0; 2], target: [0.0; 2], weight: 0, radius: 4.0, sector: (0.0, std::f32::consts::TAU), z: 0.0, tz: 0.0, axis: [0.0; 3] }
 }
 
 fn hash(s: &str) -> u32 {
@@ -234,6 +254,13 @@ impl Sim {
             playing: true,
             cam: [0.0, 0.0, 60.0, 60.0],
             aspect: 1.6,
+            mode3d: false,
+            yaw: 0.0,
+            pitch: 0.38,
+            zoom: 1.0,
+            user_idle: 10.0,
+            cam3: [0.0, 0.0, 0.0, 60.0],
+            heals: 0,
         }
     }
 
@@ -249,7 +276,7 @@ impl Sim {
                 let a = self.author_names.len() as u32;
                 self.author_names.push(author.to_string());
                 self.author_ids.insert(author.to_string(), a);
-                self.actors.push(Actor { pos: [0.0; 2], target: [0.0; 2], color: author_color(author), idle: AUTHOR_IDLE + 10.0, seen: false });
+                self.actors.push(Actor { pos: [0.0; 2], target: [0.0; 2], z: 0.0, tz: 0.0, color: author_color(author), idle: AUTHOR_IDLE + 10.0, seen: false });
                 a
             }
         };
@@ -315,8 +342,8 @@ impl Sim {
         let (parent_path, _) = path.rsplit_once('/').unwrap_or(("", path));
         let parent = self.dir_of(parent_path);
         let d = self.dirs.len() as u32;
-        let ppos = self.dirs[parent as usize].pos;
-        self.dirs.push(Dir { parent, pos: ppos, target: ppos, ..root_dir() });
+        let (ppos, pz) = (self.dirs[parent as usize].pos, self.dirs[parent as usize].z);
+        self.dirs.push(Dir { parent, pos: ppos, target: ppos, z: pz, tz: pz, ..root_dir() });
         self.dirs[parent as usize].children.push(d);
         self.dir_ids.insert(path.to_string(), d);
         d
@@ -346,8 +373,8 @@ impl Sim {
                         let (dir_path, _) = path.rsplit_once('/').unwrap_or(("", &path));
                         let dir = self.dir_of(dir_path);
                         let f = self.files.len() as u32;
-                        let pos = self.dirs[dir as usize].pos;
-                        self.files.push(File { dir, color: file_color(&path), alive: true, flash: 0.0, flash_kind: Action::Add, fade: 1.0, pos, off: [0.0; 2], placed: false });
+                        let (pos, z) = (self.dirs[dir as usize].pos, self.dirs[dir as usize].z);
+                        self.files.push(File { dir, color: file_color(&path), alive: true, flash: 0.0, flash_kind: Action::Add, fade: 1.0, pos, off: [0.0; 2], z, oz: 0.0, placed: false });
                         self.dirs[dir as usize].files.push(f);
                         self.file_of.insert(e.path, f);
                         self.layout_dirty = true;
@@ -365,6 +392,7 @@ impl Sim {
         if !actor.seen {
             actor.seen = true;
             actor.pos = self.files[file as usize].pos;
+            actor.z = self.files[file as usize].z;
         }
         if !instant {
             self.beams.retain(|b| !(b.author == e.author && b.file == file));
@@ -417,10 +445,12 @@ impl Sim {
         self.layout();
         for d in &mut self.dirs {
             d.pos = d.target;
+            d.z = d.tz;
         }
         self.place_files(1.0);
         for a in &mut self.actors {
             a.pos = a.target;
+            a.z = a.tz;
         }
         self.fit_camera(1.0, 1.0);
     }
@@ -436,6 +466,14 @@ impl Sim {
         for d in (1..n).rev() {
             let (w, p) = (self.dirs[d].weight, self.dirs[d].parent as usize);
             self.dirs[p].weight += w;
+        }
+        if self.mode3d {
+            self.layout3d();
+            self.layout_dirty = false;
+            return;
+        }
+        for d in &mut self.dirs {
+            d.tz = 0.0;
         }
         self.dirs[0].target = [0.0, 0.0];
         self.dirs[0].sector = (0.0, std::f32::consts::TAU);
@@ -476,6 +514,55 @@ impl Sim {
         self.layout_dirty = false;
     }
 
+    /// The 3D layout: the root's sub-folders spread over a whole sphere, every other folder's over a
+    /// cone around the direction it grew in, so the tree branches outward in depth; a step in a
+    /// path (no files, one sub-folder) carries straight on. Distances as in 2D, with each folder's
+    /// files a ball around it.
+    fn layout3d(&mut self) {
+        let n = self.dirs.len();
+        for d in &mut self.dirs {
+            d.radius = SPACING3 * (d.files.len() as f32).cbrt() + 3.0;
+        }
+        self.dirs[0].target = [0.0, 0.0];
+        self.dirs[0].tz = 0.0;
+        self.dirs[0].axis = [0.0; 3];
+        for d in 0..n {
+            let live: Vec<usize> = self.dirs[d].children.iter().map(|&c| c as usize).filter(|&c| self.dirs[c].weight > 0).collect();
+            if live.is_empty() {
+                continue;
+            }
+            let passthrough = d != 0 && self.dirs[d].files.is_empty() && live.len() == 1;
+            let p = [self.dirs[d].target[0], self.dirs[d].target[1], self.dirs[d].tz];
+            let axis = self.dirs[d].axis;
+            let root = axis == [0.0; 3];
+            let u = if root { [0.0, 0.0, 1.0] } else { axis };
+            let (v, w) = frame(u);
+            let cap: f32 = if root { std::f32::consts::PI } else { 1.15 };
+            let m = live.len() as f32;
+            for (i, &c) in live.iter().enumerate() {
+                let dirv = if passthrough {
+                    u
+                } else {
+                    let t = (i as f32 + 0.5) / m;
+                    let polar = (1.0 - (1.0 - cap.cos()) * t).clamp(-1.0, 1.0).acos();
+                    let az = i as f32 * 2.399_963 + d as f32 * 0.7;
+                    let (sp, cp) = polar.sin_cos();
+                    [
+                        u[0] * cp + (v[0] * az.cos() + w[0] * az.sin()) * sp,
+                        u[1] * cp + (v[1] * az.cos() + w[1] * az.sin()) * sp,
+                        u[2] * cp + (v[2] * az.cos() + w[2] * az.sin()) * sp,
+                    ]
+                };
+                let wt = self.dirs[c].weight;
+                let gap = if passthrough { 6.0 } else { 18.0 + (3.0 * (wt as f32).sqrt()).min(30.0) };
+                let dist = self.dirs[d].radius + self.dirs[c].radius + gap;
+                self.dirs[c].target = [p[0] + dirv[0] * dist, p[1] + dirv[1] * dist];
+                self.dirs[c].tz = p[2] + dirv[2] * dist;
+                self.dirs[c].axis = dirv;
+            }
+        }
+    }
+
     /// Stretches the layout (the folders' places, not the files' spirals around them) so its
     /// shape matches the view's: wider on a wide view, taller on a tall one, up to 3x.
     fn fit_aspect(&mut self) {
@@ -503,16 +590,27 @@ impl Sim {
     fn place_files(&mut self, k: f32) {
         for d in 0..self.dirs.len() {
             for (slot, &f) in self.dirs[d].files.iter().enumerate() {
-                let o = spiral(slot);
+                let (o, oz) = if self.mode3d {
+                    let s = spiral3(slot);
+                    ([s[0], s[1]], s[2])
+                } else {
+                    (spiral(slot), 0.0)
+                };
                 let file = &mut self.files[f as usize];
-                file.off = if file.placed { ease(file.off, o, k) } else { o };
+                if file.placed {
+                    file.off = ease(file.off, o, k);
+                    file.oz += (oz - file.oz) * k;
+                } else {
+                    (file.off, file.oz) = (o, oz);
+                }
                 file.placed = true;
             }
         }
         for file in &mut self.files {
             if file.fade > 0.0 {
-                let c = self.dirs[file.dir as usize].pos;
-                file.pos = [c[0] + file.off[0], c[1] + file.off[1]];
+                let d = &self.dirs[file.dir as usize];
+                file.pos = [d.pos[0] + file.off[0], d.pos[1] + file.off[1]];
+                file.z = d.z + file.oz;
             }
         }
         // authors go to the files they touched last, standing a little off
@@ -520,6 +618,7 @@ impl Sim {
             let f = &self.files[b.file as usize];
             let a = &mut self.actors[b.author as usize];
             a.target = [f.pos[0] + 14.0, f.pos[1] - 14.0];
+            a.tz = f.z;
         }
     }
 
@@ -550,6 +649,69 @@ impl Sim {
             let k = if i >= 2 && target[i] > self.cam[i] { k_out } else { k };
             self.cam[i] += (target[i] - self.cam[i]) * k;
         }
+        // 3D: the centre of the tree and the radius around it to keep in view
+        let (mut lo3, mut hi3) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for d in self.dirs.iter().filter(|d| d.weight > 0) {
+            let p = [d.pos[0], d.pos[1], d.z];
+            for i in 0..3 {
+                lo3[i] = lo3[i].min(p[i] - d.radius);
+                hi3[i] = hi3[i].max(p[i] + d.radius);
+            }
+        }
+        let (c, r) = if lo3[0] > hi3[0] {
+            ([0.0; 3], 60.0)
+        } else {
+            let c = [(lo3[0] + hi3[0]) / 2.0, (lo3[1] + hi3[1]) / 2.0, (lo3[2] + hi3[2]) / 2.0];
+            let mut r: f32 = 40.0;
+            for d in self.dirs.iter().filter(|d| d.weight > 0) {
+                r = r.max((d.pos[0] - c[0]).hypot(d.pos[1] - c[1]).hypot(d.z - c[2]) + d.radius);
+            }
+            (c, r)
+        };
+        let t3 = [c[0], c[1], c[2], r];
+        for i in 0..4 {
+            let k = if i == 3 && t3[3] > self.cam3[3] { k_out } else { k };
+            self.cam3[i] += (t3[i] - self.cam3[i]) * k;
+        }
+    }
+
+    /// 3D mode on or off; the tree eases into its new shape.
+    pub fn set_mode3d(&mut self, on: bool) {
+        if on != self.mode3d {
+            self.mode3d = on;
+            self.layout_dirty = true;
+        }
+    }
+    pub fn mode3d(&self) -> bool {
+        self.mode3d
+    }
+    /// Turns the 3D view by a drag of (dx, dy) pixels; it stops turning by itself for a while.
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw -= dx * 0.008;
+        self.pitch = (self.pitch + dy * 0.006).clamp(-1.35, 1.35);
+        self.user_idle = 0.0;
+    }
+    /// Zooms the 3D view in (f > 1) or out.
+    pub fn zoom_by(&mut self, f: f32) {
+        self.zoom = (self.zoom * f).clamp(0.4, 6.0);
+        self.user_idle = 0.0;
+    }
+
+    /// The 3D view's projection, from the camera's state now.
+    fn proj(&self) -> Proj {
+        let c = [self.cam3[0], self.cam3[1], self.cam3[2]];
+        let r = self.cam3[3].max(20.0);
+        let f = 1.0 / (FOV3 / 2.0).tan();
+        // (far enough that the tree's sphere fits the view, both ways; then the zoom)
+        let dist = r * f / self.aspect.min(1.0).max(0.3) * 0.82 / self.zoom + r * 0.1;
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        // (world up is -y: the 2D picture's y runs down the screen)
+        let eye = [c[0] - dist * cp * sy, c[1] - dist * sp, c[2] - dist * cp * cy];
+        let fwd = norm([c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]]);
+        let right = norm(cross(fwd, [0.0, -1.0, 0.0]));
+        let up = cross(right, fwd);
+        Proj { eye, fwd, right, up, f, near: dist - r, depth: 2.0 * r }
     }
 
     /// The view's shape (width / height): the layout stretches to fill it.
@@ -561,9 +723,14 @@ impl Sim {
         }
     }
 
-    /// The camera: centre and half extents (world units) that the view should show.
+    /// The camera: centre and half extents (world units) that the view should show. (In 3D the
+    /// picture comes already projected, in screen units: S tall, S * aspect wide.)
     pub fn camera(&self) -> [f32; 4] {
-        self.cam
+        if self.mode3d {
+            [0.0, 0.0, SCREEN3 * self.aspect, SCREEN3]
+        } else {
+            self.cam
+        }
     }
 
     // ------------------------------------------------------------ time
@@ -595,12 +762,19 @@ impl Sim {
         let k = 1.0 - (-dt * 3.0).exp();
         for d in &mut self.dirs {
             d.pos = ease(d.pos, d.target, k);
+            d.z += (d.tz - d.z) * k;
         }
         self.place_files(1.0 - (-dt * 8.0).exp());
         let ka = 1.0 - (-dt * 2.5).exp();
         for a in &mut self.actors {
             a.pos = ease(a.pos, a.target, ka);
+            a.z += (a.tz - a.z) * ka;
             a.idle += dt;
+        }
+        // 3D: the view turns slowly by itself, unless the user turned it a moment ago
+        self.user_idle += dt;
+        if self.mode3d && self.user_idle > 3.0 {
+            self.yaw += dt * 0.12;
         }
         for f in &mut self.files {
             f.flash = (f.flash - dt * 1.4).max(0.0);
@@ -613,12 +787,39 @@ impl Sim {
         }
         self.beams.retain(|b| b.life > 0.0);
         self.fit_camera(1.0 - (-dt * 2.0).exp(), 1.0 - (-dt * 6.0).exp());
+        self.heal();
+    }
+
+    /// If any place has gone invalid (NaN or infinite), the picture is rebuilt at the current
+    /// time: one bad number would otherwise blank the whole tree while the camera keeps following
+    /// whatever is still valid.
+    fn heal(&mut self) {
+        let bad = |p: [f32; 2], z: f32| !(p[0].is_finite() && p[1].is_finite() && z.is_finite());
+        let broken = self.dirs.iter().any(|d| bad(d.pos, d.z) || bad(d.target, d.tz))
+            || self.files.iter().any(|f| f.fade > 0.0 && bad(f.pos, f.z))
+            || self.actors.iter().any(|a| a.seen && bad(a.pos, a.z))
+            || !self.cam.iter().chain(self.cam3.iter()).all(|v| v.is_finite());
+        if broken {
+            self.heals += 1;
+            let t = self.time();
+            self.cam = [0.0, 0.0, 60.0, 60.0];
+            self.cam3 = [0.0, 0.0, 0.0, 60.0];
+            self.seek(t);
+        }
+    }
+
+    /// How many times the picture had to be rebuilt (see `heal`): 0 unless something went wrong.
+    pub fn heals(&self) -> u32 {
+        self.heals
     }
 
     // ------------------------------------------------------------ drawing
 
     /// The picture as instances, back to front: branches, files, beams, authors.
     pub fn draw(&self, out: &mut Vec<Instance>) {
+        if self.mode3d {
+            return self.draw3d(out);
+        }
         out.clear();
         for (i, d) in self.dirs.iter().enumerate().skip(1) {
             if d.weight == 0 {
@@ -662,6 +863,62 @@ impl Sim {
         }
     }
 
+    /// The picture in 3D: everything projected to the screen, sized by its distance, the far side
+    /// fainter, drawn back to front.
+    fn draw3d(&self, out: &mut Vec<Instance>) {
+        let pr = self.proj();
+        let mut items: Vec<(f32, Instance)> = Vec::new();
+        let fog = |z: f32| 1.0 - 0.55 * ((z - pr.near) / pr.depth).clamp(0.0, 1.0);
+        let mut line = |a: [f32; 3], b: [f32; 3], width: f32, color: [f32; 4]| {
+            if let (Some((pa, za, sa)), Some((pb, zb, sb))) = (pr.project(a), pr.project(b)) {
+                let z = (za + zb) / 2.0;
+                let mut c = color;
+                c[3] *= fog(z);
+                items.push((z, Instance { a: pa, b: pb, width: width * (sa + sb) / 2.0, shape: LINE, color: c }));
+            }
+        };
+        for d in self.dirs.iter().skip(1).filter(|d| d.weight > 0) {
+            let p = &self.dirs[d.parent as usize];
+            line([p.pos[0], p.pos[1], p.z], [d.pos[0], d.pos[1], d.z], 1.1, [0.55, 0.62, 0.75, 0.35]);
+        }
+        for b in &self.beams {
+            let a = &self.actors[b.author as usize];
+            let f = &self.files[b.file as usize];
+            let c = a.color;
+            line([a.pos[0], a.pos[1], a.z], [f.pos[0], f.pos[1], f.z], 1.4, [c[0], c[1], c[2], 0.65 * b.life]);
+        }
+        let mut disc = |p: [f32; 3], size: f32, color: [f32; 4]| {
+            if let Some((sp, z, s)) = pr.project(p) {
+                let mut c = color;
+                c[3] *= fog(z);
+                items.push((z, Instance { a: sp, b: sp, width: size * s, shape: DISC, color: c }));
+            }
+        };
+        for d in self.dirs.iter().filter(|d| d.weight > 0) {
+            disc([d.pos[0], d.pos[1], d.z], NODE_SIZE, [0.55, 0.62, 0.75, 0.8]);
+        }
+        for f in self.files.iter().filter(|f| f.fade > 0.0) {
+            let tint = match f.flash_kind {
+                Action::Add => [0.6, 1.0, 0.6],
+                Action::Modify => [1.0, 1.0, 1.0],
+                Action::Delete => [1.0, 0.35, 0.3],
+            };
+            let t = f.flash;
+            let c = [f.color[0] + (tint[0] - f.color[0]) * t, f.color[1] + (tint[1] - f.color[1]) * t, f.color[2] + (tint[2] - f.color[2]) * t];
+            disc([f.pos[0], f.pos[1], f.z], FILE_SIZE * (1.0 + 0.6 * t), [c[0], c[1], c[2], 0.95 * f.fade]);
+        }
+        for a in &self.actors {
+            let alpha = self.actor_alpha(a);
+            if alpha > 0.0 {
+                disc([a.pos[0], a.pos[1], a.z], AUTHOR_SIZE, [a.color[0], a.color[1], a.color[2], alpha]);
+            }
+        }
+        // back to front (the far side first), nodes under files at the same depth
+        items.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.clear();
+        out.extend(items.into_iter().map(|(_, i)| i));
+    }
+
     fn actor_alpha(&self, a: &Actor) -> f32 {
         if !a.seen {
             return 0.0;
@@ -676,10 +933,77 @@ impl Sim {
             .enumerate()
             .filter_map(|(i, a)| {
                 let alpha = self.actor_alpha(a);
-                (alpha > 0.0).then_some((i as u32, a.pos, alpha))
+                if alpha <= 0.0 {
+                    return None;
+                }
+                if self.mode3d {
+                    let (p, _, _) = self.proj().project([a.pos[0], a.pos[1], a.z])?;
+                    return Some((i as u32, p, alpha));
+                }
+                Some((i as u32, a.pos, alpha))
             })
             .collect()
     }
+}
+
+/// 3D: the vertical field of view, and the screen units the projected picture is drawn in
+const FOV3: f32 = 0.87; // ~50 degrees
+const SCREEN3: f32 = 100.0;
+/// 3D: the spacing of a folder's ball of files
+const SPACING3: f32 = 5.0;
+
+/// The 3D view's camera, for projecting points to the screen.
+struct Proj {
+    eye: [f32; 3],
+    fwd: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    /// 1 / tan(half the field of view)
+    f: f32,
+    /// the depths the tree spans (for the fog)
+    near: f32,
+    depth: f32,
+}
+
+impl Proj {
+    /// A point on the screen (screen units, y down), its depth, and screen units per world unit
+    /// there; None behind the camera.
+    fn project(&self, p: [f32; 3]) -> Option<([f32; 2], f32, f32)> {
+        let d = [p[0] - self.eye[0], p[1] - self.eye[1], p[2] - self.eye[2]];
+        let z = dot(d, self.fwd);
+        if z < 1.0 {
+            return None;
+        }
+        let s = self.f * SCREEN3 / z;
+        Some(([dot(d, self.right) * s, -dot(d, self.up) * s], z, s))
+    }
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn norm(a: [f32; 3]) -> [f32; 3] {
+    let l = dot(a, a).sqrt().max(1e-6);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+/// two unit vectors perpendicular to `u` and to each other
+fn frame(u: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let a = if u[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let v = norm(cross(u, a));
+    (v, cross(u, v))
+}
+
+/// the n-th spot of a folder's ball of files (3D): the first on the folder's centre, then shells
+/// outward, spread by the golden angle
+fn spiral3(n: usize) -> [f32; 3] {
+    let r = SPACING3 * (n as f32).cbrt();
+    let z = 1.0 - 2.0 * ((n as f32 * 0.618_034).fract());
+    let a = n as f32 * 2.399_963;
+    let s = (1.0 - z * z).max(0.0).sqrt();
+    [r * s * a.cos(), r * s * a.sin(), r * z]
 }
 
 #[cfg(test)]
@@ -798,6 +1122,85 @@ mod tests {
             }
         }
         assert!(moved > 1.0, "the folder should have moved ({moved})");
+    }
+
+    fn fan(s: &mut Sim) {
+        let paths: Vec<String> = (0..10).map(|i| format!("d{i}/e{}/f{i}.rs", i % 3)).collect();
+        let changes: Vec<(&str, Action)> = paths.iter().map(|p| (p.as_str(), Add)).collect();
+        s.add_commit(1.0, "ann", &changes);
+        s.add_commit(2.0, "bob", &[("d0/x.rs", Add), ("d0/y.rs", Add), ("d0/z.rs", Add)]);
+    }
+
+    #[test]
+    fn three_d_spreads_in_depth_and_files_ride_their_folder() {
+        let mut s = Sim::new();
+        fan(&mut s);
+        s.set_mode3d(true);
+        s.seek(2.0);
+        let zs: Vec<f32> = s.dirs.iter().skip(1).filter(|d| d.weight > 0).map(|d| d.z).collect();
+        let (lo, hi) = zs.iter().fold((f32::MAX, f32::MIN), |(l, h), &z| (l.min(z), h.max(z)));
+        assert!(hi - lo > 20.0, "depths {zs:?}");
+        // a folder's ball of files: off its centre in depth too, and every file on its folder
+        let d0 = s.dir_ids["d0"] as usize;
+        assert!(s.dirs[d0].files.iter().any(|&f| s.files[f as usize].oz.abs() > 1.0));
+        // switching back to 2D eases everything flat, files still riding their folders
+        s.set_mode3d(false);
+        for _ in 0..240 {
+            s.step(1.0 / 60.0);
+            for f in s.files.iter().filter(|f| f.fade > 0.0) {
+                let d = &s.dirs[f.dir as usize];
+                assert!((f.z - d.z - f.oz).abs() < 1e-3 && (f.pos[0] - d.pos[0] - f.off[0]).abs() < 1e-3);
+            }
+        }
+        assert!(s.dirs.iter().all(|d| d.z.abs() < 0.5), "flat again");
+    }
+
+    #[test]
+    fn three_d_draws_in_perspective_back_to_front() {
+        let mut s = Sim::new();
+        fan(&mut s);
+        s.set_mode3d(true);
+        s.seek(2.0);
+        let mut out = Vec::new();
+        s.draw(&mut out);
+        // the camera's frame: everything in screen units around the centre
+        assert_eq!(s.camera()[3], SCREEN3);
+        let files: Vec<&Instance> = out.iter().filter(|i| i.shape == DISC && i.color[0] > 0.0 && (i.width - NODE_SIZE).abs() > 0.5).collect();
+        assert!(files.len() >= 13, "{}", files.len());
+        // nearer is bigger: one file seen from two distances (zoomed in, the camera is closer)
+        let pr = s.proj();
+        let f = [s.files[0].pos[0], s.files[0].pos[1], s.files[0].z];
+        let (_, _, far) = pr.project(f).unwrap();
+        s.zoom_by(2.0);
+        let (_, _, near) = s.proj().project(f).unwrap();
+        assert!(near > far * 1.3, "{near} vs {far}");
+        // labels come projected, and orbiting moves them
+        let before = s.labels();
+        s.orbit(200.0, 0.0);
+        let after = s.labels();
+        assert!(!before.is_empty() && before[0].1 != after[0].1);
+    }
+
+    #[test]
+    fn an_invalid_place_is_healed_not_drawn_blank() {
+        let mut s = sample();
+        s.seek(2500.0);
+        s.playing = false;
+        let files = s.live_files();
+        // a bad number in a folder's place (and the camera)
+        s.dirs[1].pos = [f32::NAN, 0.0];
+        s.cam[2] = f32::INFINITY;
+        s.step(1.0 / 60.0);
+        assert_eq!(s.heals(), 1);
+        assert!(s.dirs.iter().all(|d| d.pos[0].is_finite() && d.pos[1].is_finite()));
+        assert!(s.camera().iter().all(|v| v.is_finite()));
+        assert_eq!(s.live_files(), files);
+        let mut out = Vec::new();
+        s.draw(&mut out);
+        assert!(out.iter().all(|i| i.a.iter().chain(i.b.iter()).all(|v| v.is_finite())));
+        // and nothing to heal on a healthy frame
+        s.step(1.0 / 60.0);
+        assert_eq!(s.heals(), 1);
     }
 
     #[test]

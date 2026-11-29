@@ -70,6 +70,9 @@ let userPaused = false;
 const scrub = { down: false, wasPlaying: false, hoverX: null, pending: null, ghost: null };
 // the strip's window on the history (null: all of it), set with the range bar under it
 let view = null;
+// every commit fed to the renderer, in order: replayed into a fresh one if the GPU is lost
+let fedLog = [];
+let recovering = false;
 
 export function initPlayback(d) {
   deps = d;
@@ -85,6 +88,7 @@ export function initPlayback(d) {
     setUserPlaying(true);
   });
   initScrubber();
+  initView3d();
   syncToggle();
   $('#play-speed').addEventListener('change', applySpeed);
   new ResizeObserver(resize).observe($('#play-stage'));
@@ -106,6 +110,7 @@ function clearHistory() {
   userPaused = false;
   scrub.ghost = scrub.pending = null;
   view = null;
+  fedLog = [];
   if (player) player.reset();
 }
 
@@ -198,6 +203,7 @@ async function ensurePlayer() {
       const canvas = $('#play-canvas');
       sizeCanvas();
       const p = await viz.create_player(canvas);
+      p.set_mode3d(dim3);
       $('#play-backend').textContent = `Drawn with wgpu on ${p.backend()}`;
       return p;
     })();
@@ -426,7 +432,11 @@ function pump() {
 function flush() {
   while (fed < plan.length && got[fed] !== undefined && got[fed] !== PENDING) {
     const d = got[fed];
-    if (d && d.paths) player.add_commit(d.ts ?? plan[fed].ts, d.author, d.paths, Uint8Array.from(d.actions));
+    if (d && d.paths) {
+      const c = { ts: d.ts ?? plan[fed].ts, author: d.author, paths: d.paths, actions: d.actions };
+      player.add_commit(c.ts, c.author, c.paths, Uint8Array.from(c.actions));
+      fedLog.push(c);
+    }
     got[fed] = null;
     fed++;
   }
@@ -733,6 +743,9 @@ function tick() {
       return;
     }
     frameMs = frameMs * 0.9 + (performance.now() - t0) * 0.1;
+    // a lost or failing GPU draws nothing from then on: rebuild the renderer instead
+    const problem = player.gpu_problem();
+    if (problem) { recover(problem); return; }
     if (loaderUp && started && player.instance_count() > 0) hideLoader();
     settlePending();
     // (the range bar's window stays where it was put: playing never moves it)
@@ -772,6 +785,80 @@ function drawLabels() {
     ctx.fillText(name, v[i + 1] + 13, v[i + 2]);
   }
   ctx.globalAlpha = 1;
+}
+
+/** The GPU was lost (sleep, a display change, a driver reset) or failed: a fresh canvas and
+ * renderer, the history replayed into it, back at the same moment. */
+async function recover(why) {
+  if (recovering || !player) return;
+  recovering = true;
+  console.warn('gitStory: rebuilding the playback renderer:', why);
+  const at = started ? player.time() : null, wasPlaying = player.playing();
+  try { player.free(); } catch {}
+  player = null;
+  creating = null;
+  const old = $('#play-canvas'), fresh = old.cloneNode(false);
+  old.replaceWith(fresh);
+  try {
+    await ensurePlayer();
+    for (const c of fedLog) player.add_commit(c.ts, c.author, c.paths, Uint8Array.from(c.actions));
+    applySpeed();
+    if (at != null) player.seek(at);
+    player.set_playing(wasPlaying && pendingSeek == null);
+    $('#play-msg').textContent = '';
+  } catch (e) {
+    $('#play-msg').textContent = `The GPU stopped and the playback couldn’t restart: ${e?.message ?? e}`;
+  } finally {
+    recovering = false;
+  }
+  syncToggle();
+  tick();
+}
+
+// ------------------------------------------------------------ 2D / 3D
+
+// 3D: the tree grows in depth, seen by a camera that turns slowly by itself. Drag on the picture
+// to turn it; pinch (or Ctrl + scroll) to zoom. The choice is remembered on this device.
+let dim3 = false;
+try { dim3 = localStorage.getItem('gitstory-3d') === '1'; } catch {}
+
+function setDim(three) {
+  dim3 = three;
+  try { localStorage.setItem('gitstory-3d', three ? '1' : '0'); } catch {}
+  for (const b of document.querySelectorAll('#play-dim button')) b.setAttribute('aria-selected', String((b.dataset.dim === '3') === three));
+  $('#play-stage').classList.toggle('three-d', three);
+  if (player) player.set_mode3d(three);
+  tick();
+}
+
+function initView3d() {
+  for (const b of document.querySelectorAll('#play-dim button')) b.addEventListener('click', () => setDim(b.dataset.dim === '3'));
+  setDim(dim3);
+  // (on the stage, so they outlive a canvas swapped in by recover)
+  const stage = $('#play-stage');
+  let turn = null;
+  stage.addEventListener('pointerdown', (e) => {
+    if (!dim3 || !player || e.target.id !== 'play-canvas') return;
+    turn = { x: e.clientX, y: e.clientY };
+    stage.setPointerCapture(e.pointerId);
+    $('#play-canvas').classList.add('turning');
+  });
+  stage.addEventListener('pointermove', (e) => {
+    if (!turn || !player) return;
+    player.orbit(e.clientX - turn.x, e.clientY - turn.y);
+    turn = { x: e.clientX, y: e.clientY };
+    tick();
+  });
+  const end = () => { turn = null; $('#play-canvas').classList.remove('turning'); };
+  stage.addEventListener('pointerup', end);
+  stage.addEventListener('pointercancel', end);
+  // (pinch on a trackpad arrives as Ctrl + wheel; a plain wheel still scrolls the page)
+  stage.addEventListener('wheel', (e) => {
+    if (!dim3 || !player || !e.ctrlKey || e.target.id !== 'play-canvas') return;
+    e.preventDefault();
+    player.zoom_by(Math.exp(-e.deltaY * 0.01));
+    tick();
+  }, { passive: false });
 }
 
 // ------------------------------------------------------------ the scrubber
