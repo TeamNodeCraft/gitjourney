@@ -1641,13 +1641,7 @@ $('#form').addEventListener('submit', (e) => { e.preventDefault(); track($('#rep
 $('#form2').addEventListener('submit', (e) => { e.preventDefault(); track($('#repo2').value); });
 $('#repo2').addEventListener('input', () => { $('#repo').value = $('#repo2').value; $('#go').disabled = loading || !wasm || !$('#repo').value.trim(); });
 $('#topbar-logo').addEventListener('click', (e) => { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); });
-new IntersectionObserver(([e]) => {
-  const show = !e.isIntersecting && e.boundingClientRect.top < 0;
-  const bar = $('#topbar');
-  bar.classList.toggle('show', show);
-  bar.inert = !show;
-  if (show) $('#repo2').value = $('#repo').value;
-}).observe($('#form'));
+// (the bar's show / hide and the flight into it: header.js)
 $('#repo').addEventListener('input', () => {
   $('#repo2').value = $('#repo').value; $('#go').disabled = loading || !wasm || !$('#repo').value.trim(); });
 for (const b of document.querySelectorAll('.examples button')) b.addEventListener('click', () => track(b.dataset.repo));
