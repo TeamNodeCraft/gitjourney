@@ -997,21 +997,53 @@ function recordFrame() {
   g.drawImage($('#play-labels'), 0, 0, c.width, c.height);
   const k = c.width / Math.max(1, $('#play-stage').clientWidth);
   if (logOpen && !$('#play-log').hidden) drawLogInto(g, k);
-  const at = playheadTs();
+  drawDateInto(g, k);
   g.save();
   g.scale(k, k);
-  g.font = '600 18px system-ui, -apple-system, sans-serif';
-  g.fillStyle = '#fff';
-  g.shadowColor = '#000';
-  g.shadowBlur = 3;
-  g.textBaseline = 'top';
-  if (at != null) g.fillText(fmtPlayhead(at), 14, 12);
   g.font = '600 12px system-ui, -apple-system, sans-serif';
   g.fillStyle = 'rgba(255,255,255,0.55)';
   // (top right: the buttons there aren't recorded, and the commit log may take the bottom)
   g.textAlign = 'right';
   g.textBaseline = 'top';
   g.fillText(`gitJourney · ${repo}`, c.width / k - 14, 16);
+  g.restore();
+}
+
+/** The date, as the page shows it, into the recording: each digit (and the month) at its place
+ * this moment, mid-drop and as faded as it is, inside its slot; so the video has the same
+ * dropping date as the page. */
+function drawDateInto(g, k) {
+  const el = $('#play-date');
+  const stage = $('#play-stage').getBoundingClientRect();
+  const cs = getComputedStyle(el);
+  const px = (v) => v * k;
+  g.save();
+  g.font = `${cs.fontWeight} ${parseFloat(cs.fontSize) * k}px ${cs.fontFamily}`;
+  g.fillStyle = '#fff';
+  g.shadowColor = '#000';
+  g.shadowBlur = 3 * k;
+  g.shadowOffsetY = 1 * k;
+  g.textBaseline = 'middle';
+  const slots = el.querySelectorAll('.date-slot');
+  if (!slots.length) {
+    const r = el.getBoundingClientRect();
+    g.fillText(el.textContent, px(r.left - stage.left), px(r.top - stage.top + r.height / 2));
+  }
+  for (const slot of slots) {
+    const sr = slot.getBoundingClientRect();
+    g.save();
+    g.beginPath();
+    g.rect(px(sr.left - stage.left), px(sr.top - stage.top), px(sr.width), px(sr.height));
+    g.clip();
+    for (const v of slot.children) {
+      const vr = v.getBoundingClientRect();
+      const alpha = +getComputedStyle(v).opacity;
+      if (alpha <= 0.01) continue;
+      g.globalAlpha = alpha;
+      g.fillText(v.textContent, px(vr.left - stage.left), px(vr.top - stage.top + vr.height / 2));
+    }
+    g.restore();
+  }
   g.restore();
 }
 
