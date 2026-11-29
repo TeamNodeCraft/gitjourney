@@ -2,7 +2,7 @@
 // (gitjourney_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
 
 import { initPlayback, resetPlayback, playbackTokenChanged, historyHelper } from './playback.js';
-import { exportText, exportCsv, exportImage, exportArcade } from './board-export.js';
+import { exportReport, exportCsv, exportImage, exportArcade } from './board-export.js';
 
 const $ = (s) => document.querySelector(s);
 const API = 'https://api.github.com';
@@ -388,10 +388,30 @@ for (const b of document.querySelectorAll('#board-export button')) {
   b.addEventListener('click', async () => {
     $('#board-export').open = false;
     if (!lastBoard?.rows.length) return;
-    const run = { text: exportText, csv: exportCsv, image: exportImage, arcade: exportArcade }[b.dataset.kind];
-    try { await run(lastBoard); } catch (e) { console.warn('gitJourney: export failed:', e); }
+    const status = (t) => { $('#board-export-status').textContent = t; };
+    try {
+      if (b.dataset.kind === 'text') {
+        const skip = $('#export-skip').value.split(',').map((l) => l.trim()).filter(Boolean);
+        await exportReport(lastBoard, { gh, hasToken: () => !!token, getRate: () => rate }, skip, status);
+        status('Report copied and saved.');
+        setTimeout(() => status(''), 4000);
+      } else {
+        await { csv: exportCsv, image: exportImage, arcade: exportArcade }[b.dataset.kind](lastBoard);
+      }
+    } catch (e) {
+      status(`Export failed: ${e?.message ?? e}`);
+      console.warn('gitJourney: export failed:', e);
+    }
   });
 }
+// (the labels to leave out of the open-bug count, remembered per repository)
+$('#board-export')?.addEventListener('toggle', () => {
+  if (!$('#board-export').open) return;
+  try { $('#export-skip').value = localStorage.getItem(`gitjourney-skip:${model?.repo}`) ?? ''; } catch {}
+});
+$('#export-skip')?.addEventListener('change', () => {
+  try { localStorage.setItem(`gitjourney-skip:${model?.repo}`, $('#export-skip').value); } catch {}
+});
 document.addEventListener('click', (e) => { const d = $('#board-export'); if (d?.open && !d.contains(e.target)) d.open = false; });
 
 function renderBoard() {
@@ -432,8 +452,10 @@ function renderBoard() {
     r.rank = rank;
   });
   // (what the export menu exports: this period, every author)
+  const W = model.weeksTs.length;
   lastBoard = {
-    repo: model.repo, period: p.label, churn: model.authorChurn, periodWeeks,
+    repo: model.repo, name: model.info?.name ?? model.repo, mode: board.mode, period: p.label, churn: model.authorChurn, periodWeeks,
+    fromTs: model.weeksTs[p.from] ?? 0, toTs: p.to < W ? model.weeksTs[p.to] : (model.weeksTs[W - 1] ?? 0) + 7 * 86400,
     rows: rows.map((r) => {
       const a = model.contribs[r.index].author;
       return { rank: r.rank, login: a?.login ?? 'unknown', avatar: a?.avatar_url ?? null, commits: r.commits,

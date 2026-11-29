@@ -58,6 +58,147 @@ export function boardCsv(data) {
   return [head, ...rows].map((r) => r.map(q).join(',')).join('\n') + '\n';
 }
 
+// ------------------------------------------------------------ the report (plain text)
+
+// The period's activity, as a post: totals (issues reported and closed, PRs merged, commits,
+// triage comments, open bugs with no reply), then the top 10 for commits written, issues triaged
+// (comments on issues) and PRs merged. Commits come from the leaderboard; the rest from GitHub's
+// API, which needs a token for a busy period (search answers 1,000 results at most per question,
+// so a period with more is asked about in smaller date ranges).
+const DAY = 86400;
+const isoDay = (ts) => new Date(ts * 1000).toISOString().slice(0, 10);
+const shortDay = (ts) => new Date(ts * 1000).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' }).replace(',', '');
+
+async function searchTotal(gh, q) {
+  const r = await gh(`/search/issues?q=${encodeURIComponent(q)}&per_page=1`, { cache: false });
+  return r.data.total_count ?? 0;
+}
+
+/** Who authored the items a search finds over [from, to) (days, UTC), with `field` the date
+ * qualifier: { counts, total, partial }. */
+async function searchAuthors(gh, base, field, from, to, budget) {
+  const counts = new Map();
+  let total = 0, partial = false;
+  const run = async (a, b) => {
+    const q = `${base} ${field}:${isoDay(a)}..${isoDay(b - DAY)}`;
+    if (budget.left <= 0) { partial = true; return; }
+    budget.left--;
+    const first = await gh(`/search/issues?q=${encodeURIComponent(q)}&per_page=100&page=1`, { cache: false });
+    const n = first.data.total_count ?? 0;
+    if (n > 1000 && b - a > DAY) {
+      const mid = a + Math.floor((b - a) / DAY / 2) * DAY;
+      await run(a, mid);
+      await run(mid, b);
+      return;
+    }
+    const take = (items) => { for (const it of items) { const who = it.user?.login ?? 'unknown'; counts.set(who, (counts.get(who) ?? 0) + 1); total++; } };
+    take(first.data.items ?? []);
+    for (let page = 2; page <= Math.min(10, Math.ceil(n / 100)); page++) {
+      if (budget.left <= 0) { partial = true; return; }
+      budget.left--;
+      take((await gh(`/search/issues?q=${encodeURIComponent(q)}&per_page=100&page=${page}`, { cache: false })).data.items ?? []);
+    }
+    if (n > 1000) partial = true;
+  };
+  await run(from, to);
+  return { counts, total, partial };
+}
+
+/** Comments on issues (not pull requests) made over [from, to): { counts, total, partial }. */
+async function issueComments(gh, repo, from, to, budget) {
+  const counts = new Map();
+  let total = 0, partial = false;
+  for (let page = 1; ; page++) {
+    if (budget.left <= 0) { partial = true; break; }
+    budget.left--;
+    const since = new Date(from * 1000).toISOString();
+    const items = (await gh(`/repos/${repo}/issues/comments?since=${since}&sort=created&direction=asc&per_page=100&page=${page}`, { cache: false })).data ?? [];
+    let past = false;
+    for (const c of items) {
+      const t = Date.parse(c.created_at) / 1000;
+      if (t >= to) { past = true; continue; }
+      if (t < from || /\/pull\//.test(c.html_url ?? '')) continue;
+      const who = c.user?.login ?? 'unknown';
+      counts.set(who, (counts.get(who) ?? 0) + 1);
+      total++;
+    }
+    if (past || items.length < 100) break;
+  }
+  return { counts, total, partial };
+}
+
+const top10 = (pairs) => pairs.slice(0, 10).map(([who, n], i) => `${i + 1}. ${who} — ${n}`).join('\n');
+const ranked = (counts) => [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+
+/**
+ * data: the leaderboard (with fromTs, toTs, mode, name); api: { gh, hasToken, getRate };
+ * skip: labels to leave out of the open-bug count; status(text): progress.
+ */
+export async function boardReport(data, api, skip = [], status = () => {}) {
+  const { repo, fromTs: from, toTs: to } = data;
+  const when = { week: 'week', month: 'month', all: 'time' }[data.mode] ?? 'period';
+  const title = { week: 'Weekly', month: 'Monthly', all: 'All-time' }[data.mode] ?? '';
+  const range = data.mode === 'all' ? data.period.replace(/^All time · /, '') : `${shortDay(from)} - ${shortDay(to - DAY)}`;
+  const commits = data.rows.reduce((s, r) => s + r.commits, 0);
+  const lines = [`🏆 ${data.name} ${title} Leaderboard — ${range}`, ''];
+  const commitsBlock = [
+    `✍️ Commits written (new work that ${when}) — ${commits} total from ${data.rows.length} ${data.rows.length === 1 ? 'person' : 'people'}`,
+    '',
+    top10(data.rows.map((r) => [r.login, r.commits])),
+  ];
+  const rate = api.getRate();
+  if (!api.hasToken() || (rate && rate.rem < 40)) {
+    lines.push(`🛠️ ${commits} new commits written`, '', ...commitsBlock, '',
+      '(Issues, triage and merges need more GitHub requests than are left: add a token above for the full report.)');
+    return lines.join('\n');
+  }
+  const budget = { left: Math.min(200, (rate?.rem ?? 200) - 10) };
+  const d = `${isoDay(from)}..${isoDay(to - DAY)}`;
+  status('Counting issues…');
+  const [reported, closed, merged] = [
+    await searchTotal(api.gh, `repo:${repo} is:issue created:${d}`),
+    await searchTotal(api.gh, `repo:${repo} is:issue closed:${d}`),
+    await searchTotal(api.gh, `repo:${repo} is:pr is:merged merged:${d}`),
+  ];
+  budget.left -= 3;
+  status('Counting open bugs with no reply…');
+  let bugLabel = true;
+  try { await api.gh(`/repos/${repo}/labels/bug`, { cache: false }); } catch { bugLabel = false; }
+  const leaveOut = skip.map((l) => ` -label:"${l}"`).join('');
+  const quiet = await searchTotal(api.gh, `repo:${repo} is:issue is:open comments:0${bugLabel ? ' label:bug' : ''}${leaveOut}`);
+  budget.left -= 2;
+  status('Reading issue comments…');
+  const triage = await issueComments(api.gh, repo, from, to, budget);
+  status('Reading merged pull requests…');
+  const mergers = await searchAuthors(api.gh, `repo:${repo} is:pr is:merged`, 'merged', from, to, budget);
+  status('');
+  const people = (n) => `${n} ${n === 1 ? 'person' : 'people'}`;
+  const part = (x) => (x.partial ? ' (partial: GitHub’s limits)' : '');
+  lines.push(
+    `📈 This ${when}: ${reported} issues reported · ${closed} closed · ${merged} PRs merged`,
+    `🛠️ ${commits} new commits written · ${triage.total} triage comments posted`,
+    `🧹 Open ${bugLabel ? 'bugs' : 'issues'} with no reply${skip.length ? ` (excl. ${skip.join(', ')})` : ''}: ${quiet}`,
+    '',
+    ...commitsBlock,
+    '',
+    ` 🔍 Issues triaged (comments on issues that ${when}) — ${triage.total} total from ${people(triage.counts.size)}${part(triage)}`,
+    '',
+    top10(ranked(triage.counts)) || '(none)',
+    '',
+    ` ✅ Merged to main — ${mergers.total} total from ${people(mergers.counts.size)}${part(mergers)}`,
+    '',
+    top10(ranked(mergers.counts)) || '(none)',
+  );
+  return lines.join('\n');
+}
+
+export async function exportReport(data, api, skip, status) {
+  const text = await boardReport(data, api, skip, status);
+  try { await navigator.clipboard.writeText(text); } catch {}
+  save(new Blob([text], { type: 'text/plain;charset=utf-8' }), `${fileBase(data)}.txt`);
+  return text;
+}
+
 export async function exportText(data) {
   const text = boardText(data);
   try { await navigator.clipboard.writeText(text); } catch {}

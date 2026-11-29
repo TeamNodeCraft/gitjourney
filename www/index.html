@@ -107,6 +107,9 @@
       display: flex; justify-content: space-between; gap: 12px; }
     .export-menu button:hover, .export-menu button:focus-visible { background: var(--grid); }
     .export-menu small { color: var(--muted); }
+    .export-skip { display: grid; gap: 4px; padding: 8px 10px 6px; margin-top: 4px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+    .export-skip input { font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 5px; background: transparent; color: var(--fg); }
+    #board-export-status:empty { display: none; }
     .seg button { font: inherit; font-size: 13px; padding: 4px 12px; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
     .seg button + button { border-left: 1px solid var(--line); }
     .seg button[aria-selected="true"] { background: var(--accent); color: #fff; }
@@ -563,13 +566,15 @@
     <div class="panel" id="board-panel">
       <div class="chart-head">
         <h3>Leaderboard</h3>
+        <span id="board-export-status" class="muted small" role="status"></span>
         <details class="export" id="board-export">
           <summary>Export</summary>
           <div class="export-menu" role="menu">
-            <button type="button" role="menuitem" data-kind="text">Plain text <small>copied and saved</small></button>
+            <button type="button" role="menuitem" data-kind="text">Plain text <small>report, copied and saved</small></button>
             <button type="button" role="menuitem" data-kind="csv">CSV <small>every author</small></button>
             <button type="button" role="menuitem" data-kind="image">Image <small>top 10, PNG</small></button>
             <button type="button" role="menuitem" data-kind="arcade">Arcade card <small>top 8, retro PNG</small></button>
+            <label class="export-skip">Leave out labels <input id="export-skip" type="text" spellcheck="false" placeholder="e.g. wontfix, paused"></label>
           </div>
         </details>
         <div class="seg" id="board-period" role="tablist" aria-label="Leaderboard period">
