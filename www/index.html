@@ -281,11 +281,14 @@
     /* thin views (phones, narrow windows): the log runs along the bottom instead, the tree above it */
     #play-stage { container-type: size; container-name: stage; }
     /* (narrow: the toolbar gets its own row under the date, the full width) */
+    /* (narrow, portrait: the toolbar a column in the top right corner, the view switch stacked) */
     @container stage (max-width: 480px) {
-      .stage-tools { left: 10px; top: 44px; gap: 6px; }
+      .stage-tools { left: auto; top: 10px; flex-direction: column; flex-wrap: nowrap; align-items: flex-end; gap: 6px; }
       #rec-toggle[aria-pressed="false"] .rec-time { display: none; }
-      #play-panel #rec-toggle[aria-pressed="false"] { padding: 0 9px; }
-      #play-panel #play-dim button { padding: 0 8px; }
+      #play-panel #rec-toggle[aria-pressed="false"] { padding: 0; width: 30px; justify-content: center; }
+      #play-panel .stage-tools #play-dim { flex-direction: column; height: auto; width: 40px; }
+      #play-panel .stage-tools #play-dim button { height: 27px; padding: 0; }
+      #play-panel .stage-tools #play-dim button + button { border-left: 0; border-top: 1px solid rgb(255 255 255 / .12); }
       #play-panel #log-toggle { padding: 4px 8px 4px 6px; }
     }
     @container stage (max-width: 640px) {
