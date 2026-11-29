@@ -77,11 +77,7 @@ let recovering = false;
 export function initPlayback(d) {
   deps = d;
   $('#play-load').addEventListener('click', () => load());
-  $('#play-toggle').addEventListener('click', () => {
-    if (!player) return;
-    if (pendingSeek != null) cancelPending();
-    else setUserPlaying(!player.playing());
-  });
+  $('#play-toggle').addEventListener('click', togglePlay);
   $('#play-restart').addEventListener('click', () => {
     if (!player || !range) return;
     seekTo(range.t0 - 1);
@@ -661,6 +657,16 @@ function showProgress() {
 }
 
 // ------------------------------------------------------------ playing
+
+/** The play button (and Space): pause, or play; at the end of the whole history, play starts
+ * again from the beginning. */
+function togglePlay() {
+  if (!player) return;
+  if (pendingSeek != null) return cancelPending();
+  if (player.playing()) return setUserPlaying(false);
+  if (range && started && player.at_end() && fed >= listing.total && listing.nextPage < 1) seekTo(range.t0 - 1);
+  setUserPlaying(true);
+}
 
 function setUserPlaying(play) {
   if (!player) return;
@@ -1266,7 +1272,7 @@ function initScrubber() {
       case 'Home': seekTo(range.t0 - 1); break;
       // (End: the end of what has loaded; further is a click or a drag away)
       case 'End': if (fed) seekTo(loadedEnd()); break;
-      case ' ': if (pendingSeek != null) cancelPending(); else setUserPlaying(!player.playing()); break;
+      case ' ': togglePlay(); break;
       default: return;
     }
     e.preventDefault();
