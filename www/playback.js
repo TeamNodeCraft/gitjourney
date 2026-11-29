@@ -203,7 +203,8 @@ async function ensurePlayer() {
       const canvas = $('#play-canvas');
       sizeCanvas();
       const p = await viz.create_player(canvas);
-      p.set_mode3d(dim3);
+      p.set_mode3d(dim === '3');
+      p.set_mode4d(dim === '4');
       $('#play-backend').textContent = `Drawn with wgpu on ${p.backend()}`;
       return p;
     })();
@@ -815,30 +816,36 @@ async function recover(why) {
   tick();
 }
 
-// ------------------------------------------------------------ 2D / 3D
+// ------------------------------------------------------------ 2D / 3D / 4D
 
-// 3D: the tree grows in depth, seen by a camera that turns slowly by itself. Drag on the picture
-// to turn it; pinch (or Ctrl + scroll) to zoom. The choice is remembered on this device.
-let dim3 = false;
-try { dim3 = localStorage.getItem('gitstory-3d') === '1'; } catch {}
+// 3D: the tree grows in depth, seen by a camera that turns slowly by itself. 4D: the 2D tree in
+// perspective with its recent past trailing behind it into the distance (time is the depth).
+// In both, drag on the picture to turn it; pinch (or Ctrl + scroll) to zoom. The choice is
+// remembered on this device.
+let dim = '2';
+try { dim = localStorage.getItem('gitstory-dim') || (localStorage.getItem('gitstory-3d') === '1' ? '3' : '2'); } catch {}
+if (!['2', '3', '4'].includes(dim)) dim = '2';
 
-function setDim(three) {
-  dim3 = three;
-  try { localStorage.setItem('gitstory-3d', three ? '1' : '0'); } catch {}
-  for (const b of document.querySelectorAll('#play-dim button')) b.setAttribute('aria-selected', String((b.dataset.dim === '3') === three));
-  $('#play-stage').classList.toggle('three-d', three);
-  if (player) player.set_mode3d(three);
+function setDim(d) {
+  dim = d;
+  try { localStorage.setItem('gitstory-dim', d); } catch {}
+  for (const b of document.querySelectorAll('#play-dim button')) b.setAttribute('aria-selected', String(b.dataset.dim === d));
+  $('#play-stage').classList.toggle('three-d', d !== '2');
+  if (player) {
+    player.set_mode3d(d === '3');
+    player.set_mode4d(d === '4');
+  }
   tick();
 }
 
 function initView3d() {
-  for (const b of document.querySelectorAll('#play-dim button')) b.addEventListener('click', () => setDim(b.dataset.dim === '3'));
-  setDim(dim3);
+  for (const b of document.querySelectorAll('#play-dim button')) b.addEventListener('click', () => setDim(b.dataset.dim));
+  setDim(dim);
   // (on the stage, so they outlive a canvas swapped in by recover)
   const stage = $('#play-stage');
   let turn = null;
   stage.addEventListener('pointerdown', (e) => {
-    if (!dim3 || !player || e.target.id !== 'play-canvas') return;
+    if (dim === '2' || !player || e.target.id !== 'play-canvas') return;
     turn = { x: e.clientX, y: e.clientY };
     stage.setPointerCapture(e.pointerId);
     $('#play-canvas').classList.add('turning');
@@ -854,7 +861,7 @@ function initView3d() {
   stage.addEventListener('pointercancel', end);
   // (pinch on a trackpad arrives as Ctrl + wheel; a plain wheel still scrolls the page)
   stage.addEventListener('wheel', (e) => {
-    if (!dim3 || !player || !e.ctrlKey || e.target.id !== 'play-canvas') return;
+    if (dim === '2' || !player || !e.ctrlKey || e.target.id !== 'play-canvas') return;
     e.preventDefault();
     player.zoom_by(Math.exp(-e.deltaY * 0.01));
     tick();

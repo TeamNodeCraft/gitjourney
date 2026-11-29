@@ -277,9 +277,10 @@ impl Player {
     /// Forgets the history (another repository), keeping the GPU set up.
     pub fn reset(&mut self) {
         let (playing, spd) = (self.sim.playing, self.sim.seconds_per_day);
-        let mode3d = self.sim.mode3d();
+        let (mode3d, mode4d) = (self.sim.mode3d(), self.sim.mode4d());
         self.sim = Sim::new();
         self.sim.set_mode3d(mode3d);
+        self.sim.set_mode4d(mode4d);
         self.sim.set_aspect(self.gpu.config.width as f32 / self.gpu.config.height.max(1) as f32);
         self.sim.playing = playing;
         self.sim.seconds_per_day = spd;
@@ -321,6 +322,13 @@ impl Player {
     }
     pub fn mode3d(&self) -> bool {
         self.sim.mode3d()
+    }
+    /// 4D mode on or off: the 2D tree with its recent past trailing behind it into the distance.
+    pub fn set_mode4d(&mut self, on: bool) {
+        self.sim.set_mode4d(on);
+    }
+    pub fn mode4d(&self) -> bool {
+        self.sim.mode4d()
     }
     /// Turns the 3D view by a drag of (dx, dy) CSS pixels.
     pub fn orbit(&mut self, dx: f32, dy: f32) {
