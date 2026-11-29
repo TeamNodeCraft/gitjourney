@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "web", "viz"]
+members = ["core", "web", "viz", "history"]
 
 # The wasm the page loads: small, no unwinding.
 [profile.release]
