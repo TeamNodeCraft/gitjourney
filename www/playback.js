@@ -15,12 +15,14 @@
 // stats, so the whole range shows without listing it.
 
 const $ = (s) => document.querySelector(s);
-const CONCURRENCY = 6;
+/** requests in flight at once: at GitHub's ~350 ms a commit, 16 load ~45 commits a second (6
+ * managed ~17, under what playback needs). GitHub allows far more concurrent requests. */
+const CONCURRENCY = 16;
 /** real seconds of playback to have loaded ahead of the playhead: at least MIN_AHEAD commits,
- * at most MAX_AHEAD */
-const LOOKAHEAD_S = 6;
-const MIN_AHEAD = 8;
-const MAX_AHEAD = 60;
+ * at most MAX_AHEAD (a buffer, so a slow request never stalls the picture) */
+const LOOKAHEAD_S = 10;
+const MIN_AHEAD = 16;
+const MAX_AHEAD = 250;
 /** the auto speed: commits a second, on average */
 const AUTO_RATE = 10;
 const PENDING = Symbol('pending');
@@ -322,8 +324,10 @@ function loadedThrough(ts) {
 function pump() {
   if (failed || !range) return;
   const my = gen;
-  // (list ahead of the asks, so they never wait on the listing)
-  if (goalPastListing() && nextAsk + CONCURRENCY >= plan.length) listNextPage();
+  // (keep a page listed ahead of the asks while loading, so they never wait on the listing: a
+  // page takes ~0.8 s, and waiting for it at each page's end stalled every 100 commits)
+  const loading = goalPastListing() || goalCount() > nextAsk;
+  if (loading && listing.nextPage >= 1 && plan.length - nextAsk < 100 + CONCURRENCY) listNextPage();
   const n = goalCount();
   while (!failed && inflight < CONCURRENCY && nextAsk < n) {
     const i = nextAsk++;
