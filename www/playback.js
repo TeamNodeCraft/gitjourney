@@ -100,7 +100,7 @@ function clearHistory() {
   mapped = false;
   feedAt = -1;
   loadingChunks = 0;
-  budget = Infinity; spent = skipped = 0; overBudget = null;
+  budget = Infinity; spent = skipped = slow = 0; overBudget = null;
   planIndex.clear();
   range = null;
   plan = [];
@@ -345,6 +345,9 @@ const STEP = 3; // listing pages (100 commits) between boundaries
 // Brakes: a load stops at a budget of requests (about twice what its size should need), a part
 // GitHub can't make is skipped rather than asked for again, and splitting has limits.
 const MAX_DEPTH = 16, MAX_SPLITS = 40;
+const PIECES = 6; // a refused part splits into about this many along its main line
+const PARTS_AT_ONCE = 4;
+let slow = 0; // parts GitHub refused, being split now (said under the picture)
 let budget = Infinity, spent = 0, skipped = 0, overBudget = null;
 
 /** A request to GitHub for the playback, counted against the load's budget. */
@@ -543,15 +546,21 @@ async function loadRange(older, newer, my, depth, sink) {
   } catch (e) {
     if (my !== gen) return;
     let how = null;
+    const refused = e.status === 422 || e.status === 406;
     if (e.status === 404) how = await historyParts(newer, my); // (no common ancestor: its own history)
-    else if (e.status === 422 || e.status === 406) {
-      if (++sink.splits > MAX_SPLITS) throw Object.assign(new Error('GitHub could not make a patch for part of this history.'), { skip: true });
-      how = await splitParts(older, newer, my);
+    else if (refused) {
+      if (++sink.ctx.splits > MAX_SPLITS) throw Object.assign(new Error('GitHub could not make a patch for part of this history.'), { skip: true });
+      slow++; // (said under the picture until this part is in)
     } else throw e;
-    if (my !== gen) return;
-    if (!how) throw Object.assign(e, { skip: true });
-    cachePut(key, how);
-    return loadParts(how, my, depth + 1, sink);
+    try {
+      if (refused) how = await splitParts(older, newer, my);
+      if (my !== gen) return;
+      if (!how) throw Object.assign(e, { skip: true });
+      cachePut(key, how);
+      return await loadParts(how, my, depth + 1, sink);
+    } finally {
+      if (refused && my === gen) slow--;
+    }
   }
   if (my !== gen) return;
   const commits = parsePatch(text);
@@ -562,7 +571,18 @@ async function loadRange(older, newer, my, depth, sink) {
 /** A range in parts: any commits of their own first (an extra root), then each part in order. */
 async function loadParts(how, my, depth, sink) {
   for (const item of how.adds ?? []) if (my === gen) sink.out.push(await rootCommit(item));
-  for (const [o, n] of how.parts) if (my === gen) await loadRange(o, n, my, depth, sink);
+  // (the parts at once, PARTS_AT_ONCE at a time, each into its own list, then in order: a part
+  // GitHub refuses costs it ~7.5 s, and those waits overlap instead of queueing)
+  const lists = how.parts.map(() => ({ out: [], ctx: sink.ctx }));
+  let next = 0;
+  const worker = async () => {
+    while (next < how.parts.length && my === gen) {
+      const i = next++;
+      await loadRange(how.parts[i][0], how.parts[i][1], my, depth, lists[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(PARTS_AT_ONCE, how.parts.length) }, worker));
+  for (const l of lists) sink.out.push(...l.out);
 }
 
 /** A whole history of its own (a branch from another root, merged in): mapped like the main one. */
@@ -603,8 +623,17 @@ async function splitParts(older, newer, my) {
   const line = [];
   for (let c = byId.get(newer); c; c = byId.get(c.parents?.[0]?.sha)) line.push(c.sha);
   const parentsOf = (sha) => (byId.get(sha)?.parents ?? []).map((p) => p.sha);
+  // (about PIECES parts, ending at points down the line from `from` to newer)
+  const along = (start, from) => {
+    const at = new Set([from, 0]);
+    for (let i = 1; i < PIECES - 1; i++) at.add(from - Math.round((i * from) / (PIECES - 1)));
+    const seq = [start, ...[...at].sort((a, b) => b - a).map((i) => line[i])];
+    const parts = [];
+    for (let i = 0; i + 1 < seq.length; i++) if (seq[i] !== seq[i + 1]) parts.push([seq[i], seq[i + 1]]);
+    return { parts };
+  };
   const on = line.indexOf(older);
-  if (on >= 2) { const m = line[on >> 1]; return { parts: [[older, m], [m, newer]] }; }
+  if (on >= 2) return along(older, on);
   if (on === 1) { const ps = parentsOf(newer).slice(1).map((q) => [line[1], q]); return ps.length ? { parts: ps } : null; }
   // how far down the line still has `older` in its history
   let k;
@@ -619,7 +648,7 @@ async function splitParts(older, newer, my) {
     k = lo;
   }
   if (my !== gen) return null;
-  if (k >= 2) { const m = line[k >> 1]; return { parts: [[older, line[k]], [line[k], m], [m, newer]] }; }
+  if (k >= 2) return along(older, k);
   if (k === 1) return { parts: [[older, line[1]], [line[1], newer]] };
   const ps = parentsOf(newer);
   for (const p of ps) {
@@ -641,7 +670,7 @@ function fill() {
     if (i < 0) return;
     const c = chunks[i];
     c.state = 'loading';
-    c.sink = { out: [], splits: 0 };
+    c.sink = { out: [], ctx: { splits: 0 } };
     loadingChunks++;
     (c.root ? rootCommit(c.root).then((x) => { c.sink.out.push(x); }) : loadRange(c.older, c.newer, my, 0, c.sink)).then(
       () => { if (my === gen) c.state = 'done'; },
@@ -1206,7 +1235,7 @@ function tick() {
     const at = playheadTs();
     showDate(at);
     const stats =
-      `${deps.fmt.format(fed)} of ${deps.fmt.format(listing.total)} commits loaded (${local ? 'read from this computer' : `${deps.fmt.format(fromCache)} from this device, ${deps.fmt.format(spent)} request${spent === 1 ? '' : 's'}`}) · ` +
+      `${deps.fmt.format(fed)} of ${deps.fmt.format(listing.total)} commits loaded (${local ? 'read from this computer' : `${deps.fmt.format(fromCache)} from this device, ${deps.fmt.format(spent)} request${spent === 1 ? '' : 's'}`})${slow ? ' · GitHub is slow on part of this history: loading it in smaller pieces' : ''} · ` +
       `${deps.fmt.format(player.live_files())} files · ${deps.fmt.format(player.instance_count())} shapes · ${frameMs.toFixed(1)} ms/frame`;
     if ($('#play-stats').textContent !== stats) $('#play-stats').textContent = stats;
     if (player.at_end() && fed >= listing.total && listing.nextPage < 1 && player.playing() && !scrub.down) {
