@@ -289,6 +289,9 @@ function buildTimeline(p) {
 let loading = false;
 async function track(input) {
   if (loading || !wasm) return;
+  // (file://name: a local repository this browser has opened, by its folder's name)
+  const local = /^file:\/\/\/?([^/].*?)\/*$/i.exec(input.trim());
+  if (local) return openNamed(local[1]);
   const repo = parseRepo(input);
   if (!repo) {
     setStatus('Enter a GitHub project: owner/repo or a github.com address.', true);
@@ -1701,11 +1704,16 @@ async function openLocal(getDir) {
   try {
     setStatus('Opening the repository…');
     const dir = await getDir();
-    if (!dir) { setStatus(''); return; }
+    if (!dir) { if ($('#status').textContent === 'Opening the repository…') setStatus(''); return; }
     const { commits } = await readHistory(dir, (t) => setStatus(t));
     if (!commits.length) throw new Error('This repository has no commits on its current branch.');
     setStatus(`${dir.name}: ${fmt.format(commits.length)} commits, read from this computer.`);
-    history.replaceState(null, '', location.pathname);
+    // (shown as file://name: a page only ever learns a folder's name, not where it is)
+    const address = `file://${dir.name}`;
+    $('#repo').value = $('#repo2').value = address;
+    $('#go').disabled = false;
+    history.replaceState(null, '', `?repo=${encodeURIComponent(address)}`);
+    if (dir.handle) rememberFolder(dir.name, dir.handle);
     model = null;
     document.body.classList.add('local', 'loaded');
     $('#result').hidden = false;
@@ -1713,10 +1721,66 @@ async function openLocal(getDir) {
     $('#play-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (e) {
     if (e?.name === 'AbortError') setStatus(''); // (the picker closed)
+    else if (e?.name === 'SecurityError' || e?.name === 'NotAllowedError') setStatus('The browser opens a folder only on a click: press Open to choose it.', true);
     else setStatus(e?.message || String(e), true);
   } finally {
     loading = false;
   }
+}
+
+// The folders opened here, kept by name (Chrome and Edge can keep a folder: its handle, in
+// IndexedDB), so file://name opens one again; the browser asks for permission again when it must.
+const foldersDb = (() => {
+  let p = null;
+  return () => (p ??= new Promise((resolve) => {
+    try {
+      const r = indexedDB.open('gitjourney-local', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('folders');
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = r.onblocked = () => resolve(null);
+    } catch { resolve(null); }
+  }));
+})();
+async function rememberFolder(name, handle) {
+  const d = await foldersDb();
+  try { d?.transaction('folders', 'readwrite').objectStore('folders').put(handle, name.toLowerCase()); } catch {}
+}
+async function folderNamed(name) {
+  const d = await foldersDb();
+  if (!d) return null;
+  return new Promise((resolve) => {
+    try {
+      const q = d.transaction('folders').objectStore('folders').get(name.toLowerCase());
+      q.onsuccess = () => resolve(q.result ?? null);
+      q.onerror = () => resolve(null);
+    } catch { resolve(null); }
+  });
+}
+
+/** file://name: the folder this browser opened under that name (asking for permission again if
+ *  it must), else the picker to choose it. `auto` (the page opening with it in its address): only
+ *  if the browser still allows it without asking, since asking needs a click. */
+function openNamed(name, auto = false) {
+  $('#repo').value = $('#repo2').value = `file://${name}`;
+  $('#go').disabled = !wasm;
+  return openLocal(async () => {
+    const h = await folderNamed(name);
+    if (h) {
+      let p = await h.queryPermission?.({ mode: 'read' });
+      if (p !== 'granted' && !auto) p = await h.requestPermission?.({ mode: 'read' });
+      if (p === 'granted') return gitDirFromHandle(h);
+      if (auto) { setStatus(`Press Track to open file://${name} again (the browser asks first).`); return null; }
+      throw new Error(`The browser didn’t give access to ${name}. Press Track to ask again, or Open to pick it.`);
+    }
+    if (auto) { setStatus(`This browser hasn’t opened a folder called ${name}: press Open to pick it.`); return null; }
+    if (!canOpen) throw new Error('Opening a local repository needs a desktop browser.');
+    if ('showDirectoryPicker' in window) {
+      setStatus(`Choose the folder ${name} (this browser hasn’t opened it before)…`);
+      return gitDirFromHandle(await window.showDirectoryPicker({ id: 'gitjourney-repo', mode: 'read' }));
+    }
+    $('#open-input').click();
+    return null;
+  });
 }
 
 $('#open').addEventListener('click', () => {
@@ -1845,7 +1909,9 @@ try {
   setStatus('');
   $('#go').disabled = !$('#repo').value.trim();
   const q = new URLSearchParams(location.search).get('repo');
-  if (q) track(q);
+  const named = q && /^file:\/\/\/?([^/].*?)\/*$/i.exec(q);
+  if (named) openNamed(named[1], true);
+  else if (q) track(q);
 } catch (e) {
   setStatus(`Could not load the wasm (run ./build.sh, then ./serve.sh): ${e.message}`, true);
 }

@@ -28,6 +28,7 @@ export async function gitDirFromHandle(dir) {
   };
   return {
     name: dir.name,
+    handle: dir, // (the picked folder: a browser that can, remembers it, to open it again by name)
     async file(path) {
       try { const { h, name } = await walk(path); return await (await h.getFileHandle(name)).getFile(); } catch { return null; }
     },

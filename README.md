@@ -37,7 +37,11 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
     too (a shallow clone's cut commits count as roots, as in git). Checked against `git log
     --no-merges --no-renames --name-status`: relax 5,188 commits identical, read in 4.3 s;
     solidcraft 16,441 in 16 s; a full clone and a shallow one identical too. The other panels
-    come from GitHub, so a local repository shows the playback only.
+    come from GitHub, so a local repository shows the playback only. It shows as `file://name` in
+    the address box and the page's address (a page only ever learns a folder's name, not its
+    path); Chrome and Edge keep the folders opened, so `file://name` (typed, or a bookmark)
+    opens one again, the browser asking for permission when it must. Elsewhere it opens the
+    picker.
 - **Project timeline:** commits per day (7-day average) wherever GitHub's daily data covers the
   view (the last 12 months), else per week (4-week average); lines added and removed, releases,
   and the top authors' weekly lanes. Drag across it to zoom, double-click to zoom out.
