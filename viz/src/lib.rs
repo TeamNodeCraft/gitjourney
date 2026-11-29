@@ -504,9 +504,10 @@ impl Player {
     /// Turns the 3D view by a drag of (dx, dy) CSS pixels.
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         if self.sim.mode4d() {
-            // (4D: the drag moves where the past recedes to)
+            // (4D: the drag moves where the past recedes to, the opposite way: dragging right
+            // swings the trail out to the left, as if turning the tree to look along it)
             let (w, h) = (self.gpu.config.width as f32 / self.dpr, self.gpu.config.height as f32 / self.dpr);
-            self.vp = [(self.vp[0] + dx / w.max(1.0)).clamp(-0.5, 1.5), (self.vp[1] + dy / h.max(1.0)).clamp(-0.5, 1.5)];
+            self.vp = [(self.vp[0] - dx / w.max(1.0)).clamp(-0.5, 1.5), (self.vp[1] - dy / h.max(1.0)).clamp(-0.5, 1.5)];
             return;
         }
         self.sim.orbit(dx, dy);
@@ -579,7 +580,8 @@ impl Player {
     /// Advances `dt` real seconds and draws.
     pub fn frame(&mut self, dt: f32) -> Result<(), JsValue> {
         self.sim.step(dt);
-        let tree = self.sim.draw(&mut self.scratch) as u32;
+        let (dots_from, dots_to) = self.sim.draw(&mut self.scratch);
+        let (dots_from, tree) = (dots_from as u32, dots_to as u32);
         let cam = self.sim.camera();
         let u = Uniforms {
             center: [cam[0], cam[1]],
@@ -616,12 +618,13 @@ impl Player {
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         if self.sim.mode4d() {
-            // 4D: this frame = the last one receding (shrunk toward vp, faded) + the tree now, drawn
-            // into the spare texture; then that copied to the screen and kept as the last frame,
-            // and the beams and authors drawn over it on the screen only (they'd smear).
+            // 4D: this frame = the last one receding (shrunk toward vp, faded) + the folder and file
+            // dots now, drawn into the spare texture; then that copied to the screen and kept as the
+            // last frame, and the whole live picture drawn over it on the screen (cables, dots
+            // again so they sit on the cables, beams, authors): only the dots trail.
             // (shrink and fade per real second: the flow runs at the same speed at any frame rate)
             let dt = dt.clamp(0.0, 0.1);
-            let fu = FeedbackUniforms { vp: self.vp, scale: (-dt * 0.4).exp(), fade: (-dt * 1.4).exp() };
+            let fu = FeedbackUniforms { vp: self.vp, scale: (-dt * 0.4).exp(), fade: (-dt * 3.0).exp() };
             gpu.queue.write_buffer(&gpu.fb_uniforms, 0, bytes_of(&[fu]));
             let n = self.scratch.len() as u32;
             // (the textures, made at the view's size on first use; then the fields borrowed apart)
@@ -646,11 +649,11 @@ impl Player {
                     pass.set_bind_group(0, &fb.groups[last], &[]);
                     pass.draw(0..3, 0..1);
                 }
-                if tree > 0 {
+                if tree > dots_from {
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &*bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
-                    pass.draw(0..6, 0..tree.min(n));
+                    pass.draw(0..6, dots_from..tree.min(n));
                 }
             }
             {
@@ -668,11 +671,11 @@ impl Player {
                 pass.set_pipeline(copy);
                 pass.set_bind_group(0, &fb.groups[next], &[]);
                 pass.draw(0..3, 0..1);
-                if n > tree {
+                if n > 0 {
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &*bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
-                    pass.draw(0..6, tree..n);
+                    pass.draw(0..6, 0..n);
                 }
             }
             fb.last = next;

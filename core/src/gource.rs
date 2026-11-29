@@ -928,13 +928,13 @@ impl Sim {
 
     // ------------------------------------------------------------ drawing
 
-    /// The picture as instances, back to front: branches, files, beams, authors. Returns how many
-    /// of them are the tree (branches and files; the rest are beams and authors): 4D trails only
-    /// the tree into the distance.
-    pub fn draw(&self, out: &mut Vec<Instance>) -> usize {
+    /// The picture as instances, back to front: branches, folder and file dots, beams, authors.
+    /// Returns where the dots start and end (`out[dots.0..dots.1]`): 4D trails only those into
+    /// the distance.
+    pub fn draw(&self, out: &mut Vec<Instance>) -> (usize, usize) {
         if self.mode3d {
             self.draw3d(out);
-            return out.len();
+            return (0, out.len());
         }
         out.clear();
         for (i, d) in self.dirs.iter().enumerate().skip(1) {
@@ -945,6 +945,7 @@ impl Sim {
             out.push(Instance { a: p.pos, b: d.pos, width: 1.1, shape: LINE, color: [0.55, 0.62, 0.75, 0.35] });
             let _ = i;
         }
+        let lines = out.len();
         // each folder's node, where its lines meet (under its files: a folder's first file covers it)
         for d in &self.dirs {
             if d.weight > 0 {
@@ -978,7 +979,7 @@ impl Sim {
             }
             out.push(Instance { a: a.pos, b: a.pos, width: AUTHOR_SIZE, shape: DISC, color: [a.color[0], a.color[1], a.color[2], alpha] });
         }
-        tree
+        (lines, tree)
     }
 
     /// The picture in 3D: everything projected to the screen, sized by its distance, the far side
