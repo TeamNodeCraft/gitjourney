@@ -1051,25 +1051,32 @@ impl Sim {
             // (a little smaller than in 2D: a ball of files seen through overlaps more than a disc)
             disc([f.pos[0], f.pos[1], f.z], 0.75 * FILE_SIZE * (1.0 + 0.6 * t), [c[0], c[1], c[2], f.fade]);
         }
-        let mut glows: Vec<(f32, Instance)> = Vec::new();
-        for a in &self.actors {
-            let alpha = self.actor_alpha(a);
-            if alpha > 0.0 {
-                // (the dark glow just behind the dot: a hair further away, so it sorts under it)
-                if let Some((sp, z, s)) = pr.project([a.pos[0], a.pos[1], a.z]) {
-                    glows.push((z + 0.01, Instance { a: sp, b: sp, width: AUTHOR_SIZE * AUTHOR_GLOW * s, shape: GLOW, color: [0.0, 0.0, 0.0, AUTHOR_GLOW_ALPHA * alpha] }));
-                }
-                disc([a.pos[0], a.pos[1], a.z], AUTHOR_SIZE, [a.color[0], a.color[1], a.color[2], alpha]);
-            }
-        }
-        items.extend(glows);
         // back to front (the far side first), nodes under files at the same depth
-// (sorted as 8-byte keys, depth then index, rather than moving the 44-byte items: depths are
+        // (sorted as 8-byte keys, depth then index, rather than moving the 44-byte items: depths are
         // positive, so their bits order like the numbers; far first)
         let mut keys: Vec<u64> = items.iter().enumerate().map(|(i, (z, _))| (u64::from(u32::MAX - z.max(0.0).to_bits()) << 32) | i as u64).collect();
         keys.sort_unstable();
         out.clear();
         out.extend(keys.iter().map(|k| items[(*k & 0xffff_ffff) as usize].1));
+        // the contributors last, in front of everything (the tree never hides them), back to
+        // front among themselves; each a dark glow under its dot, sized by its distance
+        let mut people: Vec<(f32, [f32; 2], f32, [f32; 4])> = self
+            .actors
+            .iter()
+            .filter_map(|a| {
+                let alpha = self.actor_alpha(a);
+                if alpha <= 0.0 {
+                    return None;
+                }
+                let (sp, z, s) = pr.project([a.pos[0], a.pos[1], a.z])?;
+                Some((z, sp, s, [a.color[0], a.color[1], a.color[2], alpha]))
+            })
+            .collect();
+        people.sort_by(|x, y| y.0.total_cmp(&x.0));
+        for (_, sp, s, c) in people {
+            out.push(Instance { a: sp, b: sp, width: AUTHOR_SIZE * AUTHOR_GLOW * s, shape: GLOW, color: [0.0, 0.0, 0.0, AUTHOR_GLOW_ALPHA * c[3]] });
+            out.push(Instance { a: sp, b: sp, width: AUTHOR_SIZE * s, shape: DISC, color: c });
+        }
     }
 
     fn actor_alpha(&self, a: &Actor) -> f32 {
@@ -1499,6 +1506,24 @@ mod tests {
             let dot = glow + 1 + out[glow + 1..].iter().position(|i| i.shape == DISC && i.a == out[glow].a).expect("the dot over the glow");
             assert!(out[glow].width > out[dot].width * 2.0 && out[glow].color[..3] == [0.0, 0.0, 0.0]);
         }
+    }
+
+    #[test]
+    fn in_3d_contributors_are_drawn_in_front_of_everything() {
+        let mut s = Sim::new();
+        let paths: Vec<String> = (0..60).map(|i| format!("d{}/f{i}.rs", i % 6)).collect();
+        let changes: Vec<(&str, Action)> = paths.iter().map(|p| (p.as_str(), Add)).collect();
+        s.add_commit(1.0, "ann", &changes);
+        s.add_commit(1.0, "bob", &[("d1/g.rs", Add)]);
+        s.set_mode3d(true);
+        s.seek(1.0);
+        let mut out = Vec::new();
+        s.draw(&mut out);
+        // the last four: glow, dot, glow, dot (two contributors), after every file and branch
+        let n = out.len();
+        let tail: Vec<f32> = out[n - 4..].iter().map(|i| i.shape).collect();
+        assert_eq!(tail, [GLOW, DISC, GLOW, DISC]);
+        assert!(out[..n - 4].iter().all(|i| i.shape != GLOW));
     }
 
     #[test]
