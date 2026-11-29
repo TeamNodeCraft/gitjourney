@@ -424,37 +424,56 @@ function mimeWords(s) {
 }
 
 /** format-patch text → [{ sha, ts, author, msg, paths, actions }], in the patch's order. */
-export function parsePatch(text) {
-  const out = [];
-  let cur = null, head = false, field = '', file = null;
-  const endFile = () => {
+/** format-patch text, read as it streams in: `push(text)` pieces in, each commit handed to `emit`
+ *  once it is whole (the next commit's header has begun, or the text has ended: `end()`).
+ *  `current` is the sha of the commit being read (whole or not). */
+export class PatchStream {
+  constructor(emit) {
+    this.emit = emit;
+    this.rest = '';
+    this.cur = null; this.head = false; this.field = ''; this.file = null;
+    this.current = null;
+  }
+  endFile() {
+    const { file, cur } = this;
     if (!file || !cur) return;
     if (file.from != null && file.to != null) {
       if (file.copy) { cur.paths.push(file.to); cur.actions.push(0); }
       else { cur.paths.push(file.from, file.to); cur.actions.push(2, 0); }
     } else { cur.paths.push(file.path); cur.actions.push(file.act); }
-    file = null;
-  };
-  for (const l of text.split('\n')) {
+    this.file = null;
+  }
+  endCommit() {
+    this.endFile();
+    const c = this.cur;
+    if (!c) return;
+    c.msg = mimeWords(c.msg).replace(/^\[PATCH[^\]]*\]\s*/, '').trim();
+    c.author = c.author || 'unknown';
+    this.cur = null;
+    this.emit(c);
+  }
+  line(l) {
     if (l.startsWith('From ') && /^From [0-9a-f]{40} /.test(l)) {
-      endFile();
-      cur = { sha: l.slice(5, 45), ts: NaN, author: '', msg: '', paths: [], actions: [] };
-      out.push(cur);
-      head = true; field = '';
-      continue;
+      this.endCommit();
+      this.cur = { sha: l.slice(5, 45), ts: NaN, author: '', msg: '', paths: [], actions: [] };
+      this.current = this.cur.sha;
+      this.head = true; this.field = '';
+      return;
     }
-    if (!cur) continue;
-    if (head) {
-      if (l === '') { head = false; continue; }
-      if (l[0] === ' ' || l[0] === '\t') { if (field === 'msg') cur.msg += l.replace(/^\s+/, ' '); continue; }
-      if (l.startsWith('From: ')) { field = 'author'; cur.author = mimeWords(l.slice(6)).replace(/\s*<[^>]*>\s*$/, '').replace(/^"(.*)"$/, '$1'); }
-      else if (l.startsWith('Date: ')) { field = 'date'; cur.ts = Date.parse(l.slice(6)) / 1000; }
-      else if (l.startsWith('Subject: ')) { field = 'msg'; cur.msg = l.slice(9); }
-      else field = '';
-      continue;
+    const cur = this.cur;
+    if (!cur) return;
+    if (this.head) {
+      if (l === '') { this.head = false; return; }
+      if (l[0] === ' ' || l[0] === '\t') { if (this.field === 'msg') cur.msg += l.replace(/^\s+/, ' '); return; }
+      if (l.startsWith('From: ')) { this.field = 'author'; cur.author = mimeWords(l.slice(6)).replace(/\s*<[^>]*>\s*$/, '').replace(/^"(.*)"$/, '$1'); }
+      else if (l.startsWith('Date: ')) { this.field = 'date'; cur.ts = Date.parse(l.slice(6)) / 1000; }
+      else if (l.startsWith('Subject: ')) { this.field = 'msg'; cur.msg = l.slice(9); }
+      else this.field = '';
+      return;
     }
-    if (l.startsWith('diff --git ')) { endFile(); file = { path: diffPath(l.slice(11)), act: 1, from: null, to: null, copy: false }; continue; }
-    if (!file) continue;
+    if (l.startsWith('diff --git ')) { this.endFile(); this.file = { path: diffPath(l.slice(11)), act: 1, from: null, to: null, copy: false }; return; }
+    const file = this.file;
+    if (!file) return;
     // (the header lines before the hunks; hunk lines all start with ' ', '+', '-', '@' or '\\')
     if (l.startsWith('new file mode')) file.act = 0;
     else if (l.startsWith('deleted file mode')) file.act = 2;
@@ -463,11 +482,23 @@ export function parsePatch(text) {
     else if (l.startsWith('copy from ')) { file.from = unquote(l.slice(10)); file.copy = true; }
     else if (l.startsWith('copy to ')) { file.to = unquote(l.slice(8)); file.copy = true; }
   }
-  endFile();
-  for (const c of out) {
-    c.msg = mimeWords(c.msg).replace(/^\[PATCH[^\]]*\]\s*/, '').trim();
-    c.author = c.author || 'unknown';
+  push(text) {
+    const lines = (this.rest + text).split('\n');
+    this.rest = lines.pop(); // (a line not yet whole waits for the next piece)
+    for (const l of lines) this.line(l);
   }
+  end() {
+    if (this.rest) { this.line(this.rest); this.rest = ''; }
+    this.endCommit();
+  }
+}
+
+/** format-patch text → [{ sha, ts, author, msg, paths, actions }], in the patch's order. */
+export function parsePatch(text) {
+  const out = [];
+  const p = new PatchStream((c) => out.push(c));
+  p.push(text);
+  p.end();
   return out;
 }
 
@@ -555,13 +586,36 @@ async function loadRange(older, newer, my, depth, sink) {
   if (saved?.commits) { fromCache += saved.commits.length; sink.out.push(...saved.commits); return; }
   if (saved?.parts) return loadParts(saved, my, depth, sink);
   if (saved?.list) return loadList(older, newer, my, sink);
-  let text;
+  // the patch, read as it streams in: each commit into the sink (and on to the picture) as soon
+  // as it is whole
+  const got = [];
+  const ps = new PatchStream((c) => { got.push(c); sink.out.push(c); feedSoon(); });
   try {
-    text = (await api(`/repos/${repo}/compare/${older}...${newer}`, { cache: false, accept: PATCH, text: true, maxBytes: PATCH_MAX })).data;
+    await api(`/repos/${repo}/compare/${older}...${newer}`, { cache: false, accept: PATCH, text: true, maxBytes: PATCH_MAX, onText: (t) => ps.push(t) });
+    ps.end();
   } catch (e) {
     if (my !== gen) return;
+    if (e.status === 413) {
+      // Past the size (binary files come in full): what came is kept, and the rest is asked for
+      // from the last whole commit on: exact, since a patch gives parents before children. A
+      // commit bigger than it all by itself comes by its own (small) answer instead.
+      let from = got.length ? got[got.length - 1].sha : null;
+      if (!from && ps.current) {
+        const c = ps.cur ?? { sha: ps.current, ts: NaN, author: 'unknown', msg: '' };
+        const d = await commitFiles(ps.current);
+        if (my !== gen) return;
+        const one = { sha: c.sha, ts: Number.isNaN(c.ts) ? d.ts : c.ts, author: c.author || d.author, msg: mimeWords(c.msg).replace(/^\[PATCH[^\]]*\]\s*/, '').trim(), paths: d.paths ? d.paths.split('\n') : [], actions: d.actions ?? [] };
+        got.push(one); sink.out.push(one); feedSoon();
+        from = one.sha;
+      }
+      if (from) {
+        cachePut(`range2:${repo.toLowerCase()}:${older}...${from}`, { commits: got });
+        cachePut(key, { parts: [[older, from], [from, newer]] });
+        return loadRange(from, newer, my, depth, sink);
+      }
+    }
     let how = null;
-    // (refused, too big, or GitHub failing on it: in smaller parts)
+    // (refused, or GitHub failing on it: in smaller parts)
     const refused = e.status === 422 || e.status === 406 || e.status === 413 || e.status >= 500;
     if (e.status === 404) how = await historyParts(newer, my); // (no common ancestor: its own history)
     else if (refused) {
@@ -580,9 +634,7 @@ async function loadRange(older, newer, my, depth, sink) {
     }
   }
   if (my !== gen) return;
-  const commits = parsePatch(text);
-  cachePut(key, { commits });
-  sink.out.push(...commits);
+  cachePut(key, { commits: got });
 }
 
 /** A range commit by commit: its commits (the compare's own list), each by its own request (kept
@@ -616,7 +668,8 @@ async function loadParts(how, my, depth, sink) {
   for (const item of how.adds ?? []) if (my === gen) sink.out.push(await rootCommit(item));
   // (the parts at once, PARTS_AT_ONCE at a time, each into its own list, then in order: a part
   // GitHub refuses costs it ~7.5 s, and those waits overlap instead of queueing)
-  const lists = how.parts.map(() => ({ out: [], ctx: sink.ctx }));
+  // (the first part straight into this sink, so it streams on to the picture; the others wait)
+  const lists = how.parts.map((_, i) => (i === 0 ? sink : { out: [], ctx: sink.ctx }));
   let next = 0;
   const worker = async () => {
     while (next < how.parts.length && my === gen) {
@@ -625,7 +678,7 @@ async function loadParts(how, my, depth, sink) {
     }
   };
   await Promise.all(Array.from({ length: Math.min(PARTS_AT_ONCE, how.parts.length) }, worker));
-  for (const l of lists) sink.out.push(...l.out);
+  for (const l of lists.slice(1)) sink.out.push(...l.out);
 }
 
 /** A whole history of its own (a branch from another root, merged in): mapped like the main one. */
@@ -707,14 +760,20 @@ async function splitParts(older, newer, my) {
 function fill() {
   if (failed) return;
   const my = gen;
-  while (loadingChunks < CONCURRENT) {
+  // (while the map is walked, one chunk at a time: the walk comes first, since the picture can't
+  // start before it reaches the oldest commit; after, CONCURRENT, and the chunk the picture waits
+  // on, or the next, starts at once whatever else is downloading)
+  for (;;) {
     let i = -1;
     if (mapped) { for (let j = chunks.length - 1; j >= 0; j--) if (chunks[j].state === 'queued') { i = j; break; } }
     else i = chunks.findIndex((c) => c.state === 'queued');
     if (i < 0) return;
+    const urgent = mapped && i >= feedAt - 1;
+    if (loadingChunks >= (mapped ? CONCURRENT : 1) && !urgent) return;
     const c = chunks[i];
     c.state = 'loading';
     c.sink = { out: [], ctx: { splits: 0 } };
+    c.taken = 0;
     loadingChunks++;
     (c.root ? rootCommit(c.root).then((x) => { c.sink.out.push(x); }) : loadRange(c.older, c.newer, my, 0, c.sink)).then(
       () => { if (my === gen) c.state = 'done'; },
@@ -745,11 +804,23 @@ function fill() {
 }
 
 /** Feeds the player the chunks that are in, strictly oldest first. */
+/** Feeds soon (a few times a second while commits stream in, not per commit). */
+let feedTimer = 0;
+function feedSoon() {
+  if (feedTimer) return;
+  const my = gen;
+  feedTimer = setTimeout(() => { feedTimer = 0; if (my === gen) { feed(); showProgress(); } }, 200);
+}
+
 function feed() {
   if (!mapped) return;
-  while (feedAt >= 0 && chunks[feedAt].state === 'done') {
-    addPatched(chunks[feedAt].sink.out);
-    chunks[feedAt].sink = null;
+  // (the oldest unfinished chunk as far as it has come: its commits arrive in order)
+  while (feedAt >= 0) {
+    const c = chunks[feedAt];
+    const out = c.sink?.out;
+    if (out && (c.taken ?? 0) < out.length) { addPatched(out.slice(c.taken ?? 0)); c.taken = out.length; }
+    if (c.state !== 'done') break;
+    c.sink = null;
     feedAt--;
   }
   listing.nextPage = feedAt + 1;

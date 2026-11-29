@@ -184,8 +184,9 @@ async function cacheSet(key, d) {
 
 /** GET path; `stats` endpoints answer 202 while GitHub computes them: retried with backoff. */
 // (`accept`: another media type, such as a compare's patch; `text`: the answer as text, not JSON)
-// (`maxBytes`: a text answer read as it streams in, given up past this size: status 413)
-async function gh(path, { stats = false, onWait, cache = true, accept = null, text = false, maxBytes = 0 } = {}) {
+// (`maxBytes`: a text answer read as it streams in, given up past this size: status 413;
+// `onText`: handed the text piece by piece as it arrives, instead of all of it at the end)
+async function gh(path, { stats = false, onWait, cache = true, accept = null, text = false, maxBytes = 0, onText = null } = {}) {
   const key = 'gh:' + path;
   const hit = cache ? await cacheGet(key) : undefined;
   if (hit !== undefined) return { data: hit, cached: true, requests: 0 };
@@ -193,7 +194,7 @@ async function gh(path, { stats = false, onWait, cache = true, accept = null, te
   for (let attempt = 0; ; attempt++) {
     const headers = apiHeaders();
     if (accept) headers.Accept = accept;
-    const ctl = maxBytes ? new AbortController() : null;
+    const ctl = maxBytes || onText ? new AbortController() : null;
     const r = await fetch(API + path, { headers, signal: ctl?.signal });
     requests++;
     const rem = r.headers.get('x-ratelimit-remaining');
@@ -228,20 +229,21 @@ async function gh(path, { stats = false, onWait, cache = true, accept = null, te
       throw err;
     }
     let data;
-    if (text && maxBytes && r.body) {
+    if (text && (maxBytes || onText) && r.body) {
       const reader = r.body.getReader(), parts = [];
+      const dec = onText ? new TextDecoder() : null;
       let n = 0;
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         n += value.length;
-        if (n > maxBytes) {
+        if (maxBytes && n > maxBytes) {
           ctl.abort();
           throw Object.assign(new Error(`GitHub's answer passed ${Math.round(maxBytes / 1e6)} MB.`), { status: 413 });
         }
-        parts.push(value);
+        if (dec) onText(dec.decode(value, { stream: true })); else parts.push(value);
       }
-      data = await new Blob(parts).text();
+      if (dec) { onText(dec.decode()); data = ''; } else data = await new Blob(parts).text();
     } else data = text ? await r.text() : await r.json();
     if (cache) cacheSet(key, data);
     return { data, cached: false, requests, link: r.headers.get('link') };

@@ -83,9 +83,14 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   the history with nothing missed, even when it is merge-heavy or has several roots, where
   boundaries by date order alone would leave commits out.
 
-  The whole history downloads at once, 4 chunks at a time, each from as soon as the map finds
-  it; once the map reaches the oldest commit, the oldest chunks still waiting go first, so the
-  picture starts early, and chunks are fed to it strictly oldest first. What came is kept on the
+  The map is walked first (one chunk downloading meanwhile at most), then the whole history
+  downloads at once, 4 chunks at a time, the oldest first, and the chunk the picture waits on
+  always at once. Patches are read as they stream in: each commit goes to the picture as soon as
+  it is whole, oldest first, so a 70 MB chunk shows within seconds, not after a minute. A patch
+  past 8 MB (binary files come in full: fonts, images) is cut and asked for again from its last
+  whole commit (exact: a patch gives parents first), and a single commit bigger than that comes
+  as GitHub's answer for that one commit, which lists binary files without them. makepad/makepad
+  on real GitHub: the map in 5 s, 496 commits on screen at 8 s (was the first one at 51 s). What came is kept on the
   device (IndexedDB): the map, and each range's commits (or how it split); a range ends at
   commits, so what it holds never changes, and a later visit asks for the newest page (1
   request) and only what is new. A chunk GitHub can't make in one patch (422) splits into exact parts, each a range from
