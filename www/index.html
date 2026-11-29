@@ -187,16 +187,17 @@
     #play-labels { pointer-events: none; }
     #play-date { position: absolute; left: 14px; top: 10px; color: #fff; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; text-shadow: 0 1px 3px #000; pointer-events: none; }
     /* each part of the date in a slot; a new value drops in, the old drops out */
-    .date-slot { display: inline-grid; overflow: hidden; vertical-align: bottom; padding: 0 1px; }
+    .date-part { display: inline-flex; }
+    .date-slot { display: inline-grid; overflow: hidden; vertical-align: bottom; padding: 0 0.5px; }
     .date-val { grid-area: 1 / 1; }
-    .date-val.in.down { animation: date-in-down .32s cubic-bezier(.2, .9, .3, 1.15) both; }
-    .date-val.in.up { animation: date-in-up .32s cubic-bezier(.2, .9, .3, 1.15) both; }
-    .date-val.out.down { animation: date-out-down .26s ease-in both; }
-    .date-val.out.up { animation: date-out-up .26s ease-in both; }
-    @keyframes date-in-down { from { transform: translateY(-90%); opacity: 0; } to { transform: none; opacity: 1; } }
-    @keyframes date-in-up { from { transform: translateY(90%); opacity: 0; } to { transform: none; opacity: 1; } }
-    @keyframes date-out-down { to { transform: translateY(90%); opacity: 0; } }
-    @keyframes date-out-up { to { transform: translateY(-90%); opacity: 0; } }
+    .date-val.in.down { animation: date-in-down .34s cubic-bezier(.22, .8, .3, 1) both; }
+    .date-val.in.up { animation: date-in-up .34s cubic-bezier(.22, .8, .3, 1) both; }
+    .date-val.out.down { animation: date-out-down .3s cubic-bezier(.5, 0, .8, .4) both; }
+    .date-val.out.up { animation: date-out-up .3s cubic-bezier(.5, 0, .8, .4) both; }
+    @keyframes date-in-down { from { transform: translateY(-65%); opacity: 0; } to { transform: none; opacity: 1; } }
+    @keyframes date-in-up { from { transform: translateY(65%); opacity: 0; } to { transform: none; opacity: 1; } }
+    @keyframes date-out-down { from { opacity: 1; } to { transform: translateY(65%); opacity: 0; } }
+    @keyframes date-out-up { from { opacity: 1; } to { transform: translateY(-65%); opacity: 0; } }
     @media (prefers-reduced-motion: reduce) { .date-val.in, .date-val.out { animation: none; } .date-val.out { display: none; } }
     #play-loading { position: absolute; left: 14px; top: 40px; color: #cfd3dc; font-size: 12px; background: rgb(0 0 0 / .5); padding: 3px 8px; border-radius: 6px; pointer-events: none; }
     /* the commit log: a blurred visor over the picture's right side */
@@ -223,6 +224,12 @@
     #play-log .when { color: #8b90a0; font-size: 11px; font-variant-numeric: tabular-nums; }
     #play-log .what { grid-column: 2 / 4; color: #b9bdc9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     @media (prefers-reduced-motion: reduce) { #play-log li.in { animation: none; } #log-toggle svg { transition: none; } }
+    /* thin views (phones, narrow windows): the log runs along the bottom instead, the tree above it */
+    #play-stage { container-type: size; container-name: stage; }
+    @container stage (max-width: 640px) {
+      #play-log { top: auto; left: 10px; right: 10px; bottom: 10px; width: auto; height: 36%;
+        -webkit-mask-image: linear-gradient(#000 80%, transparent); mask-image: linear-gradient(#000 80%, transparent); }
+    }
     #play-scrub-wrap { position: relative; margin: 0 0 8px; }
     #play-scrub { display: block; width: 100%; height: 64px; cursor: ew-resize; touch-action: none; border-radius: 6px; }
     #play-scrub:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

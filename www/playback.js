@@ -112,6 +112,8 @@ function clearHistory() {
   scrub.ghost = scrub.pending = null;
   view = null;
   fedLog = [];
+  labelNames = [];
+  labelWidths = [];
   resetLog();
   if (player) player.reset();
 }
@@ -712,52 +714,81 @@ const fmtDateTime = (ts) => new Date(ts * 1000).toLocaleString(undefined, { year
 /** the playhead's label: with the time of day when the history spans only a few days */
 const fmtPlayhead = (ts) => (planSpan() < 4 * 86400 ? fmtDateTime(ts) : fmtDate(ts));
 // The playhead's date, top left: each part (day, month, year; the time on a short history) in its
-// own slot. A part that changes drops in from above as the old value drops out below, so only
-// what changed moves. Updated every frame, but the page is only touched when a part changes.
+// own place, numbers digit by digit. A digit (or the month's word) that changes drops in from
+// above, fading in, as the old one drops out below, fading out: 20 to 21 moves only the 1. Updated
+// every frame, but the page is only touched when something changes.
 const dateFmt = { long: new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' }),
   short: new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) };
-let dateShape = '', dateSlots = [], dateAt = null;
+let dateShape = '', dateParts = [], dateAt = null;
+
+/** A slot showing `text`, which can drop a new value in over the old. */
+function dateSlot(text, animate, down) {
+  const slot = document.createElement('span');
+  slot.className = 'date-slot';
+  slot.append(dateVal(text, animate, down));
+  return slot;
+}
+function dateVal(text, animate, down) {
+  const v = document.createElement('span');
+  v.className = animate ? `date-val in ${down ? 'down' : 'up'}` : 'date-val';
+  v.textContent = text;
+  return v;
+}
+function dropInto(slot, text, down) {
+  for (const old of slot.querySelectorAll('.date-val:not(.out)')) {
+    old.className = `date-val out ${down ? 'down' : 'up'}`;
+    old.addEventListener('animationend', () => old.remove(), { once: true });
+    setTimeout(() => old.remove(), 600);
+  }
+  slot.append(dateVal(text, true, down));
+}
 
 function showDate(ts) {
   const el = $('#play-date');
-  if (ts == null) { el.textContent = ''; dateShape = ''; dateSlots = []; return; }
+  if (ts == null) { el.textContent = ''; dateShape = ''; dateParts = []; return; }
   const parts = (planSpan() < 4 * 86400 ? dateFmt.short : dateFmt.long).formatToParts(new Date(ts * 1000));
+  // (later in time drops in from above; earlier, after a jump back, rises from below)
+  const down = !(dateAt > ts);
+  const first = dateAt == null;
+  dateAt = ts;
   const shape = parts.map((p) => (p.type === 'literal' ? `'${p.value}'` : p.type)).join(' ');
   if (shape !== dateShape) {
     // (a new layout, e.g. another repository: built afresh, nothing animated)
     dateShape = shape;
-    dateAt = ts;
     el.textContent = '';
-    dateSlots = parts.map((p) => {
+    dateParts = parts.map((p) => {
       if (p.type === 'literal') { el.append(p.value); return null; }
-      const slot = document.createElement('span');
-      slot.className = 'date-slot';
-      const v = document.createElement('span');
-      v.className = 'date-val';
-      v.textContent = p.value;
-      slot.append(v);
-      el.append(slot);
-      return { slot, value: p.value };
+      const box = document.createElement('span');
+      box.className = 'date-part';
+      el.append(box);
+      const part = { box, value: '', slots: [] };
+      setPart(part, p.value, false, down);
+      return part;
     });
     return;
   }
-  // (later in time drops in from above; earlier, after a jump back, rises from below)
-  const down = !(dateAt > ts);
-  dateAt = ts;
   parts.forEach((p, i) => {
-    const s = dateSlots[i];
-    if (!s || s.value === p.value) return;
-    s.value = p.value;
-    for (const old of s.slot.querySelectorAll('.date-val:not(.out)')) {
-      old.classList.add('out', down ? 'down' : 'up');
-      old.addEventListener('animationend', () => old.remove(), { once: true });
-      setTimeout(() => old.remove(), 600);
-    }
-    const v = document.createElement('span');
-    v.className = `date-val in ${down ? 'down' : 'up'}`;
-    v.textContent = p.value;
-    s.slot.append(v);
+    const part = dateParts[i];
+    if (part && part.value !== p.value) setPart(part, p.value, !first, down);
   });
+}
+
+/** A part takes a new value: a number digit by digit (only the changed digits drop; a change of
+ * length drops them all), a word as a whole. */
+function setPart(part, value, animate, down) {
+  const numeric = /^\d+$/.test(value);
+  const chars = numeric ? [...value] : [value];
+  if (!animate || chars.length !== part.slots.length || !numeric !== !part.numeric) {
+    part.box.textContent = '';
+    part.slots = chars.map((ch) => { const s = dateSlot(ch, animate, down); part.box.append(s); return { slot: s, ch }; });
+  } else {
+    chars.forEach((ch, k) => {
+      const s = part.slots[k];
+      if (s.ch !== ch) { s.ch = ch; dropInto(s.slot, ch, down); }
+    });
+  }
+  part.value = value;
+  part.numeric = numeric;
 }
 
 /** where the playhead is: before the first commits arrive the player has no clock, so the start */
@@ -807,9 +838,10 @@ function tick() {
     showProgress();
     const at = playheadTs();
     showDate(at);
-    $('#play-stats').textContent =
+    const stats =
       `${deps.fmt.format(fed)} of ${deps.fmt.format(listing.total)} commits loaded (${source === 'local' ? 'from local git, no API requests' : `${deps.fmt.format(fromCache)} from this device`}) · ` +
       `${deps.fmt.format(player.live_files())} files · ${deps.fmt.format(player.instance_count())} shapes · ${frameMs.toFixed(1)} ms/frame`;
+    if ($('#play-stats').textContent !== stats) $('#play-stats').textContent = stats;
     if (player.at_end() && fed >= listing.total && listing.nextPage < 1 && player.playing() && !scrub.down) {
       player.set_playing(false);
       syncToggle();
@@ -818,6 +850,10 @@ function tick() {
   };
   raf = requestAnimationFrame(loop);
 }
+
+// author names and their label widths, by index (an index's name never changes; cleared with the
+// history): fetched from wasm and measured once, not every frame
+let labelNames = [], labelWidths = [];
 
 function drawLabels() {
   const c = $('#play-labels');
@@ -829,10 +865,10 @@ function drawLabels() {
   ctx.textBaseline = 'middle';
   const v = player.labels();
   for (let i = 0; i < v.length; i += 4) {
-    const name = player.author_name(v[i]);
+    const name = (labelNames[v[i]] ??= player.author_name(v[i]));
     ctx.globalAlpha = v[i + 3];
     ctx.fillStyle = 'rgba(0,0,0,0.55)';
-    const w = ctx.measureText(name).width;
+    const w = (labelWidths[v[i]] ??= ctx.measureText(name).width);
     ctx.fillRect(v[i + 1] + 9, v[i + 2] - 8, w + 8, 16);
     ctx.fillStyle = '#fff';
     ctx.fillText(name, v[i + 1] + 13, v[i + 2]);
@@ -1341,35 +1377,69 @@ function drawRange() {
   const ctx = c.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  const cs = getComputedStyle(document.documentElement);
-  const accent = cs.getPropertyValue('--accent').trim(), grid = cs.getPropertyValue('--grid').trim(), muted = cs.getPropertyValue('--muted').trim();
-  ctx.fillStyle = grid;
-  ctx.fillRect(0, 0, w, h);
+  const { accent, grid, muted, fg } = colours();
   const [f0, f1] = planRange();
-  const nb = Math.max(12, Math.floor(w / 3));
-  const bins = densityBins(f0, f1, nb);
-  let max = 1;
-  for (const b of bins) max = Math.max(max, b);
-  const doneTo = loadedEnd(), bw = w / nb;
-  for (let i = 0; i < nb; i++) {
-    if (!bins[i]) continue;
-    const bh = Math.max(1, Math.sqrt(bins[i] / max) * (h - 4));
-    const loaded = f0 + ((i + 1) / nb) * (f1 - f0) <= doneTo + (f1 - f0) / nb;
-    ctx.globalAlpha = loaded ? 0.55 : 0.25;
-    ctx.fillStyle = loaded ? accent : muted;
-    ctx.fillRect(i * bw, h - 2 - bh, Math.max(1, bw - 0.5), bh);
-  }
-  ctx.globalAlpha = 1;
+  const doneTo = loadedEnd();
+  const key = [w, h, dpr, f0, f1, doneTo, plan.length, listing.nextPage, accent, grid].join('|');
+  ctx.drawImage(layer(rangeLayer, key, w, h, dpr, (ctx) => {
+    ctx.fillStyle = grid;
+    ctx.fillRect(0, 0, w, h);
+    const nb = Math.max(12, Math.floor(w / 3));
+    const bins = densityBins(f0, f1, nb);
+    let max = 1;
+    for (const b of bins) max = Math.max(max, b);
+    const bw = w / nb;
+    for (let i = 0; i < nb; i++) {
+      if (!bins[i]) continue;
+      const bh = Math.max(1, Math.sqrt(bins[i] / max) * (h - 4));
+      const loaded = f0 + ((i + 1) / nb) * (f1 - f0) <= doneTo + (f1 - f0) / nb;
+      ctx.globalAlpha = loaded ? 0.55 : 0.25;
+      ctx.fillStyle = loaded ? accent : muted;
+      ctx.fillRect(i * bw, h - 2 - bh, Math.max(1, bw - 0.5), bh);
+    }
+    ctx.globalAlpha = 1;
+  }), 0, 0, w, h);
   // the playhead, as a thin line
   if (player && started) {
-    ctx.fillStyle = cs.getPropertyValue('--fg').trim();
+    ctx.fillStyle = fg;
     ctx.fillRect(Math.round(((playheadTs() - f0) / (f1 - f0)) * w), 1, 1.5, h - 2);
   }
   const [v0, v1] = viewRange();
   const win = $('#play-range-win');
-  win.style.left = `${((v0 - f0) / (f1 - f0)) * 100}%`;
-  win.style.width = `${((v1 - v0) / (f1 - f0)) * 100}%`;
+  const left = `${((v0 - f0) / (f1 - f0)) * 100}%`, width = `${((v1 - v0) / (f1 - f0)) * 100}%`;
+  if (win.style.left !== left) win.style.left = left;
+  if (win.style.width !== width) win.style.width = width;
 }
+
+// The strip and the range bar redraw every frame, but only the playhead (and hover line) move
+// most of the time: what's under them (bars, rails, ticks) is drawn once into an offscreen layer
+// and copied each frame, redrawn when what it shows changes. The theme's colours are read once.
+let themeColours = null;
+function colours() {
+  if (!themeColours) {
+    const cs = getComputedStyle(document.documentElement);
+    const v = (n) => cs.getPropertyValue(n).trim();
+    themeColours = { accent: v('--accent'), muted: v('--muted'), grid: v('--grid'), fg: v('--fg'), line: v('--line') };
+  }
+  return themeColours;
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { themeColours = null; });
+
+/** An offscreen layer `w` x `h` CSS px, redrawn by `paint(ctx)` only when `key` changes. */
+function layer(store, key, w, h, dpr, paint) {
+  if (store.key !== key) {
+    const c = (store.canvas ??= document.createElement('canvas'));
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+    const ctx = c.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    paint(ctx);
+    store.key = key;
+  }
+  return store.canvas;
+}
+const scrubLayer = {}, rangeLayer = {};
+let ariaNow = null;
 
 function drawScrub() {
   const c = $('#play-scrub');
@@ -1385,12 +1455,10 @@ function drawScrub() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   drawRange();
-  const cs = getComputedStyle(document.documentElement);
-  const v = (n) => cs.getPropertyValue(n).trim();
-  const accent = v('--accent'), muted = v('--muted'), grid = v('--grid'), fg = v('--fg'), line = v('--line');
-  ctx.fillStyle = grid;
-  ctx.fillRect(0, 0, w, h - 18);
+  const { accent, muted, grid, fg, line } = colours();
   if (!range) {
+    ctx.fillStyle = grid;
+    ctx.fillRect(0, 0, w, h - 18);
     ctx.fillStyle = muted;
     ctx.font = '12px system-ui, sans-serif';
     ctx.textBaseline = 'middle';
@@ -1400,53 +1468,56 @@ function drawScrub() {
   const [t0, t1] = viewRange();
   const top = 6, barsH = h - 18 - top - 4, base = top + barsH;
   const doneTo = loadedEnd();
-
-  // commit density over the window: loaded bins bright, the rest dim
-  const nb = Math.max(12, Math.floor((w - 2 * SCRUB_PAD) / 4));
-  const bins = densityBins(t0, t1, nb);
-  let max = 1;
-  for (const b of bins) max = Math.max(max, b);
-  const bw = (w - 2 * SCRUB_PAD) / nb;
-  for (let i = 0; i < nb; i++) {
-    if (!bins[i]) continue;
-    const bh = Math.max(2, Math.sqrt(bins[i] / max) * barsH);
-    const binEnd = t0 + ((i + 1) / nb) * (t1 - t0);
-    const isLoaded = binEnd <= doneTo + (t1 - t0) / nb;
-    ctx.globalAlpha = isLoaded ? 0.75 : 0.25;
-    ctx.fillStyle = isLoaded ? accent : muted;
-    ctx.fillRect(SCRUB_PAD + i * bw, base - bh, Math.max(1, bw - 1), bh);
-  }
-  ctx.globalAlpha = 1;
-  // the loaded part of the range, as a rail under the bars
-  ctx.fillStyle = line;
-  ctx.fillRect(SCRUB_PAD, base + 1, w - 2 * SCRUB_PAD, 3);
-  if (doneTo > -Infinity) {
-    ctx.fillStyle = accent;
-    ctx.fillRect(SCRUB_PAD, base + 1, Math.min(Math.max(0, xOf(doneTo, w) - SCRUB_PAD), w - 2 * SCRUB_PAD), 3);
-  }
-  // what is on its way: the rail from the loaded end to where the loader is headed, faint
   const headed = pendingSeek ?? (nextAsk > fed ? plan[nextAsk - 1].k : null);
-  if (headed != null && headed > doneTo) {
-    const from = doneTo > -Infinity ? xOf(doneTo, w) : SCRUB_PAD;
-    ctx.globalAlpha = 0.4;
-    ctx.fillStyle = accent;
-    ctx.fillRect(from, base + 1, Math.max(2, xOf(headed, w) - from), 3);
+  const key = [w, h, dpr, t0, t1, doneTo, headed, plan.length, listing.nextPage, accent, grid].join('|');
+  ctx.drawImage(layer(scrubLayer, key, w, h, dpr, (ctx) => {
+    ctx.fillStyle = grid;
+    ctx.fillRect(0, 0, w, h - 18);
+    // commit density over the window: loaded bins bright, the rest dim
+    const nb = Math.max(12, Math.floor((w - 2 * SCRUB_PAD) / 4));
+    const bins = densityBins(t0, t1, nb);
+    let max = 1;
+    for (const b of bins) max = Math.max(max, b);
+    const bw = (w - 2 * SCRUB_PAD) / nb;
+    for (let i = 0; i < nb; i++) {
+      if (!bins[i]) continue;
+      const bh = Math.max(2, Math.sqrt(bins[i] / max) * barsH);
+      const binEnd = t0 + ((i + 1) / nb) * (t1 - t0);
+      const isLoaded = binEnd <= doneTo + (t1 - t0) / nb;
+      ctx.globalAlpha = isLoaded ? 0.75 : 0.25;
+      ctx.fillStyle = isLoaded ? accent : muted;
+      ctx.fillRect(SCRUB_PAD + i * bw, base - bh, Math.max(1, bw - 1), bh);
+    }
     ctx.globalAlpha = 1;
-  }
-
-  // time ticks
-  ctx.font = '10.5px system-ui, sans-serif';
-  ctx.textBaseline = 'top';
-  ctx.textAlign = 'center';
-  ctx.fillStyle = muted;
-  let lastX = -1e9;
-  for (const tk of ticksFor(t0, t1, w - 2 * SCRUB_PAD)) {
-    const x = xOf(tk.ts, w);
-    if (x - lastX < 40 || x < SCRUB_PAD + 12 || x > w - SCRUB_PAD - 12) continue;
-    ctx.fillRect(Math.round(x), base + 4, 1, 3);
-    ctx.fillText(tk.label, x, h - 13);
-    lastX = x;
-  }
+    // the loaded part of the range, as a rail under the bars
+    ctx.fillStyle = line;
+    ctx.fillRect(SCRUB_PAD, base + 1, w - 2 * SCRUB_PAD, 3);
+    if (doneTo > -Infinity) {
+      ctx.fillStyle = accent;
+      ctx.fillRect(SCRUB_PAD, base + 1, Math.min(Math.max(0, xOf(doneTo, w) - SCRUB_PAD), w - 2 * SCRUB_PAD), 3);
+    }
+    // what is on its way: the rail from the loaded end to where the loader is headed, faint
+    if (headed != null && headed > doneTo) {
+      const from = doneTo > -Infinity ? xOf(doneTo, w) : SCRUB_PAD;
+      ctx.globalAlpha = 0.4;
+      ctx.fillStyle = accent;
+      ctx.fillRect(from, base + 1, Math.max(2, xOf(headed, w) - from), 3);
+      ctx.globalAlpha = 1;
+    }
+    // time ticks
+    ctx.font = '10.5px system-ui, sans-serif';
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = muted;
+    let lastX = -1e9;
+    for (const tk of ticksFor(t0, t1, w - 2 * SCRUB_PAD)) {
+      const x = xOf(tk.ts, w);
+      if (x - lastX < 40 || x < SCRUB_PAD + 12 || x > w - SCRUB_PAD - 12) continue;
+      ctx.fillRect(Math.round(x), base + 4, 1, 3);
+      ctx.fillText(tk.label, x, h - 13);
+      lastX = x;
+    }
+  }), 0, 0, w, h);
 
   // hover line
   if (scrub.hoverX != null && !scrub.down) {
@@ -1469,9 +1540,14 @@ function drawScrub() {
     ctx.strokeStyle = '#fff';
     ctx.stroke();
     ctx.globalAlpha = 1;
-    c.setAttribute('aria-valuemin', String(Math.round(t0)));
-    c.setAttribute('aria-valuemax', String(Math.round(t1)));
-    c.setAttribute('aria-valuenow', String(Math.round(now)));
-    c.setAttribute('aria-valuetext', fmtDateTime(now));
+    // (for screen readers; only touched when it changes, to the minute)
+    const aria = `${Math.round(t0)}|${Math.round(t1)}|${Math.floor(now / 60)}`;
+    if (aria !== ariaNow) {
+      ariaNow = aria;
+      c.setAttribute('aria-valuemin', String(Math.round(t0)));
+      c.setAttribute('aria-valuemax', String(Math.round(t1)));
+      c.setAttribute('aria-valuenow', String(Math.round(now)));
+      c.setAttribute('aria-valuetext', fmtDateTime(now));
+    }
   }
 }

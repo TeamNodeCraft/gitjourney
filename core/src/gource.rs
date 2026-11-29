@@ -300,7 +300,10 @@ impl Sim {
                 a
             }
         };
+        // (a commit older than the last one, as after a rebase, goes in at its place: its events
+        // are put together, then moved in after those at or before its time, keeping the order)
         let ordered = self.events.last().map_or(true, |e| e.ts <= ts);
+        let first_new = self.events.len();
         for &(path, action) in changes {
             let path = path.trim_matches('/');
             if path.is_empty() {
@@ -318,9 +321,11 @@ impl Sim {
             self.events.push(Event { ts, author, path: p, action });
         }
         if !ordered {
-            // (stable: a commit's own events keep their order)
             let applied = self.cursor;
-            self.events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+            let at = self.events[..first_new].partition_point(|e| e.ts <= ts);
+            // (usually only a little older: a short rotation at the end, not a sort of everything)
+            let new = self.events.len() - first_new;
+            self.events[at..].rotate_right(new);
             self.cursor = applied.min(self.events.partition_point(|e| e.ts <= self.time));
         }
         self.commits += 1;
@@ -1041,9 +1046,12 @@ impl Sim {
             }
         }
         // back to front (the far side first), nodes under files at the same depth
-        items.sort_by(|a, b| b.0.total_cmp(&a.0));
+// (sorted as 8-byte keys, depth then index, rather than moving the 44-byte items: depths are
+        // positive, so their bits order like the numbers; far first)
+        let mut keys: Vec<u64> = items.iter().enumerate().map(|(i, (z, _))| (u64::from(u32::MAX - z.max(0.0).to_bits()) << 32) | i as u64).collect();
+        keys.sort_unstable();
         out.clear();
-        out.extend(items.into_iter().map(|(_, i)| i));
+        out.extend(keys.iter().map(|k| items[(*k & 0xffff_ffff) as usize].1));
     }
 
     fn actor_alpha(&self, a: &Actor) -> f32 {
@@ -1416,6 +1424,20 @@ mod tests {
         s.set_mode4d(true);
         s.set_mode3d(true);
         assert!(!s.mode4d());
+    }
+
+    #[test]
+    fn commits_arriving_out_of_order_play_in_time_order() {
+        let mut s = Sim::new();
+        s.add_commit(30.0, "ann", &[("c.rs", Add), ("c2.rs", Add)]);
+        s.add_commit(10.0, "bob", &[("a.rs", Add)]);
+        s.add_commit(20.0, "cy", &[("b.rs", Add), ("b2.rs", Add)]);
+        s.add_commit(20.0, "dee", &[("b.rs", Modify)]);
+        let order: Vec<(f64, &str)> = s.events.iter().map(|e| (e.ts, s.paths[e.path as usize].as_str())).collect();
+        assert_eq!(order, [(10.0, "a.rs"), (20.0, "b.rs"), (20.0, "b2.rs"), (20.0, "b.rs"), (30.0, "c.rs"), (30.0, "c2.rs")]);
+        assert_eq!((s.start(), s.end()), (10.0, 30.0));
+        s.seek(20.0);
+        assert_eq!(s.live_files(), 3);
     }
 
     #[test]
