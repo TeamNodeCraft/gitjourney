@@ -187,8 +187,13 @@
     #play-labels { pointer-events: none; }
     #play-date { position: absolute; left: 14px; top: 10px; color: #fff; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; text-shadow: 0 1px 3px #000; pointer-events: none; }
     /* each part of the date in a slot; a new value drops in, the old drops out */
-    .date-part { display: inline-flex; }
-    .date-slot { display: inline-grid; overflow: hidden; vertical-align: bottom; padding: 0 0.5px; }
+    /* each part in a box of fixed size (wide enough for any of its values, set by the script), all
+       on one line of fixed height: a drop never moves another part, sideways or up and down */
+    #play-date { display: flex; align-items: flex-start; white-space: pre; line-height: 1.3; }
+    .date-part { display: inline-flex; height: 1.3em; overflow: hidden; }
+    .date-part.num { justify-content: flex-end; }
+    .date-slot { display: inline-grid; height: 1.3em; overflow: hidden; }
+    .date-val { line-height: 1.3em; }
     .date-val { grid-area: 1 / 1; }
     .date-val.in.down { animation: date-in-down .34s cubic-bezier(.22, .8, .3, 1) both; }
     .date-val.in.up { animation: date-in-up .34s cubic-bezier(.22, .8, .3, 1) both; }
@@ -205,13 +210,21 @@
       padding: 4px 10px 4px 8px; border: 1px solid rgb(255 255 255 / .12); border-radius: 8px; color: #e8eaf0; font-size: 12px; font-weight: 600;
       background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
     #log-toggle svg { width: 10px; height: 10px; fill: currentColor; transition: transform .2s ease; }
+    /* the eye: contributor names over the picture, off unless asked for */
+    #play-panel #names-toggle { position: absolute; right: 108px; top: 10px; z-index: 2; width: 30px; height: 27px; padding: 0; display: grid; place-items: center;
+      border: 1px solid rgb(255 255 255 / .12); border-radius: 8px; color: #e8eaf0;
+      background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+    #names-toggle svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+    #names-toggle[aria-pressed="false"] { color: #9aa0b0; }
+    #names-toggle[aria-pressed="true"] .slash { display: none; }
     #log-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
     #play-log { position: absolute; right: 10px; top: 42px; bottom: 10px; z-index: 1; width: min(330px, 60%);
       border: 1px solid rgb(255 255 255 / .1); border-radius: 10px; background: rgb(14 16 24 / .45);
-      -webkit-backdrop-filter: blur(14px) saturate(1.3); backdrop-filter: blur(14px) saturate(1.3);
-      overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgb(255 255 255 / .25) transparent;
+      -webkit-backdrop-filter: blur(14px) saturate(1.3); backdrop-filter: blur(14px) saturate(1.3); overflow: hidden; }
+    /* (the list scrolls inside, and only it fades at the bottom: the blur covers the whole panel) */
+    #play-log .log-scroll { height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgb(255 255 255 / .25) transparent;
       -webkit-mask-image: linear-gradient(#000 88%, transparent); mask-image: linear-gradient(#000 88%, transparent); }
-    #play-log.at-end { -webkit-mask-image: none; mask-image: none; }
+    #play-log .log-scroll.at-end { -webkit-mask-image: none; mask-image: none; }
     #play-log ol { list-style: none; margin: 0; padding: 6px 0; }
     #play-log li { overflow: hidden; transition: opacity .2s; }
     #play-log li.ahead { opacity: .35; }
@@ -227,8 +240,8 @@
     /* thin views (phones, narrow windows): the log runs along the bottom instead, the tree above it */
     #play-stage { container-type: size; container-name: stage; }
     @container stage (max-width: 640px) {
-      #play-log { top: auto; left: 10px; right: 10px; bottom: 10px; width: auto; height: 36%;
-        -webkit-mask-image: linear-gradient(#000 80%, transparent); mask-image: linear-gradient(#000 80%, transparent); }
+      #play-log { top: auto; left: 10px; right: 10px; bottom: 10px; width: auto; height: 36%; }
+      #play-log .log-scroll { -webkit-mask-image: linear-gradient(#000 80%, transparent); mask-image: linear-gradient(#000 80%, transparent); }
     }
     #play-scrub-wrap { position: relative; margin: 0 0 8px; }
     #play-scrub { display: block; width: 100%; height: 64px; cursor: ew-resize; touch-action: none; border-radius: 6px; }
@@ -238,6 +251,15 @@
     /* round and flat, centred on the strip's bars (64 px strip: the bars take its top 46) */
     #play-panel .play-btn { flex: none; width: 40px; height: 40px; margin-top: 3px; padding: 0; border-radius: 50%; border: 0;
       background: var(--accent); color: #fff; display: grid; place-items: center; cursor: pointer; box-shadow: none; }
+    /* live: the clock follows real time, new commits play in as they come */
+    #play-panel .live-btn { flex: none; height: 28px; margin-top: 9px; padding: 0 10px 0 8px; border-radius: 14px; display: flex; align-items: center; gap: 6px;
+      font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+    #play-panel .live-btn .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    #play-panel .live-btn[aria-disabled="true"] { opacity: .45; cursor: help; }
+    #play-panel .live-btn[aria-pressed="true"] { border-color: #e5484d; color: #fff; background: rgb(229 72 77 / .18); }
+    #play-panel .live-btn[aria-pressed="true"] .live-dot { background: #e5484d; animation: live-pulse 1.6s ease-in-out infinite; }
+    @keyframes live-pulse { 50% { opacity: .35; } }
+    @media (prefers-reduced-motion: reduce) { #play-panel .live-btn .live-dot { animation: none !important; } }
     #play-panel .play-btn:hover { background: color-mix(in srgb, var(--accent) 88%, #fff); }
     #play-panel .play-btn:focus { outline: none; }
     #play-panel .play-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -412,8 +434,9 @@
         <div id="play-date"></div>
         <div id="play-loading" hidden></div>
         <!-- the commit log: each commit as the playhead passes it, newest on top -->
+        <button type="button" id="names-toggle" aria-pressed="false" aria-label="Show contributor names" title="Show contributor names"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="eye" d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12Z"/><circle class="eye" cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg></button>
         <button type="button" id="log-toggle" aria-expanded="false" aria-controls="play-log"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5 L7.5 5 L3 8.5 Z"/></svg>Commits</button>
-        <div id="play-log" hidden><ol></ol></div>
+        <div id="play-log" hidden><div class="log-scroll"><ol></ol></div></div>
         <!-- the loader: until the first picture is drawn, then it fades out -->
         <div id="play-loader" class="play-loader" hidden role="status" aria-live="polite">
           <div class="pl-inner">
@@ -436,6 +459,7 @@
       </div>
       <div id="play-scrub-wrap" hidden>
         <div class="scrub-row">
+          <button type="button" id="play-live" class="live-btn" aria-pressed="false" aria-disabled="true" title="Live: follow the repository in real time, new commits as they come in"><span class="live-dot"></span>Live</button>
           <button type="button" id="play-toggle" class="play-btn" aria-pressed="true" aria-label="Pause" title="Pause (Space)"></button>
           <div class="scrub-col">
             <canvas id="play-scrub" tabindex="0" role="slider" aria-label="Playback position: drag, click, or use the arrow keys"></canvas>
@@ -460,8 +484,6 @@
         </div>
         <select id="play-speed" aria-label="Speed">
           <option value="auto">Speed: auto (~10 commits/s)</option>
-          <option value="0.01">1 day = 0.01 s</option>
-          <option value="0.05">1 day = 0.05 s</option>
           <option value="0.25">1 day = 0.25 s</option>
           <option value="1">1 day = 1 s</option>
           <option value="4">1 day = 4 s</option>

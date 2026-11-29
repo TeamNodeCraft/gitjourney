@@ -20,6 +20,7 @@
 //!   `#gitjourney-lines 1 <head> <counted-at>`, then `sha<TAB>time<TAB>added<TAB>removed<TAB>files`
 //!   per commit, oldest first.
 //! - `GET /health`: `gitjourney-history 1`, for the page to find the helper.
+//! - `GET /history?repo=owner/name&after=<sha>`: only the commits since `sha` (live mode).
 //!
 //! It listens on 127.0.0.1 only (HISTORY_ADDR to change it) and keeps its clones in
 //! HISTORY_CACHE (default: ~/.cache/gitjourney-history). Public repositories only: git is run with
@@ -222,11 +223,20 @@ fn loc(repo: &str) -> Result<String, String> {
     Ok(json)
 }
 
-/// The whole default branch, oldest first, with each commit's files.
-fn history(repo: &str) -> Result<Vec<u8>, String> {
+/// The whole default branch, oldest first, with each commit's files; or, with `after` (a commit
+/// the clone has), only the commits since it (live mode asks for these every so often).
+fn history(repo: &str, after: Option<&str>) -> Result<Vec<u8>, String> {
     let dir = ensure_clone(repo)?;
+    let range = match after {
+        Some(sha) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) && {
+            let mut c = git(Some(&dir));
+            c.args(["cat-file", "-e"]).arg(format!("{sha}^{{commit}}"));
+            run(c).is_ok()
+        } => format!("{sha}..HEAD"),
+        _ => "HEAD".to_string(),
+    };
     let mut c = git(Some(&dir));
-    c.args(["log", "--reverse", "--no-renames", "--name-status", "--format=C%x09%H%x09%at%x09%an%x09%s", "HEAD"]);
+    c.args(["log", "--reverse", "--no-renames", "--name-status", "--format=C%x09%H%x09%at%x09%an%x09%s"]).arg(range);
     run(c)
 }
 
@@ -475,7 +485,8 @@ fn handle(mut s: TcpStream) {
                 return respond(&mut s, "400 Bad Request", "text/plain", b"repo=owner/name", &[]);
             };
             let t = Instant::now();
-            match history(&repo) {
+            let after = query_param(query, "after");
+            match history(&repo, after.as_deref()) {
                 Ok(body) => {
                     let commits = body.split(|&b| b == b'\n').filter(|l| l.starts_with(b"C\t")).count();
                     let ms = t.elapsed().as_millis();

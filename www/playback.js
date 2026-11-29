@@ -78,6 +78,7 @@ export function initPlayback(d) {
   deps = d;
   $('#play-load').addEventListener('click', () => load());
   $('#play-toggle').addEventListener('click', togglePlay);
+  $('#play-live').addEventListener('click', () => setLive(!live));
   $('#play-restart').addEventListener('click', () => {
     if (!player || !range) return;
     seekTo(range.t0 - 1);
@@ -86,6 +87,7 @@ export function initPlayback(d) {
   initScrubber();
   initView3d();
   initLog();
+  initNames();
   syncToggle();
   $('#play-speed').addEventListener('change', applySpeed);
   new ResizeObserver(resize).observe($('#play-stage'));
@@ -108,6 +110,8 @@ function clearHistory() {
   scrub.ghost = scrub.pending = null;
   view = null;
   fedLog = [];
+  setLive(false);
+  knownShas = null;
   labelNames = [];
   labelWidths = [];
   resetLog();
@@ -662,6 +666,7 @@ function showProgress() {
  * again from the beginning. */
 function togglePlay() {
   if (!player) return;
+  if (live) return setLive(false); // (stops following, where it is)
   if (pendingSeek != null) return cancelPending();
   if (player.playing()) return setUserPlaying(false);
   if (range && started && player.at_end() && fed >= listing.total && listing.nextPage < 1) seekTo(range.t0 - 1);
@@ -727,6 +732,27 @@ const dateFmt = { long: new Intl.DateTimeFormat(undefined, { year: 'numeric', mo
   short: new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) };
 let dateShape = '', dateParts = [], dateAt = null;
 
+/** The widest each part of a date gets, in the label's own font (px): every day, every month's
+ * name in this locale, any year and time digits. */
+function datePartWidths(el, fmt) {
+  const cs = getComputedStyle(el);
+  const ctx = (datePartWidths.ctx ??= document.createElement('canvas').getContext('2d'));
+  ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+  // (the label shows fixed-width digits; canvas can't, so the widest digit stands in for each)
+  const digit = Math.max(...'0123456789'.split('').map((d) => ctx.measureText(d).width));
+  const widest = {};
+  for (let m = 0; m < 12; m++) {
+    for (const d of [1, 28]) {
+      for (const p of fmt.formatToParts(new Date(2000, m, d, 23, 59))) {
+        if (p.type === 'literal') continue;
+        const w = /^\d+$/.test(p.value) ? Math.max(p.value.length, p.type === 'year' ? 4 : 2) * digit : ctx.measureText(p.value).width;
+        widest[p.type] = Math.max(widest[p.type] ?? 0, w);
+      }
+    }
+  }
+  return widest;
+}
+
 /** A slot showing `text`, which can drop a new value in over the old. */
 function dateSlot(text, animate, down) {
   const slot = document.createElement('span');
@@ -752,7 +778,8 @@ function dropInto(slot, text, down) {
 function showDate(ts) {
   const el = $('#play-date');
   if (ts == null) { el.textContent = ''; dateShape = ''; dateParts = []; return; }
-  const parts = (planSpan() < 4 * 86400 ? dateFmt.short : dateFmt.long).formatToParts(new Date(ts * 1000));
+  const fmt = planSpan() < 4 * 86400 ? dateFmt.short : dateFmt.long;
+  const parts = fmt.formatToParts(new Date(ts * 1000));
   // (later in time drops in from above; earlier, after a jump back, rises from below)
   const down = !(dateAt > ts);
   const first = dateAt == null;
@@ -762,10 +789,19 @@ function showDate(ts) {
     // (a new layout, e.g. another repository: built afresh, nothing animated)
     dateShape = shape;
     el.textContent = '';
+    const widths = datePartWidths(el, fmt);
     dateParts = parts.map((p) => {
-      if (p.type === 'literal') { el.append(p.value); return null; }
+      if (p.type === 'literal') {
+        // (in its own span: a flex row drops bare whitespace between items)
+        const lit = document.createElement('span');
+        lit.className = 'date-lit';
+        lit.textContent = p.value;
+        el.append(lit);
+        return null;
+      }
       const box = document.createElement('span');
-      box.className = 'date-part';
+      box.className = /^\d+$/.test(p.value) ? 'date-part num' : 'date-part';
+      if (widths[p.type]) box.style.width = `${Math.ceil(widths[p.type]) + 1}px`;
       el.append(box);
       const part = { box, value: '', slots: [] };
       setPart(part, p.value, false, down);
@@ -817,6 +853,13 @@ function tick() {
       scrub.pending = null;
     }
     if (pendingSeek != null && started && !scrub.down) catchUp();
+    // live: the clock follows real time (new commits, stamped as they arrive, play in), and the
+    // timeline reaches to now
+    if (live && started && pendingSeek == null && !scrub.down) {
+      const now = Date.now() / 1000;
+      player.advance_to(now);
+      if (now > range.t1 + 5) range.t1 = Math.floor(now);
+    }
     // playing: keep the next few seconds loaded (the only loading that happens on its own)
     if (started && player.playing() && !userPaused && !scrub.down && pendingSeek == null && !failed) {
       const base = countUpTo(player.time());
@@ -839,6 +882,7 @@ function tick() {
     settlePending();
     // (the range bar's window stays where it was put: playing never moves it)
     drawLabels();
+    syncLiveButton();
     syncLog();
     drawScrub();
     showProgress();
@@ -857,6 +901,27 @@ function tick() {
   raf = requestAnimationFrame(loop);
 }
 
+// Contributor names over the picture: shown unless the eye is turned off (remembered on this device).
+let showNames = true;
+try { showNames = localStorage.getItem('gitjourney-names') !== '0'; } catch {}
+function initNames() {
+  const b = $('#names-toggle');
+  const show = () => {
+    b.setAttribute('aria-pressed', String(showNames));
+    const label = showNames ? 'Hide contributor names' : 'Show contributor names';
+    b.setAttribute('aria-label', label);
+    b.title = label;
+    if (player) drawLabels();
+  };
+  b.addEventListener('click', () => {
+    showNames = !showNames;
+    try { localStorage.setItem('gitjourney-names', showNames ? '1' : '0'); } catch {}
+    show();
+    tick();
+  });
+  show();
+}
+
 // author names and their label widths, by index (an index's name never changes; cleared with the
 // history): fetched from wasm and measured once, not every frame
 let labelNames = [], labelWidths = [];
@@ -867,6 +932,7 @@ function drawLabels() {
   const dpr = c.width / Math.max(c.clientWidth, 1);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, c.width, c.height);
+  if (!showNames) return;
   ctx.font = '600 12px system-ui, sans-serif';
   ctx.textBaseline = 'middle';
   const v = player.labels();
@@ -962,15 +1028,119 @@ function initView3d() {
   }, { passive: false });
 }
 
+// ------------------------------------------------------------ live
+
+// Live: jump to the latest commit, then the clock follows real time and new commits are asked for
+// every so often (the helper: every 30 s, no API requests; else the API: every 2 min, 1 request
+// plus 1 per new commit). They play in as they arrive. Play, the timeline or the button leave it.
+const LIVE_POLL_MS = { local: 30_000, api: 120_000 };
+let live = false, liveTimer = 0, liveBusy = false, liveJumping = false, knownShas = null;
+
+const LIVE_HELP = 'Live: follow the repository in real time, new commits as they come in';
+const LIVE_NEEDS = 'Live needs the whole history at hand. Run the history helper: it clones the repository locally ' +
+  'and checks for new commits with no API requests. Without it, play or move to the end first so the history loads through the API.';
+/** Live works with the helper's history, or with the API's once it's loaded to the end. */
+function liveReady() {
+  return !!(player && started && range) && (source === 'local' || (fed >= listing.total && listing.nextPage < 1));
+}
+/** The button greyed out, with the reason on hover, while live can't run. */
+function syncLiveButton() {
+  const btn = $('#play-live');
+  if (!btn) return;
+  const ready = live || liveReady();
+  const title = live ? 'Live: following in real time (click to stop)' : ready ? LIVE_HELP : LIVE_NEEDS;
+  if (btn.getAttribute('aria-disabled') !== String(!ready)) btn.setAttribute('aria-disabled', String(!ready));
+  if (btn.title !== title) btn.title = title;
+}
+
+function setLive(on) {
+  if (on === live) return;
+  const btn = $('#play-live');
+  if (on) {
+    if (!liveReady()) {
+      $('#play-msg').textContent = LIVE_NEEDS;
+      return;
+    }
+    $('#play-msg').textContent = '';
+    if (player.playing()) setUserPlaying(false);
+    liveJumping = true;
+    seekTo(range.t1);
+    liveJumping = false;
+    live = true;
+    pollLive();
+    liveTimer = setInterval(pollLive, source === 'local' ? LIVE_POLL_MS.local : LIVE_POLL_MS.api);
+  } else {
+    live = false;
+    clearInterval(liveTimer);
+    liveTimer = 0;
+  }
+  if (btn) btn.setAttribute('aria-pressed', String(live));
+  syncLiveButton();
+  syncToggle();
+  tick();
+}
+
+async function pollLive() {
+  if (!live || liveBusy || !plan.length) return;
+  liveBusy = true;
+  const g = gen;
+  try {
+    const last = plan[plan.length - 1];
+    let fresh = [];
+    if (source === 'local' && helper) {
+      const r = await fetch(`${helper}/history?repo=${encodeURIComponent(repo)}&after=${last.sha}`, { cache: 'no-store' });
+      if (r.ok) fresh = parseHistory(await r.text()).map((c) => ({ ...c, paths: c.paths.join('\n') }));
+    } else {
+      const rate = deps.getRate();
+      if (rate && rate.rem < 15) return;
+      const since = new Date((last.ts + 1) * 1000).toISOString();
+      const r = await deps.gh(`/repos/${repo}/commits?since=${encodeURIComponent(since)}&per_page=20`, { cache: false });
+      for (const item of (r.data ?? []).map(entryOf).reverse()) {
+        if ((knownShas ??= new Set(plan.map((p) => p.sha))).has(item.sha)) continue;
+        const d = await commitFiles(item.sha);
+        fresh.push({ sha: item.sha, ts: d.ts ?? item.ts, author: d.author ?? item.author, msg: item.msg, paths: d.paths, actions: d.actions });
+      }
+    }
+    if (g === gen && live) appendLive(fresh);
+  } catch (e) {
+    console.warn('gitJourney: live check failed:', e);
+  } finally {
+    liveBusy = false;
+  }
+}
+
+/** New commits on the end of the history, fed to the player stamped "now" (an author date a
+ * little in the past would otherwise land behind the clock and never play). */
+function appendLive(commits) {
+  knownShas ??= new Set(plan.map((p) => p.sha));
+  const now = Math.max(player.time(), Date.now() / 1000);
+  let k = plan.length ? plan[plan.length - 1].k : -Infinity;
+  let added = 0;
+  for (const c of commits) {
+    if (!c.sha || knownShas.has(c.sha)) continue;
+    knownShas.add(c.sha);
+    const ts = Math.max(c.ts, now + added * 0.05);
+    k = Math.max(k, ts);
+    plan.push({ sha: c.sha, ts, k, author: c.author, msg: c.msg });
+    got[plan.length - 1] = { ts, author: c.author, msg: c.msg, paths: c.paths, actions: c.actions };
+    added++;
+  }
+  if (!added) return;
+  nextAsk = plan.length;
+  listing.total = plan.length;
+  range.t1 = Math.max(range.t1, k);
+  flush();
+}
+
 // ------------------------------------------------------------ the commit log
 
 // A blurred panel over the picture listing the commits as the playhead passes them, newest on
 // top: each new one slides in and pushes the rest down. A jump redraws it at once. Opened and
-// closed with the triangle; the choice is remembered on this device.
+// closed with the triangle (closed at first); the choice is remembered on this device.
 const LOG_KEEP = 200;  // entries kept in the panel (it scrolls)
 const LOG_BURST = 6;   // at most this many slide in per frame (fast playback): the rest just appear
-let logOpen = true;
-try { logOpen = localStorage.getItem('gitjourney-log') !== '0'; } catch {}
+let logOpen = false;
+try { logOpen = localStorage.getItem('gitjourney-log') === '1'; } catch {}
 let logNext = 0;       // fedLog index of the next commit to show
 let logAt = -Infinity; // the playhead when the log was last synced
 // scrolling the log scrubs the history: paused at the commit at the top of the panel (newer ones
@@ -993,7 +1163,7 @@ function initLog() {
     if (logOpen) { logAt = -Infinity; syncLog(); }
   };
   // (the fade at the bottom goes once you've scrolled to the end)
-  const log = $('#play-log');
+  const log = $('#play-log .log-scroll');
   // (only scrolling the user does moves the playhead, not the page's own adjustments)
   const touched = () => { logTouched = performance.now(); };
   for (const e of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) log.addEventListener(e, touched, { passive: true });
@@ -1048,7 +1218,7 @@ function passedCount(at) {
 
 /** The commit at the top of the panel becomes the playhead (paused). */
 function scrubFromLog() {
-  const box = $('#play-log');
+  const box = $('#play-log .log-scroll');
   const items = box.querySelectorAll('li');
   if (!items.length || !player || !started) return;
   const top = box.getBoundingClientRect().top + 4;
@@ -1072,7 +1242,7 @@ function syncLog() {
     logHeld = false;
     logNext = Infinity; // (redraw from the playhead)
   }
-  const box = $('#play-log');
+  const box = $('#play-log .log-scroll');
   const ol = box.querySelector('ol');
   const at = player.time();
   const upTo = passedCount(at);
@@ -1152,6 +1322,7 @@ function nearestCommit(ts) {
  *   starts when it is let go. */
 function seekTo(ts, coalesce = false, wasPlaying = null) {
   if (!player || !range) return;
+  if (live && !liveJumping) setLive(false);
   ts = Math.min(Math.max(ts, range.t0 - 1), range.t1);
   if (loadedThrough(ts)) {
     scrub.ghost = null;

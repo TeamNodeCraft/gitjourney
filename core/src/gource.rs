@@ -321,12 +321,15 @@ impl Sim {
             self.events.push(Event { ts, author, path: p, action });
         }
         if !ordered {
-            let applied = self.cursor;
             let at = self.events[..first_new].partition_point(|e| e.ts <= ts);
             // (usually only a little older: a short rotation at the end, not a sort of everything)
             let new = self.events.len() - first_new;
             self.events[at..].rotate_right(new);
-            self.cursor = applied.min(self.events.partition_point(|e| e.ts <= self.time));
+            // (inserted among the events already played: those after it moved along by `new`; the
+            // new ones count as not played, a seek brings them in)
+            if at < self.cursor {
+                self.cursor += new;
+            }
         }
         self.commits += 1;
         if self.time == f64::NEG_INFINITY {

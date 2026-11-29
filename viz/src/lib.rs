@@ -90,7 +90,10 @@ const FEEDBACK: &str = r#"
 struct F {
     vp: vec2<f32>,  // the vanishing point (0..1, y down)
     scale: f32,     // this frame's shrink toward it (just under 1)
-    fade: f32,      // how much of the last frame stays
+    fade: f32,      // how much of a bright (just left behind) trail stays this frame
+    tail: f32,      // how much of a dim (older) trail stays: the long tail
+    floor: f32,     // the least taken off each frame (so a trail always ends)
+    _p1: vec2<f32>,
 };
 @group(0) @binding(0) var<uniform> f: F;
 @group(0) @binding(1) var last: texture_2d<f32>;
@@ -117,7 +120,16 @@ fn fs_recede(v: V) -> @location(0) vec4<f32> {
     let q = f.vp + (v.uv - f.vp) / f.scale;
     let c = textureSample(last, smp, clamp(q, vec2<f32>(0.0), vec2<f32>(1.0)));
     let inside = select(0.0, 1.0, all(q >= vec2<f32>(0.0)) && all(q <= vec2<f32>(1.0)));
-    return vec4<f32>(c.rgb, f.fade * inside);
+    // (brightness is age here: a trail still bright fades fast, one already dim lingers, so it
+    // drops away quickly and then trails off)
+    let back = vec3<f32>(0.035, 0.04, 0.055);
+    let above = max(c.rgb - back, vec3<f32>(0.0)) * inside;
+    // (bright drops fast to about a fifth, then the long, see-through tail)
+    let keep = mix(f.tail, f.fade, smoothstep(0.16, 0.45, max(max(above.r, above.g), above.b)));
+    // (and at least `floor` off each frame: in 8 bits a dim trail faded by a fraction rounds back
+    // to itself and would stick around as a smudge)
+    let left = max(above * keep - vec3<f32>(f.floor), vec3<f32>(0.0));
+    return vec4<f32>(back + left, 1.0);
 }
 
 @fragment
@@ -132,6 +144,9 @@ struct FeedbackUniforms {
     vp: [f32; 2],
     scale: f32,
     fade: f32,
+    tail: f32,
+    floor: f32,
+    _pad: [f32; 2],
 }
 
 /// 4D: two textures the size of the view, taking turns as last frame and this one.
@@ -174,6 +189,9 @@ struct Gpu {
     backend: &'static str,
     // 4D feedback: its pipelines, uniforms, sampler, layout, and the textures (made when first needed)
     recede: wgpu::RenderPipeline,
+    /// the feedback textures' format, and the shapes' pipeline for drawing into them
+    fb_format: wgpu::TextureFormat,
+    fb_shapes: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
     fb_uniforms: wgpu::Buffer,
     fb_sampler: wgpu::Sampler,
@@ -220,7 +238,7 @@ impl Gpu {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: self.config.format,
+                    format: self.fb_format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 });
@@ -334,7 +352,7 @@ pub async fn create_player(canvas: web_sys::HtmlCanvasElement) -> Result<Player,
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("playback"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
     let attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Float32, 4 => Float32x4];
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let shapes_pipeline = |format: wgpu::TextureFormat| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("playback"),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
@@ -359,6 +377,11 @@ pub async fn create_player(canvas: web_sys::HtmlCanvasElement) -> Result<Player,
         multiview: None,
         cache: None,
     });
+    let pipeline = shapes_pipeline(format);
+    // 4D's textures: 16-bit float on WebGPU, so faint trails fade smoothly and slowly (8 bits
+    // round a slow fade back to itself); WebGL2 keeps the screen's format
+    let fb_format = if backend == "WebGPU" { wgpu::TextureFormat::Rgba16Float } else { format };
+    let fb_shapes = shapes_pipeline(fb_format);
     let capacity = 4096;
     let instances = instance_buffer(&device, capacity);
 
@@ -395,7 +418,7 @@ pub async fn create_player(canvas: web_sys::HtmlCanvasElement) -> Result<Player,
         ],
     });
     let fb_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("feedback"), bind_group_layouts: &[&fb_layout], push_constant_ranges: &[] });
-    let fullscreen = |entry: &str, blend: Option<wgpu::BlendState>| {
+    let fullscreen = |entry: &str, blend: Option<wgpu::BlendState>, format: wgpu::TextureFormat| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(entry),
             layout: Some(&fb_pipeline_layout),
@@ -413,12 +436,13 @@ pub async fn create_player(canvas: web_sys::HtmlCanvasElement) -> Result<Player,
             cache: None,
         })
     };
-    let recede = fullscreen("fs_recede", Some(wgpu::BlendState::ALPHA_BLENDING));
-    let copy = fullscreen("fs_copy", None);
+    // (it writes the whole view, the past faded towards the background: no blending)
+    let recede = fullscreen("fs_recede", None, fb_format);
+    let copy = fullscreen("fs_copy", None, format);
 
     let gpu = Gpu {
         surface, device, queue, config, pipeline, uniforms, bind_group, instances, capacity, backend, problem,
-        recede, copy, fb_uniforms, fb_sampler, fb_layout, feedback: None,
+        recede, copy, fb_uniforms, fb_sampler, fb_layout, feedback: None, fb_format, fb_shapes,
     };
     Ok(Player { sim: Sim::new(), gpu, scratch: Vec::new(), dpr: 1.0, vp: [0.5, 0.18] })
 }
@@ -624,12 +648,15 @@ impl Player {
             // again so they sit on the cables, beams, authors): only the dots trail.
             // (shrink and fade per real second: the flow runs at the same speed at any frame rate)
             let dt = dt.clamp(0.0, 0.1);
-            let fu = FeedbackUniforms { vp: self.vp, scale: (-dt * 0.4).exp(), fade: (-dt * 3.0).exp() };
+            // (fast while bright, 9 per second, then a long see-through tail at 0.8; the least step
+            // per frame tiny in 16-bit float, 1.5/255 in 8 bits)
+            let floor = if gpu.fb_format == wgpu::TextureFormat::Rgba16Float { 0.0006 } else { 0.006 };
+            let fu = FeedbackUniforms { vp: self.vp, scale: (-dt * 0.4).exp(), fade: (-dt * 9.0).exp(), tail: (-dt * 0.8).exp(), floor, _pad: [0.0; 2] };
             gpu.queue.write_buffer(&gpu.fb_uniforms, 0, bytes_of(&[fu]));
             let n = self.scratch.len() as u32;
             // (the textures, made at the view's size on first use; then the fields borrowed apart)
             gpu.feedback();
-            let Gpu { pipeline, bind_group, instances, recede, copy, feedback, .. } = &mut *gpu;
+            let Gpu { pipeline, bind_group, instances, recede, copy, feedback, fb_shapes, .. } = &mut *gpu;
             let fb = feedback.as_mut().expect("made above");
             let (last, next) = (fb.last, 1 - fb.last);
             {
@@ -650,7 +677,7 @@ impl Player {
                     pass.draw(0..3, 0..1);
                 }
                 if tree > dots_from {
-                    pass.set_pipeline(pipeline);
+                    pass.set_pipeline(&*fb_shapes);
                     pass.set_bind_group(0, &*bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, dots_from..tree.min(n));
