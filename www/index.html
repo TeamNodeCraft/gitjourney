@@ -213,9 +213,13 @@
     /* each part in a box of fixed size (wide enough for any of its values, set by the script), all
        on one line of fixed height: a drop never moves another part, sideways or up and down */
     #play-date { display: flex; align-items: flex-start; white-space: pre; line-height: 1.3; }
-    .date-part { display: inline-flex; height: 1.3em; overflow: hidden; }
+    .date-part { display: inline-flex; height: 1.3em; }
     .date-part.num { justify-content: flex-end; }
-    .date-slot { display: inline-grid; height: 1.3em; overflow: hidden; }
+    /* (each slot's window reaches a little past the text, and fades at the top and bottom: a
+       dropping digit fades away rather than being sliced by a hard edge, and the shadow has room) */
+    .date-slot { display: inline-grid; box-sizing: border-box; height: 2em; overflow: hidden; padding: .35em 3px; margin: -.35em -3px;
+      -webkit-mask-image: linear-gradient(transparent, #000 .4em, #000 calc(100% - .4em), transparent);
+      mask-image: linear-gradient(transparent, #000 .4em, #000 calc(100% - .4em), transparent); }
     .date-val { line-height: 1.3em; }
     .date-val { grid-area: 1 / 1; }
     .date-val.in.down { animation: date-in-down .34s cubic-bezier(.22, .8, .3, 1) both; }
@@ -542,7 +546,7 @@
 
   <section id="result" hidden>
     <div class="panel" id="play-panel">
-      <div class="chart-head"><h3>History playback</h3><span class="muted small" id="play-backend"></span></div>
+      <div class="chart-head"><h3>History playback</h3><span class="muted small" id="play-backend" hidden></span></div>
       <div id="play-intro">
         <p class="muted small">Watch the project grow: every file a commit touched, by who touched it, Gource-style, drawn on your GPU (wgpu: WebGPU, or WebGL2).
           It covers the whole history; each commit’s files load as the playhead reaches them.</p>
