@@ -3,41 +3,121 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Local Image Filter</title>
+  <title>GitHub Tracker</title>
   <style>
-    :root { color-scheme: light dark; --bg: #f6f6f4; --fg: #1d1d1b; --muted: #6b6b66; --line: #d8d8d2; --accent: #2f6fde; }
-    @media (prefers-color-scheme: dark) { :root { --bg: #161615; --fg: #ececea; --muted: #9a9a94; --line: #34342f; --accent: #6d9cf0; } }
+    :root {
+      color-scheme: light dark;
+      --bg: #f7f7f5; --panel: #ffffff; --fg: #1c1c1a; --muted: #6a6a64; --line: #e2e2dc; --grid: #ecece6;
+      --accent: #2f6fde; --add: #2e9e5b; --del: #d0483f; --release: #c98a12;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #131312; --panel: #1b1b1a; --fg: #ececea; --muted: #9a9a93; --line: #2f2f2c; --grid: #262624;
+        --accent: #6d9cf0; --add: #4cc27d; --del: #ef6a60; --release: #e3a93a;
+      }
+    }
     * { box-sizing: border-box; }
-    body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
-    main { max-width: 960px; margin: 0 auto; padding: 24px 16px 48px; }
-    h1 { font-size: 20px; margin: 0 0 4px; }
-    p { margin: 0 0 16px; color: var(--muted); }
-    .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
-    button, label.file { font: inherit; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer; }
-    button:hover, label.file:hover { border-color: var(--accent); }
-    button:disabled { opacity: .5; cursor: default; }
-    input[type=file] { display: none; }
-    #drop { border: 1px dashed var(--line); border-radius: 8px; min-height: 240px; display: grid; place-items: center; overflow: hidden; }
-    #drop.over { border-color: var(--accent); }
-    canvas { max-width: 100%; height: auto; display: block; }
-    #status { font-size: 13px; color: var(--muted); min-height: 1.5em; margin-top: 8px; font-variant-numeric: tabular-nums; }
+    body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, -apple-system, sans-serif; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    main { max-width: 1200px; margin: 0 auto; padding: 0 16px 48px; }
+
+    header.hero { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 48px 0 24px; transition: padding .2s; }
+    body.loaded header.hero { padding-top: 24px; }
+    .hero h1 { font-size: 15px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 0 0 14px; }
+    form.repo { display: flex; width: min(760px, 100%); gap: 8px; }
+    form.repo input {
+      flex: 1; min-width: 0; font: inherit; font-size: 22px; padding: 14px 18px; border-radius: 12px;
+      border: 1.5px solid var(--line); background: var(--panel); color: var(--fg); outline: none;
+      box-shadow: 0 1px 2px rgb(0 0 0 / .04);
+    }
+    form.repo input:focus { border-color: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 18%, transparent); }
+    form.repo button { font: inherit; font-size: 17px; font-weight: 600; padding: 0 22px; border-radius: 12px; border: 0; background: var(--accent); color: #fff; cursor: pointer; }
+    form.repo button:disabled { opacity: .55; cursor: default; }
+    .examples { margin-top: 10px; font-size: 13px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+    .examples button { font: inherit; font-size: 13px; padding: 2px 10px; border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--muted); cursor: pointer; }
+    .examples button:hover { color: var(--fg); border-color: var(--accent); }
+
+    #status { text-align: center; color: var(--muted); font-size: 14px; min-height: 1.5em; margin: 4px 0 12px; }
+    #status.error { color: var(--del); }
+
+    .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    .repo-head { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; }
+    .repo-head h2 { margin: 0; font-size: 20px; }
+    .repo-head .desc { flex-basis: 100%; color: var(--muted); margin: 2px 0 0; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; margin-top: 14px; }
+    .stat .v { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .stat .k { font-size: 12px; color: var(--muted); }
+
+    .chart-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+    .chart-head h3 { margin: 0; font-size: 15px; }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); }
+    .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+    #chart { position: relative; }
+    #chart canvas { display: block; width: 100%; }
+    #cursor { position: absolute; top: 0; width: 1px; background: var(--fg); opacity: .35; pointer-events: none; display: none; }
+    #tip {
+      position: absolute; pointer-events: none; display: none; z-index: 2; min-width: 180px; max-width: 280px;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12.5px;
+      box-shadow: 0 4px 16px rgb(0 0 0 / .12); font-variant-numeric: tabular-nums;
+    }
+    #tip b { display: block; margin-bottom: 2px; }
+    #tip .row { display: flex; justify-content: space-between; gap: 12px; }
+    .muted { color: var(--muted); }
+
+    #timing { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 10px; }
+    #timing b { color: var(--fg); font-weight: 600; }
+    footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 24px; }
+    [hidden] { display: none !important; }
+    @media (max-width: 560px) {
+      form.repo input { font-size: 17px; padding: 12px 14px; }
+      form.repo button { padding: 0 16px; font-size: 15px; }
+    }
   </style>
 </head>
 <body>
 <main>
-  <h1>Local image filter</h1>
-  <p>Rust compiled to WebAssembly. Your image stays in this tab: nothing is uploaded.</p>
-  <div class="bar">
-    <label class="file">Open image… <input id="file" type="file" accept="image/*"></label>
-    <button data-op="0" disabled>Grayscale</button>
-    <button data-op="1" disabled>Invert</button>
-    <button data-op="2" data-amount="30" disabled>Brighter</button>
-    <button data-op="2" data-amount="-30" disabled>Darker</button>
-    <button id="reset" disabled>Reset</button>
-  </div>
-  <div id="drop"><span id="hint">Drop an image here</span><canvas id="canvas" hidden></canvas></div>
+  <header class="hero">
+    <h1>GitHub tracker</h1>
+    <form class="repo" id="form" autocomplete="off">
+      <input id="repo" name="repo" type="text" spellcheck="false" placeholder="github.com/owner/repo" aria-label="GitHub project address" autofocus>
+      <button id="go" type="submit" disabled>Track</button>
+    </form>
+    <div class="examples">Try:
+      <button type="button" data-repo="makepad/relax">makepad/relax</button>
+      <button type="button" data-repo="makepad/makepad">makepad/makepad</button>
+      <button type="button" data-repo="bevyengine/bevy">bevyengine/bevy</button>
+    </div>
+  </header>
   <div id="status">Loading wasm…</div>
+
+  <section id="result" hidden>
+    <div class="panel">
+      <div class="repo-head">
+        <h2><a id="r-name" target="_blank" rel="noopener"></a></h2>
+        <span id="r-meta" class="muted"></span>
+        <p class="desc" id="r-desc"></p>
+      </div>
+      <div class="stats" id="r-stats"></div>
+    </div>
+
+    <div class="panel">
+      <div class="chart-head">
+        <h3>Project timeline</h3>
+        <div class="legend">
+          <span><i style="background:color-mix(in srgb, var(--accent) 45%, transparent)"></i>commits / week</span>
+          <span><i style="background:var(--accent);height:2px;vertical-align:3px"></i>4-week average</span>
+          <span id="lg-churn"><i style="background:var(--add)"></i>lines added <i style="background:var(--del);margin-left:6px"></i>removed</span>
+          <span><i style="background:var(--release);width:2px"></i>release</span>
+        </div>
+      </div>
+      <div id="chart"><canvas id="canvas"></canvas><div id="cursor"></div><div id="tip"></div></div>
+      <div id="timing"></div>
+    </div>
+  </section>
+
+  <footer>Data from the public GitHub API, fetched by your browser and processed in this tab (Rust → WebAssembly). <a href="filter.html">Image filter demo</a></footer>
 </main>
-<script type="module" src="app.js"></script>
+<script type="module" src="tracker.js"></script>
 </body>
 </html>

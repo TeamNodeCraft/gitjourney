@@ -1,6 +1,8 @@
 //! The page's processing, on RGBA pixels (4 bytes per pixel, as a canvas `ImageData` holds them).
 //! Nothing here knows about the web: the same code runs natively under relax and in the browser.
 
+pub mod timeline;
+
 /// Luma (Rec. 601) into R, G and B; alpha kept.
 pub fn grayscale(px: &mut [u8]) {
     for p in px.chunks_exact_mut(4) {
