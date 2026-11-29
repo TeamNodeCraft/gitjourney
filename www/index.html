@@ -190,7 +190,22 @@
     #play-scrub-wrap { position: relative; margin: 0 0 8px; }
     #play-scrub { display: block; width: 100%; height: 64px; cursor: ew-resize; touch-action: none; border-radius: 6px; }
     #play-scrub:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    #play-tip { position: absolute; bottom: 70px; transform: translateX(-50%); max-width: min(420px, 90%); pointer-events: none; z-index: 3;
+    .scrub-row { display: flex; gap: 10px; align-items: flex-start; }
+    .scrub-col { position: relative; flex: 1; min-width: 0; }
+    .play-btn { flex: none; width: 44px; height: 44px; margin-top: 10px; border-radius: 50%; border: 0; background: var(--accent); color: #fff;
+      display: grid; place-items: center; cursor: pointer; }
+    .play-btn:hover { filter: brightness(1.1); }
+    .play-btn svg { width: 18px; height: 18px; display: block; }
+    .range { position: relative; height: 22px; margin: 6px 10px 0; touch-action: none; }
+    #play-range-bg { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 5px; cursor: pointer; }
+    .range-win { position: absolute; top: 0; bottom: 0; left: 0; width: 100%; border: 1.5px solid var(--accent); border-radius: 5px;
+      background: color-mix(in srgb, var(--accent) 14%, transparent); cursor: grab; box-sizing: border-box; }
+    .range-win.dragging { cursor: grabbing; }
+    .range-handle { position: absolute; top: -2px; bottom: -2px; width: 10px; background: var(--accent); cursor: ew-resize; border-radius: 3px; }
+    .range-handle.l { left: -6px; } .range-handle.r { right: -6px; }
+    .range-handle::after { content: ''; position: absolute; left: 3px; right: 3px; top: 6px; bottom: 6px;
+      border-left: 1px solid rgb(255 255 255 / .8); border-right: 1px solid rgb(255 255 255 / .8); }
+    #play-tip { position: absolute; bottom: calc(100% - 4px); transform: translateX(-50%); max-width: min(420px, 90%); pointer-events: none; z-index: 3;
       background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; box-shadow: 0 4px 16px rgb(0 0 0 / .18); }
     #play-tip b { font-variant-numeric: tabular-nums; }
     #play-tip .msg { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -366,13 +381,24 @@
         </div>
       </div>
       <div id="play-scrub-wrap" hidden>
-        <canvas id="play-scrub" tabindex="0" role="slider" aria-label="Playback position: drag, click, or use the arrow keys"></canvas>
-        <div id="play-tip" hidden></div>
+        <div class="scrub-row">
+          <button type="button" id="play-toggle" class="play-btn" aria-pressed="true" aria-label="Pause" title="Pause (Space)"></button>
+          <div class="scrub-col">
+            <canvas id="play-scrub" tabindex="0" role="slider" aria-label="Playback position: drag, click, or use the arrow keys"></canvas>
+            <!-- the range bar: the whole history; the window (and its handles) is what the strip above shows -->
+            <div id="play-range" class="range">
+              <canvas id="play-range-bg"></canvas>
+              <div id="play-range-win" class="range-win" title="Drag to move · drag the handles to zoom · double-click for all time">
+                <span class="range-handle l" data-edge="l"></span><span class="range-handle r" data-edge="r"></span>
+              </div>
+            </div>
+            <div id="play-tip" hidden></div>
+          </div>
+        </div>
       </div>
       <div id="play-controls" class="play-row" hidden>
-        <button type="button" id="play-toggle" aria-pressed="true">Pause</button>
         <button type="button" id="play-restart">Restart</button>
-        <span class="muted small play-hint">Drag the timeline to scrub · ← → step · Space plays</span>
+        <span class="muted small play-hint">Drag the timeline to scrub · drag the bar’s handles to zoom · ← → step · Space plays</span>
         <select id="play-speed" aria-label="Speed">
           <option value="auto">Speed: auto (~10 commits/s)</option>
           <option value="0.01">1 day = 0.01 s</option>

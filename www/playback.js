@@ -68,6 +68,8 @@ let userPaused = false;
 // the scrubber: pointer state, hover x, a seek waiting for the next frame, and (while dragging
 // past the loaded history) where the drag is
 const scrub = { down: false, wasPlaying: false, hoverX: null, pending: null, ghost: null };
+// the strip's window on the history (null: all of it), set with the range bar under it
+let view = null;
 
 export function initPlayback(d) {
   deps = d;
@@ -83,6 +85,7 @@ export function initPlayback(d) {
     setUserPlaying(true);
   });
   initScrubber();
+  syncToggle();
   $('#play-speed').addEventListener('change', applySpeed);
   new ResizeObserver(resize).observe($('#play-stage'));
   new IntersectionObserver((es) => { visible = es[0].isIntersecting; if (visible) tick(); }).observe($('#play-stage'));
@@ -102,6 +105,7 @@ function clearHistory() {
   pendingSeek = null;
   userPaused = false;
   scrub.ghost = scrub.pending = null;
+  view = null;
   if (player) player.reset();
 }
 
@@ -658,16 +662,22 @@ function setUserPlaying(play) {
   tick();
 }
 
+const ICONS = {
+  play: '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M4 2.5v11a.5.5 0 0 0 .77.42l8.5-5.5a.5.5 0 0 0 0-.84l-8.5-5.5A.5.5 0 0 0 4 2.5Z"/></svg>',
+  pause: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="2" width="3.6" height="12" rx="1" fill="currentColor"/><rect x="9.4" y="2" width="3.6" height="12" rx="1" fill="currentColor"/></svg>',
+  cancel: '<svg viewBox="0 0 16 16" aria-hidden="true"><path stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M4 4l8 8M12 4l-8 8"/></svg>',
+};
+
 function syncToggle() {
   const t = $('#play-toggle');
-  if (pendingSeek != null) {
-    t.textContent = 'Cancel loading';
-    t.setAttribute('aria-pressed', 'false');
-    return;
-  }
-  const playing = player?.playing();
-  t.textContent = playing ? 'Pause' : 'Play';
-  t.setAttribute('aria-pressed', String(!!playing));
+  const state = pendingSeek != null ? 'cancel' : player?.playing() ? 'pause' : 'play';
+  if (t.dataset.state === state) return;
+  t.dataset.state = state;
+  t.innerHTML = ICONS[state];
+  const label = { cancel: 'Cancel loading', pause: 'Pause', play: 'Play' }[state];
+  t.setAttribute('aria-label', label);
+  t.title = state === 'cancel' ? label : `${label} (Space)`;
+  t.setAttribute('aria-pressed', String(state === 'pause'));
 }
 
 /** Seconds per day: the chosen one, or (auto) about AUTO_RATE commits a second on average. */
@@ -725,6 +735,11 @@ function tick() {
     frameMs = frameMs * 0.9 + (performance.now() - t0) * 0.1;
     if (loaderUp && started && player.instance_count() > 0) hideLoader();
     settlePending();
+    // playing past the window's edge moves the window along with it
+    if (view && player.playing() && !scrub.down && !rangeDrag) {
+      const now = player.time(), span = view.t1 - view.t0;
+      if (now > view.t1 || now < view.t0) setView(now - span * 0.1, now + span * 0.9);
+    }
     drawLabels();
     drawScrub();
     showProgress();
@@ -770,16 +785,32 @@ const SCRUB_PAD = 10;
 function planRange() {
   return range ? [range.t0, range.t1] : [0, 1];
 }
+/** what the strip shows: the range bar's window, or all of it */
+function viewRange() {
+  return view && range ? [view.t0, view.t1] : planRange();
+}
+/** Sets the strip's window (clamped to the history, at least an hour or 0.5% of it). */
+function setView(t0, t1) {
+  if (!range) return;
+  const [f0, f1] = planRange();
+  const min = Math.max(3600, (f1 - f0) * 0.005);
+  if (t1 - t0 < min) { const m = (t0 + t1) / 2; t0 = m - min / 2; t1 = m + min / 2; }
+  if (t0 < f0) { t1 += f0 - t0; t0 = f0; }
+  if (t1 > f1) { t0 -= t1 - f1; t1 = f1; }
+  t0 = Math.max(t0, f0);
+  view = t0 <= f0 && t1 >= f1 ? null : { t0, t1 };
+  drawScrub();
+}
 function planSpan() {
   const [t0, t1] = planRange();
   return t1 - t0;
 }
 function xOf(ts, w) {
-  const [t0, t1] = planRange();
+  const [t0, t1] = viewRange();
   return SCRUB_PAD + ((ts - t0) / (t1 - t0)) * (w - 2 * SCRUB_PAD);
 }
 function tsAt(x, w) {
-  const [t0, t1] = planRange();
+  const [t0, t1] = viewRange();
   const f = Math.min(Math.max((x - SCRUB_PAD) / Math.max(w - 2 * SCRUB_PAD, 1), 0), 1);
   return t0 + f * (t1 - t0);
 }
@@ -834,7 +865,52 @@ function seekTo(ts, coalesce = false, wasPlaying = null) {
   tick();
 }
 
+// The range bar: drag a handle to move that end of the window, drag the window to move it, click
+// the bar elsewhere to centre the window there, double-click for the whole history.
+let rangeDrag = null;
+function initRange() {
+  const bar = $('#play-range'), win = $('#play-range-win');
+  const tsAtX = (x) => {
+    const r = bar.getBoundingClientRect();
+    const [f0, f1] = planRange();
+    return f0 + (Math.min(Math.max(x - r.left, 0), r.width) / r.width) * (f1 - f0);
+  };
+  bar.addEventListener('pointerdown', (e) => {
+    if (!range) return;
+    const [v0, v1] = viewRange();
+    const edge = e.target.dataset?.edge;
+    let mode = edge ?? (e.target === win ? 'pan' : null);
+    if (!mode) {
+      // (outside the window: centre it there, then drag it)
+      const span = v1 - v0, at = tsAtX(e.clientX);
+      setView(at - span / 2, at + span / 2);
+      mode = 'pan';
+    }
+    const [s0, s1] = viewRange();
+    rangeDrag = { mode, x: e.clientX, t0: s0, t1: s1 };
+    bar.setPointerCapture(e.pointerId);
+    win.classList.toggle('dragging', mode === 'pan');
+    e.preventDefault();
+  });
+  bar.addEventListener('pointermove', (e) => {
+    if (!rangeDrag) return;
+    const r = bar.getBoundingClientRect();
+    const [f0, f1] = planRange();
+    const dt = ((e.clientX - rangeDrag.x) / r.width) * (f1 - f0);
+    const { mode, t0, t1 } = rangeDrag;
+    if (mode === 'pan') setView(t0 + dt, t1 + dt);
+    else if (mode === 'l') setView(Math.min(t0 + dt, t1 - 1), t1);
+    else setView(t0, Math.max(t1 + dt, t0 + 1));
+  });
+  const end = () => { rangeDrag = null; win.classList.remove('dragging'); };
+  bar.addEventListener('pointerup', end);
+  bar.addEventListener('pointercancel', end);
+  bar.addEventListener('dblclick', () => setView(-Infinity, Infinity));
+  new ResizeObserver(() => drawScrub()).observe(bar);
+}
+
 function initScrubber() {
+  initRange();
   const c = $('#play-scrub');
   const xIn = (e) => e.clientX - c.getBoundingClientRect().left;
   c.addEventListener('pointerdown', (e) => {
@@ -871,7 +947,8 @@ function initScrubber() {
   c.addEventListener('pointerleave', () => { scrub.hoverX = null; showTip(); if (!raf) drawScrub(); });
   c.addEventListener('keydown', (e) => {
     if (!player || !range) return;
-    const span = planSpan();
+    const [k0, k1] = viewRange();
+    const span = k1 - k0;
     const stepBy = (f) => seekTo((scrub.pending ?? pendingSeek ?? playheadTs()) + f * span);
     switch (e.key) {
       case 'ArrowRight': stepBy(e.shiftKey ? 0.1 : 0.01); break;
@@ -944,6 +1021,82 @@ function ticksFor(t0, t1, width) {
   return out;
 }
 
+/** Commits per bin over [t0, t1]. Best: the commits themselves, when every one is known (the
+ * helper, or a finished listing). Else the tracker's counts, spread over the time they cover: by
+ * day where its daily data reaches (the last 12 months), by week before that. */
+function densityBins(t0, t1, nb) {
+  const bins = new Float64Array(nb);
+  const binOf = (ts) => Math.min(nb - 1, Math.max(0, Math.floor(((ts - t0) / (t1 - t0)) * nb)));
+  const add = (ts) => { if (ts >= t0 && ts <= t1) bins[binOf(ts)]++; };
+  const spread = (from, span, n) => {
+    if (!n || from + span <= t0 || from >= t1) return;
+    const a = Math.max(from, t0), b = Math.min(from + span, t1);
+    const i0 = binOf(a), i1 = binOf(b - 1e-6);
+    for (let i = i0; i <= i1; i++) {
+      const lo = Math.max(a, t0 + (i / nb) * (t1 - t0)), hi = Math.min(b, t0 + ((i + 1) / nb) * (t1 - t0));
+      bins[i] += (n * Math.max(0, hi - lo)) / span;
+    }
+  };
+  const weekly = deps.weekly(), daily = deps.daily();
+  if (plan.length && listing.nextPage < 1) {
+    for (const cm of plan) add(cm.ts);
+  } else if (weekly && weekly.weeksTs.length) {
+    const dailyFrom = daily ? daily.startTs : Infinity;
+    weekly.weeksTs.forEach((ws, i) => {
+      // (weeks the daily data covers are drawn from it instead)
+      const end = Math.min(ws + 7 * 86400, dailyFrom);
+      if (end > ws) spread(ws, end - ws, (weekly.commits[i] * (end - ws)) / (7 * 86400));
+    });
+    if (daily) daily.counts.forEach((n, i) => spread(daily.startTs + i * 86400, 86400, n));
+  } else {
+    for (const cm of plan) add(cm.ts);
+  }
+  return bins;
+}
+
+/** The range bar: the whole history's density, what has loaded, and the strip's window on it. */
+function drawRange() {
+  const c = $('#play-range-bg');
+  const w = c.clientWidth, h = c.clientHeight;
+  if (!w || !h || !range) return;
+  const dpr = window.devicePixelRatio || 1;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+  }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const cs = getComputedStyle(document.documentElement);
+  const accent = cs.getPropertyValue('--accent').trim(), grid = cs.getPropertyValue('--grid').trim(), muted = cs.getPropertyValue('--muted').trim();
+  ctx.fillStyle = grid;
+  ctx.fillRect(0, 0, w, h);
+  const [f0, f1] = planRange();
+  const nb = Math.max(12, Math.floor(w / 3));
+  const bins = densityBins(f0, f1, nb);
+  let max = 1;
+  for (const b of bins) max = Math.max(max, b);
+  const doneTo = loadedEnd(), bw = w / nb;
+  for (let i = 0; i < nb; i++) {
+    if (!bins[i]) continue;
+    const bh = Math.max(1, Math.sqrt(bins[i] / max) * (h - 4));
+    const loaded = f0 + ((i + 1) / nb) * (f1 - f0) <= doneTo + (f1 - f0) / nb;
+    ctx.globalAlpha = loaded ? 0.55 : 0.25;
+    ctx.fillStyle = loaded ? accent : muted;
+    ctx.fillRect(i * bw, h - 2 - bh, Math.max(1, bw - 0.5), bh);
+  }
+  ctx.globalAlpha = 1;
+  // the playhead, as a thin line
+  if (player && started) {
+    ctx.fillStyle = cs.getPropertyValue('--fg').trim();
+    ctx.fillRect(Math.round(((playheadTs() - f0) / (f1 - f0)) * w), 1, 1.5, h - 2);
+  }
+  const [v0, v1] = viewRange();
+  const win = $('#play-range-win');
+  win.style.left = `${((v0 - f0) / (f1 - f0)) * 100}%`;
+  win.style.width = `${((v1 - v0) / (f1 - f0)) * 100}%`;
+}
+
 function drawScrub() {
   const c = $('#play-scrub');
   if ($('#play-scrub-wrap').hidden) return;
@@ -957,6 +1110,7 @@ function drawScrub() {
   const ctx = c.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
+  drawRange();
   const cs = getComputedStyle(document.documentElement);
   const v = (n) => cs.getPropertyValue(n).trim();
   const accent = v('--accent'), muted = v('--muted'), grid = v('--grid'), fg = v('--fg'), line = v('--line');
@@ -969,40 +1123,13 @@ function drawScrub() {
     ctx.fillText('Listing commits…', SCRUB_PAD, (h - 18) / 2);
     return;
   }
-  const [t0, t1] = planRange();
+  const [t0, t1] = viewRange();
   const top = 6, barsH = h - 18 - top - 4, base = top + barsH;
   const doneTo = loadedEnd();
 
-  // commit density over the whole range: loaded bins bright, the rest dim
+  // commit density over the window: loaded bins bright, the rest dim
   const nb = Math.max(12, Math.floor((w - 2 * SCRUB_PAD) / 4));
-  const bins = new Float64Array(nb);
-  const binOf = (ts) => Math.min(nb - 1, Math.max(0, Math.floor(((ts - t0) / (t1 - t0)) * nb)));
-  // Where the commits fall. Best: the commits themselves, when every one is known (the helper, or
-  // a finished listing). Else the tracker's counts, spread over the time they cover: by day where
-  // its daily data reaches (the last 12 months), by week before that.
-  const spread = (from, span, n) => {
-    if (!n || from + span <= t0 || from >= t1) return;
-    const a = Math.max(from, t0), b = Math.min(from + span, t1);
-    const i0 = binOf(a), i1 = binOf(b - 1e-6);
-    for (let i = i0; i <= i1; i++) {
-      const lo = Math.max(a, t0 + (i / nb) * (t1 - t0)), hi = Math.min(b, t0 + ((i + 1) / nb) * (t1 - t0));
-      bins[i] += (n * Math.max(0, hi - lo)) / span;
-    }
-  };
-  const weekly = deps.weekly(), daily = deps.daily();
-  if (plan.length && listing.nextPage < 1) {
-    for (const cm of plan) bins[binOf(cm.ts)]++;
-  } else if (weekly && weekly.weeksTs.length) {
-    const dailyFrom = daily ? daily.startTs : Infinity;
-    weekly.weeksTs.forEach((ws, i) => {
-      // (weeks the daily data covers are drawn from it instead)
-      const end = Math.min(ws + 7 * 86400, dailyFrom);
-      if (end > ws) spread(ws, end - ws, (weekly.commits[i] * (end - ws)) / (7 * 86400));
-    });
-    if (daily) daily.counts.forEach((n, i) => spread(daily.startTs + i * 86400, 86400, n));
-  } else {
-    for (const cm of plan) bins[binOf(cm.ts)]++;
-  }
+  const bins = densityBins(t0, t1, nb);
   let max = 1;
   for (const b of bins) max = Math.max(max, b);
   const bw = (w - 2 * SCRUB_PAD) / nb;
@@ -1021,7 +1148,7 @@ function drawScrub() {
   ctx.fillRect(SCRUB_PAD, base + 1, w - 2 * SCRUB_PAD, 3);
   if (doneTo > -Infinity) {
     ctx.fillStyle = accent;
-    ctx.fillRect(SCRUB_PAD, base + 1, Math.max(0, xOf(doneTo, w) - SCRUB_PAD), 3);
+    ctx.fillRect(SCRUB_PAD, base + 1, Math.min(Math.max(0, xOf(doneTo, w) - SCRUB_PAD), w - 2 * SCRUB_PAD), 3);
   }
   // what is on its way: the rail from the loaded end to where the loader is headed, faint
   const headed = pendingSeek ?? (nextAsk > fed ? plan[nextAsk - 1].k : null);
@@ -1055,7 +1182,7 @@ function drawScrub() {
     ctx.globalAlpha = 1;
   }
   // the playhead (one: where the picture is, or where a drag is)
-  if (player && (started || (scrub.down && scrub.ghost != null))) {
+  if (player && (started || (scrub.down && scrub.ghost != null)) && playheadTs() >= t0 && playheadTs() <= t1) {
     const now = playheadTs();
     const x = Math.round(xOf(now, w)) + 0.5;
     ctx.fillStyle = fg;
