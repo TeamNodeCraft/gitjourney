@@ -346,6 +346,10 @@ const STEP = 3; // listing pages (100 commits) between boundaries
 // GitHub can't make is skipped rather than asked for again, and splitting has limits.
 const MAX_DEPTH = 16, MAX_SPLITS = 40;
 const PIECES = 6; // a refused part splits into about this many along its main line
+// A patch carries the code, and binary files in full (fonts, images): past this size it is given
+// up and the part split; a part of at most PER_COMMIT_MAX commits still too big comes commit by
+// commit instead (GitHub's answer for one commit lists binary files without their contents).
+const PATCH_MAX = 8e6, PER_COMMIT_MAX = 30;
 const PARTS_AT_ONCE = 4;
 let slow = 0; // parts GitHub refused, being split now (said under the picture)
 let budget = Infinity, spent = 0, skipped = 0, overBudget = null;
@@ -540,13 +544,15 @@ async function loadRange(older, newer, my, depth, sink) {
   if (my !== gen) return;
   if (saved?.commits) { fromCache += saved.commits.length; sink.out.push(...saved.commits); return; }
   if (saved?.parts) return loadParts(saved, my, depth, sink);
+  if (saved?.list) return loadList(older, newer, my, sink);
   let text;
   try {
-    text = (await api(`/repos/${repo}/compare/${older}...${newer}`, { cache: false, accept: PATCH, text: true })).data;
+    text = (await api(`/repos/${repo}/compare/${older}...${newer}`, { cache: false, accept: PATCH, text: true, maxBytes: PATCH_MAX })).data;
   } catch (e) {
     if (my !== gen) return;
     let how = null;
-    const refused = e.status === 422 || e.status === 406;
+    // (refused, too big, or GitHub failing on it: in smaller parts)
+    const refused = e.status === 422 || e.status === 406 || e.status === 413 || e.status >= 500;
     if (e.status === 404) how = await historyParts(newer, my); // (no common ancestor: its own history)
     else if (refused) {
       if (++sink.ctx.splits > MAX_SPLITS) throw Object.assign(new Error('GitHub could not make a patch for part of this history.'), { skip: true });
@@ -557,6 +563,7 @@ async function loadRange(older, newer, my, depth, sink) {
       if (my !== gen) return;
       if (!how) throw Object.assign(e, { skip: true });
       cachePut(key, how);
+      if (how.list) return await loadList(older, newer, my, sink);
       return await loadParts(how, my, depth + 1, sink);
     } finally {
       if (refused && my === gen) slow--;
@@ -566,6 +573,32 @@ async function loadRange(older, newer, my, depth, sink) {
   const commits = parsePatch(text);
   cachePut(key, { commits });
   sink.out.push(...commits);
+}
+
+/** A range commit by commit: its commits (the compare's own list), each by its own request (kept
+ *  on this device), PARTS_AT_ONCE … at a time. */
+async function loadList(older, newer, my, sink) {
+  const items = [];
+  for (let page = 1; page <= 10; page++) {
+    const r = await api(`/repos/${repo}/compare/${older}...${newer}?per_page=100&page=${page}`, { cache: false });
+    if (my !== gen) return;
+    const cs = r.data?.commits ?? [];
+    items.push(...cs);
+    if (cs.length < 100) break;
+  }
+  const keep = items.filter((c) => (c.parents?.length ?? 1) < 2); // (merges: no files of their own)
+  const out = new Array(keep.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < keep.length && my === gen) {
+      const i = next++, it = keep[i];
+      const d = await commitFiles(it.sha);
+      const e = entryOf(it);
+      out[i] = { sha: it.sha, ts: e.ts, author: e.author, msg: e.msg, paths: d.paths ? d.paths.split('\n') : [], actions: d.actions ?? [] };
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(PARTS_AT_ONCE * 2, keep.length) }, worker));
+  sink.out.push(...out.filter(Boolean));
 }
 
 /** A range in parts: any commits of their own first (an extra root), then each part in order. */
@@ -611,6 +644,7 @@ async function splitParts(older, newer, my) {
     const mb = r.data?.merge_base_commit?.sha;
     return mb && mb !== older ? { parts: [[mb, newer]] } : null;
   }
+  if ((r.data?.total_commits ?? Infinity) <= PER_COMMIT_MAX) return { list: true };
   const items = [];
   for (let page = 1; page <= STEP; page++) {
     const q = await api(`/repos/${repo}/commits?sha=${newer}&per_page=100&page=${page}`, { cache: false });
@@ -871,7 +905,7 @@ async function load() {
     const about = lastPage > 1 ? (lastPage - 1) * 100 + 50 : items.length;
     // (a map step and a patch per 300 commits, with room for splits: relax, whose one chunk
     // GitHub can't make, needs 112 of its 175)
-    budget = Math.ceil(about / 300) * 5 + 60;
+    budget = Math.ceil(about / 300) * 5 + 60 + Math.ceil(about / 4); // (and a quarter, commit by commit)
     const newest = Math.max(...items.map((c) => entryOf(c).ts).filter((t) => !Number.isNaN(t)));
     // the map, each chunk downloading as soon as it is known (while the walk goes on)
     const found = (older, newer) => { if (older !== newer) { chunks.push({ older, newer, state: 'queued' }); fill(); } };

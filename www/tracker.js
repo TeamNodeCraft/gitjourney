@@ -184,7 +184,8 @@ async function cacheSet(key, d) {
 
 /** GET path; `stats` endpoints answer 202 while GitHub computes them: retried with backoff. */
 // (`accept`: another media type, such as a compare's patch; `text`: the answer as text, not JSON)
-async function gh(path, { stats = false, onWait, cache = true, accept = null, text = false } = {}) {
+// (`maxBytes`: a text answer read as it streams in, given up past this size: status 413)
+async function gh(path, { stats = false, onWait, cache = true, accept = null, text = false, maxBytes = 0 } = {}) {
   const key = 'gh:' + path;
   const hit = cache ? await cacheGet(key) : undefined;
   if (hit !== undefined) return { data: hit, cached: true, requests: 0 };
@@ -192,7 +193,8 @@ async function gh(path, { stats = false, onWait, cache = true, accept = null, te
   for (let attempt = 0; ; attempt++) {
     const headers = apiHeaders();
     if (accept) headers.Accept = accept;
-    const r = await fetch(API + path, { headers });
+    const ctl = maxBytes ? new AbortController() : null;
+    const r = await fetch(API + path, { headers, signal: ctl?.signal });
     requests++;
     const rem = r.headers.get('x-ratelimit-remaining');
     if (rem !== null) {
@@ -225,7 +227,22 @@ async function gh(path, { stats = false, onWait, cache = true, accept = null, te
       err.status = r.status;
       throw err;
     }
-    const data = text ? await r.text() : await r.json();
+    let data;
+    if (text && maxBytes && r.body) {
+      const reader = r.body.getReader(), parts = [];
+      let n = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        n += value.length;
+        if (n > maxBytes) {
+          ctl.abort();
+          throw Object.assign(new Error(`GitHub's answer passed ${Math.round(maxBytes / 1e6)} MB.`), { status: 413 });
+        }
+        parts.push(value);
+      }
+      data = await new Blob(parts).text();
+    } else data = text ? await r.text() : await r.json();
     if (cache) cacheSet(key, data);
     return { data, cached: false, requests, link: r.headers.get('link') };
   }
