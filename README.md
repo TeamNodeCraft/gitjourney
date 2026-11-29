@@ -25,6 +25,13 @@ Measured on bevyengine/bevy (500 authors × 369 weeks = 184,500 contributor-week
 | timeline (wasm) | 0.2-0.7 ms |
 | draw (canvas) | ~1 ms |
 
+**Token (optional, per visitor).** A visitor can add their own GitHub token under the address
+field: GitHub then allows 5,000 requests an hour instead of 60. The page checks it with
+`/rate_limit`, sends it only to api.github.com, and keeps it in sessionStorage (or localStorage
+when they tick "Remember"). Never put a token in the page itself: it is public, and GitHub
+revokes tokens it finds exposed. The page's Content-Security-Policy only allows connections to
+api.github.com and images from avatars.githubusercontent.com.
+
 The network is the only slow part. Unauthenticated, the API allows 60 requests an hour: a repo
 takes 6 (more while GitHub computes stats), so about 8-10 repos an hour.
 

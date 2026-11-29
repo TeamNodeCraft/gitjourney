@@ -4,6 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GitHub Tracker</title>
+  <!-- the page talks to api.github.com only (a token goes nowhere else), loads avatars from GitHub, and runs its own wasm -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com; img-src 'self' data: https://avatars.githubusercontent.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
   <style>
     :root {
       color-scheme: light dark;
@@ -37,6 +40,21 @@
     .examples { margin-top: 10px; font-size: 13px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
     .examples button { font: inherit; font-size: 13px; padding: 2px 10px; border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--muted); cursor: pointer; }
     .examples button:hover { color: var(--fg); border-color: var(--accent); }
+    .token-line { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
+    .token-line .on { color: var(--add); }
+    button.linkish { font: inherit; border: 0; background: none; color: var(--accent); cursor: pointer; padding: 0; }
+    button.linkish:hover { text-decoration: underline; }
+    .token-panel { width: min(760px, 100%); margin-top: 10px; text-align: left; font-size: 13.5px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+    .token-panel p { margin: 0 0 8px; }
+    .token-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .token-row input { flex: 1; min-width: 200px; font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+    .token-row input:focus { outline: none; border-color: var(--accent); }
+    .token-row button { font: inherit; padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer; }
+    .token-row button[type=submit] { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .token-row button:disabled { opacity: .5; cursor: default; }
+    .remember { display: inline-flex; gap: 6px; align-items: center; margin-top: 8px; color: var(--muted); }
+    #token-msg { margin-top: 6px; min-height: 1.2em; }
+    #token-msg.err { color: var(--del); } #token-msg.ok { color: var(--add); }
 
     #status { text-align: center; color: var(--muted); font-size: 14px; min-height: 1.5em; margin: 4px 0 12px; }
     #status.error { color: var(--del); }
@@ -171,6 +189,20 @@
       <button type="button" data-repo="makepad/makepad">makepad/makepad</button>
       <button type="button" data-repo="bevyengine/bevy">bevyengine/bevy</button>
     </div>
+    <div class="token-line"><span id="token-state"></span> <button type="button" id="token-toggle" class="linkish" aria-expanded="false" aria-controls="token-panel"></button></div>
+    <form id="token-panel" class="token-panel" hidden autocomplete="off">
+      <p>A GitHub token raises GitHub’s limit from <b>60</b> to <b>5,000</b> requests an hour, for you only.
+        Create one at <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com/settings/personal-access-tokens</a>:
+        a fine-grained token with <b>public repositories (read-only)</b> access and no permissions is enough.</p>
+      <p class="muted">Your browser sends it only to api.github.com. It is not sent anywhere else and stays in this tab unless you tick “Remember”.</p>
+      <div class="token-row">
+        <input id="token-input" type="password" spellcheck="false" autocomplete="off" placeholder="github_pat_… or ghp_…" aria-label="GitHub token">
+        <button type="submit" id="token-save">Save</button>
+        <button type="button" id="token-clear">Remove</button>
+      </div>
+      <label class="remember"><input type="checkbox" id="token-remember"> Remember on this device</label>
+      <div id="token-msg" class="small" role="status"></div>
+    </form>
   </header>
   <div id="status">Loading wasm…</div>
 

@@ -41,6 +41,78 @@ export function parseRepo(input) {
   return m ? `${m[1]}/${m[2]}` : null;
 }
 
+// ------------------------------------------------------------ GitHub token (optional, the visitor's own)
+
+// Each visitor may add their own token: GitHub then allows 5,000 requests an hour instead of 60.
+// It is sent only to api.github.com, kept in sessionStorage (this tab) or, when they ask, in
+// localStorage (this device), and never written into the page or a URL.
+const TOKEN_KEY = 'gh-token';
+let token = '';
+try { token = sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || ''; } catch {}
+
+function storeToken(value, remember) {
+  token = value;
+  try {
+    sessionStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(TOKEN_KEY);
+    if (value) (remember ? localStorage : sessionStorage).setItem(TOKEN_KEY, value);
+  } catch {}
+}
+
+function apiHeaders(t = token) {
+  const h = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+  if (t) h.Authorization = `Bearer ${t}`;
+  return h;
+}
+
+function tokenRemembered() {
+  try { return !!localStorage.getItem(TOKEN_KEY); } catch { return false; }
+}
+
+function showTokenState() {
+  const state = $('#token-state');
+  state.innerHTML = '';
+  const s = document.createElement('span');
+  if (token) {
+    s.className = 'on';
+    s.textContent = rate && rate.limit > 60 ? `Using your GitHub token · ${fmt.format(rate.rem)}/${fmt.format(rate.limit)} requests left this hour.` : 'Using your GitHub token.';
+  } else {
+    s.textContent = rate ? `No token: ${rate.rem}/${rate.limit} requests left this hour.` : 'No token: 60 requests an hour.';
+  }
+  state.append(s);
+  $('#token-toggle').textContent = token ? 'Change' : 'Add a token';
+  $('#token-clear').disabled = !token;
+}
+
+/** Checks a token with GitHub (/rate_limit costs nothing) before keeping it. */
+async function saveTokenFromForm() {
+  const value = $('#token-input').value.trim();
+  const msg = $('#token-msg');
+  msg.className = 'small';
+  if (!value) { msg.textContent = 'Paste a token first.'; msg.classList.add('err'); return; }
+  if (!/^[A-Za-z0-9_]{20,255}$/.test(value)) { msg.textContent = 'That doesn’t look like a GitHub token.'; msg.classList.add('err'); return; }
+  $('#token-save').disabled = true;
+  msg.textContent = 'Checking with GitHub…';
+  try {
+    const r = await fetch(API + '/rate_limit', { headers: apiHeaders(value), cache: 'no-store' });
+    if (r.status === 401) throw new Error('GitHub rejected this token (wrong, expired or revoked).');
+    if (!r.ok) throw new Error(`GitHub could not check the token (${r.status}).`);
+    const core = (await r.json()).resources?.core;
+    storeToken(value, $('#token-remember').checked);
+    if (core) rate = { rem: core.remaining, limit: core.limit, reset: core.reset };
+    $('#token-input').value = '';
+    msg.textContent = core ? `Saved. ${fmt.format(core.remaining)} of ${fmt.format(core.limit)} requests left this hour.` : 'Saved.';
+    msg.classList.add('ok');
+    showTokenState();
+    if (model) showTiming();
+  } catch (e) {
+    msg.textContent = e.message || String(e);
+    msg.classList.add('err');
+  } finally {
+    $('#token-save').disabled = false;
+  }
+}
+
 // ------------------------------------------------------------ GitHub API
 
 function cacheGet(key) {
@@ -61,10 +133,13 @@ async function gh(path, { stats = false, onWait } = {}) {
   if (hit !== undefined) return { data: hit, cached: true, requests: 0 };
   let requests = 0;
   for (let attempt = 0; ; attempt++) {
-    const r = await fetch(API + path, { headers: { Accept: 'application/vnd.github+json' } });
+    const r = await fetch(API + path, { headers: apiHeaders() });
     requests++;
     const rem = r.headers.get('x-ratelimit-remaining');
-    if (rem !== null) rate = { rem: +rem, limit: +r.headers.get('x-ratelimit-limit'), reset: +r.headers.get('x-ratelimit-reset') };
+    if (rem !== null) {
+      rate = { rem: +rem, limit: +r.headers.get('x-ratelimit-limit'), reset: +r.headers.get('x-ratelimit-reset') };
+      showTokenState();
+    }
     if (r.status === 202 && stats) {
       if (attempt >= 6) throw new Error('GitHub is still computing this repo’s stats. Try again in a minute.');
       onWait?.(attempt);
@@ -72,10 +147,13 @@ async function gh(path, { stats = false, onWait } = {}) {
       continue;
     }
     if (r.status === 204) return { data: [], cached: false, requests };
+    if (r.status === 401 && token) throw new Error('GitHub rejected your saved token (expired or revoked). Remove it or add a new one.');
     if (r.status === 404) throw new Error('Repository not found (it may be private).');
     if (r.status === 403 || r.status === 429) {
       throw new Error(rate && rate.rem === 0
-        ? `GitHub API rate limit reached (${rate.limit}/hour without sign-in). It resets at ${new Date(rate.reset * 1000).toLocaleTimeString()}.`
+        ? (token
+          ? `GitHub API rate limit reached (${fmt.format(rate.limit)}/hour). It resets at ${new Date(rate.reset * 1000).toLocaleTimeString()}.`
+          : `GitHub’s limit of ${rate.limit} requests an hour without a token is used up. It resets at ${new Date(rate.reset * 1000).toLocaleTimeString()}. Add a token to get 5,000 an hour.`)
         : `GitHub refused the request (${r.status}).`);
     }
     if (!r.ok) throw new Error(`GitHub API error ${r.status}.`);
@@ -1070,6 +1148,26 @@ const stepPeriod = (d) => {
 $('#prev').addEventListener('click', () => stepPeriod(-1));
 $('#next').addEventListener('click', () => stepPeriod(1));
 $('#load-commits').addEventListener('click', () => loadCommits(null));
+$('#token-toggle').addEventListener('click', () => {
+  const panel = $('#token-panel');
+  panel.hidden = !panel.hidden;
+  $('#token-toggle').setAttribute('aria-expanded', String(!panel.hidden));
+  $('#token-remember').checked = tokenRemembered();
+  $('#token-msg').textContent = '';
+  if (!panel.hidden) $('#token-input').focus();
+});
+$('#token-panel').addEventListener('submit', (e) => { e.preventDefault(); saveTokenFromForm(); });
+$('#token-clear').addEventListener('click', () => {
+  storeToken('', false);
+  rate = null;
+  $('#token-input').value = '';
+  $('#token-msg').className = 'small';
+  $('#token-msg').textContent = 'Removed from this browser.';
+  showTokenState();
+  if (model) showTiming();
+});
+$('#token-remember').addEventListener('change', (e) => { if (token) storeToken(token, e.target.checked); });
+showTokenState();
 $('#board-more').addEventListener('click', () => { board.showAll = !board.showAll; renderBoard(); });
 let resizeFrame = 0;
 new ResizeObserver(() => {
