@@ -117,3 +117,10 @@ itself is built by cargo, not relax: relax is for the edit-run loop.
 2. Export it in `web/src/lib.rs` as `#[no_mangle] pub extern "C" fn`, taking numbers and pointers
    into linear memory (`alloc_u32` a buffer, copy in, call, read the result, `dealloc_u32`).
 3. Call it from `www/tracker.js` through `wasm.<name>`.
+
+## Licence
+
+The source code is MIT licensed (`LICENSE`), © 2026 Alex Mitchell. The gitJourney name and logo
+(`www/brand/`, `brand-source/`) are not covered by that licence. The wordmark's "git" is set in
+Baloo 2 (SIL Open Font License). Whatever a visitor exports from the site is theirs to use; the
+repositories it shows belong to their owners, under their own licences.

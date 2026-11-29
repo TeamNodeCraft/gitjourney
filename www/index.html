@@ -402,7 +402,13 @@
     .lines-bar { flex: 1; min-width: 160px; max-width: 420px; height: 6px; border-radius: 3px; background: var(--grid); overflow: hidden; }
     .lines-bar span { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
 
-    footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 24px; }
+    footer { font-size: 12px; color: var(--muted); margin-top: 28px; padding-top: 18px; border-top: 1px solid var(--line); line-height: 1.55; }
+    footer p { margin: 0; }
+    footer .foot-lead, footer .foot-legal { text-align: center; }
+    footer .foot-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px 24px; margin: 16px 0; }
+    footer .foot-cols b { color: var(--fg); font-weight: 600; }
+    footer a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+    footer a:hover { color: var(--fg); }
     [hidden] { display: none !important; }
     @media (max-width: 560px) {
       form.repo input { font-size: 17px; padding: 12px 14px; }
@@ -658,7 +664,15 @@
     </div>
   </section>
 
-  <footer>gitJourney · data from the public GitHub API (or your local git, with the history helper), processed in this tab: Rust compiled to WebAssembly, the playback drawn with wgpu.</footer>
+  <footer>
+    <p class="foot-lead">gitJourney · data from the public GitHub API (or your local git, with the history helper), processed in this tab: Rust compiled to WebAssembly, the playback drawn with wgpu.</p>
+    <div class="foot-cols">
+      <p><b>Your data stays with you.</b> Everything runs in your browser: there is no gitJourney server, no account, no tracking, and nothing is uploaded. The only requests go to GitHub’s API (and, if you run it, the history helper on your own computer). A token, if you add one, stays in this browser and is sent only to GitHub.</p>
+      <p><b>What you export is yours.</b> Text, CSV and images made here are free to use, share and publish however you like. Avatars and names in them belong to the people they show.</p>
+      <p><b>The projects belong to their owners.</b> Repositories shown here are their owners’ work, under their own licences; gitJourney only reads public data about them. gitJourney is not affiliated with GitHub or with the projects it shows.</p>
+    </div>
+    <p class="foot-legal">© 2026 Alex Mitchell. The gitJourney name and logo are not covered by the source licence. <a href="https://github.com/TeamNodeCraft/gitjourney/blob/main/LICENSE" target="_blank" rel="noopener">Source code: MIT licence</a>, provided as is, without warranty.</p>
+  </footer>
 </main>
 <script type="module" src="header.js"></script>
 <script type="module" src="tracker.js"></script>

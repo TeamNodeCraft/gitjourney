@@ -2,6 +2,7 @@
 name = "gitjourney-history"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 # The playback's history helper: serves a repository's whole commit history (which files each
 # commit touched) from a history-only git clone, so the page needs no GitHub API requests for it.

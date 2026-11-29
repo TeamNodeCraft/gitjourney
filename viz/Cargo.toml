@@ -2,6 +2,7 @@
 name = "gitjourney-viz"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 # The Gource-style playback: the simulation is gitjourney-core's (gource.rs); this crate draws it with
 # wgpu (WebGPU, or WebGL2 where the browser has no WebGPU). Loaded by the page only when someone

@@ -2,6 +2,7 @@
 name = "gitjourney-core"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 # The processing itself: plain Rust, no web dependencies.
 # Iterate on it natively with relax (`relax run gitjourney-core`, `relax test --live gitjourney-core`).
