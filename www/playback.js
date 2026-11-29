@@ -906,6 +906,12 @@ function initLog() {
   // (only scrolling the user does moves the playhead, not the page's own adjustments)
   const touched = () => { logTouched = performance.now(); };
   for (const e of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) log.addEventListener(e, touched, { passive: true });
+  // (any scroll gesture over the log stops the playback, even where the panel can't move:
+  // at the top, at the end, or too short to scroll)
+  const stop = () => { if (player && player.playing()) setUserPlaying(false); };
+  log.addEventListener('wheel', stop, { passive: true });
+  log.addEventListener('touchmove', stop, { passive: true });
+  log.addEventListener('keydown', (e) => { if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) stop(); });
   log.addEventListener('scroll', () => {
     log.classList.toggle('at-end', log.scrollTop + log.clientHeight >= log.scrollHeight - 2);
     if (performance.now() - logTouched < 1200) scrubFromLog();
