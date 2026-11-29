@@ -1694,8 +1694,8 @@ $('#form').addEventListener('submit', (e) => { e.preventDefault(); track($('#rep
 // it; the other panels come from GitHub, so they stay hidden.
 const canOpen = ('showDirectoryPicker' in window || 'webkitdirectory' in document.createElement('input')) && matchMedia('(pointer: fine)').matches;
 if (canOpen) {
-  $('#open').hidden = false;
-  $('#repo').placeholder = 'github.com/owner/repo, or open a folder';
+  $('#open').hidden = $('#open2').hidden = false;
+  $('#repo').placeholder = $('#repo2').placeholder = 'github.com/owner/repo, or open a folder';
 }
 
 async function openLocal(getDir) {
@@ -1783,10 +1783,13 @@ function openNamed(name, auto = false) {
   });
 }
 
-$('#open').addEventListener('click', () => {
+/** Open (in the hero, or the top bar's folder button): the folder picker. */
+function pickFolder() {
   if ('showDirectoryPicker' in window) openLocal(async () => gitDirFromHandle(await window.showDirectoryPicker({ id: 'gitjourney-repo', mode: 'read' })));
   else $('#open-input').click();
-});
+}
+$('#open').addEventListener('click', pickFolder);
+$('#open2').addEventListener('click', pickFolder);
 $('#open-input').addEventListener('change', (e) => {
   const files = e.target.files;
   if (files?.length) openLocal(async () => gitDirFromFiles(files));
