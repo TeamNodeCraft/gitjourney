@@ -1041,7 +1041,8 @@ function draw() {
   const H_COM = narrow ? 170 : 220, H_CH = hasChurn ? (narrow ? 70 : 90) : 0, LANE = 16, AX = 24, GAP = 16;
   // (lines of code over time: from the weekly churn, so only where GitHub gives it)
   const H_LOC = hasChurn ? (narrow ? 48 : 60) : 0;
-  const yCom = 8, yCh = yCom + H_COM + GAP, yLoc = yCh + H_CH + (hasChurn ? GAP : 0);
+  // (releases get a thin strip of dots above the bars)
+  const yRel = 8, yCom = releases.length ? 22 : 8, yCh = yCom + H_COM + GAP, yLoc = yCh + H_CH + (hasChurn ? GAP : 0);
   const yLanes = yLoc + H_LOC + (H_LOC ? GAP : 0) + 6;
   const yAx = yLanes + lanes.length * LANE + 4;
   const cssH = yAx + AX;
@@ -1110,15 +1111,21 @@ function draw() {
   series.items.forEach((it, i) => { const px = xT(it.ts + it.span / 2), py = yC(it.smooth); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
   ctx.stroke();
 
-  // releases: a tick through the commit chart, a dot on top (stable brighter than pre-release)
-  ctx.lineWidth = 1;
-  for (const r of releases) {
+  ctx.restore();
+
+  // releases: dots in a strip above the bars, merged where they crowd (a bigger dot for more);
+  // stable releases solid, pre-releases faint. Hovering a day or week with releases shows them.
+  clipPlot();
+  const groups = [];
+  for (const r of [...releases].sort((a, b) => a.ts - b.ts)) {
     if (r.ts < v0 || r.ts > v1) continue;
-    const px = Math.round(xT(r.ts)) + 0.5;
-    ctx.strokeStyle = withAlpha(c.release, r.pre ? 0.25 : 0.55);
-    ctx.beginPath(); ctx.moveTo(px, yCom); ctx.lineTo(px, yCom + H_COM); ctx.stroke();
-    ctx.fillStyle = withAlpha(c.release, r.pre ? 0.5 : 1);
-    ctx.beginPath(); ctx.arc(px, yCom + 2, 2.5, 0, Math.PI * 2); ctx.fill();
+    const px = xT(r.ts), g = groups[groups.length - 1];
+    if (g && px - g.x0 < 7) { g.n++; g.x1 = px; g.stable ||= !r.pre; } else groups.push({ x0: px, x1: px, n: 1, stable: !r.pre });
+  }
+  for (const g of groups) {
+    const px = (g.x0 + g.x1) / 2;
+    ctx.fillStyle = withAlpha(c.release, g.stable ? 0.95 : 0.45);
+    ctx.beginPath(); ctx.arc(px, yRel + 2, Math.min(2.5 + Math.log2(g.n), 5), 0, Math.PI * 2); ctx.fill();
   }
   ctx.restore();
 
@@ -1301,6 +1308,8 @@ function hover(e) {
   }
   const lo = item ? item.ts : model.weeksTs[wi], hi = lo + (item ? item.span : WEEK_S);
   const rel = model.releases.filter((r) => r.ts >= lo && r.ts < hi);
+  // (the cursor turns release-coloured where there are releases)
+  cur.classList.toggle('rel', rel.length > 0);
   const tip = $('#tip');
   tip.innerHTML = '';
   const b = document.createElement('b');
