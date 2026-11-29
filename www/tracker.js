@@ -383,7 +383,7 @@ function period() {
 function renderBoard() {
   if (!model) return;
   const p = period();
-  for (const b of document.querySelectorAll('.seg button')) b.setAttribute('aria-selected', String(b.dataset.mode === board.mode));
+  for (const b of document.querySelectorAll('#board-period button')) b.setAttribute('aria-selected', String(b.dataset.mode === board.mode));
   $('#period-label').textContent = p.label;
   $('#prev').disabled = p.at <= 0;
   $('#next').disabled = p.at >= p.count - 1;
@@ -1681,7 +1681,7 @@ $('#canvas').addEventListener('pointerup', (e) => {
 $('#canvas').addEventListener('pointercancel', () => { drag = null; $('#zoom-sel').hidden = true; });
 $('#canvas').addEventListener('dblclick', () => { if (zoom) { zoom = null; leave(); draw(); } });
 $('#zoom-reset').addEventListener('click', () => { zoom = null; leave(); draw(); });
-for (const b of document.querySelectorAll('.seg button')) {
+for (const b of document.querySelectorAll('#board-period button')) {
   b.addEventListener('click', () => setBoard({ mode: b.dataset.mode, showAll: false }));
 }
 const stepPeriod = (d) => {
