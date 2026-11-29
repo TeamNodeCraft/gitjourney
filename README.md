@@ -96,6 +96,7 @@ history/  the history helper (native)
 www/      the site: index.html, tracker.js, playback.js, brand/ (the wordmark, light and dark)
 brand-source/   the traced wordmark; scripts/wordmark.py cleans its Journey into www/brand/ and
                 sets git in Baloo 2 ExtraBold (OFL; pass the font with --font)
+scripts/icon.py   cuts the cursive J out of the wordmark: the icon (www/brand/icon*.svg, icon-180.png)
 vendor/relax   relax, the developer JIT, as a git submodule (development only)
 scripts/relax.sh   builds relax from the submodule once and runs it on a gitjourney-* package
 .github/workflows/pages.yml   builds the site and publishes it to GitHub Pages
