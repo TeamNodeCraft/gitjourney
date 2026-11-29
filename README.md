@@ -7,17 +7,26 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
 
 ## What it shows
 
-- **History playback** (top): a Gource-style animation of the whole history (default branch),
-  with directories as a radial tree, files as dots coloured by extension, and authors beaming to
-  the files they touch. Simulated in `core/src/journeyview.rs` (plain Rust, tested) and drawn by `viz/`
-  with wgpu on WebGPU, or WebGL2 where the browser has no WebGPU. Each frame is one instanced
-  draw: thousands of files cost under a millisecond. The renderer (577 KB gzipped) loads only
-  when someone opens the playback. Scrub anywhere on the timeline strip under it.
+- **History playback** (top): an animation of the whole history (default branch), inspired by
+  Gource: directories as a tree, files as dots coloured by extension, and contributors beaming to
+  the files they touch. Simulated in `core/src/journeyview.rs` (plain Rust, tested) and drawn by
+  `viz/` with wgpu on WebGPU, or WebGL2 where the browser has no WebGPU. Each frame is one
+  instanced draw: thousands of files cost under a millisecond. The renderer (about 600 KB
+  gzipped) loads only when someone opens the playback.
+  - **Views:** 2D; 3D (the tree grows in depth; drag to turn, pinch to zoom); 4D (the 2D tree with
+    its recent past trailing into the distance, by feedback rendering on the GPU).
+  - **Timeline:** scrub anywhere; a range bar zooms the strip; play at the end replays from the
+    start. **Live** follows the repository in real time, new commits playing in as they arrive.
+  - **Commit log:** each commit (author, message, date and time) as the playhead passes it, in a
+    resizable panel; scrolling it rewinds the playback.
+  - **Record:** a video (MP4 or WebM) of the picture with the date, names and commit log as shown,
+    the gitJourney logo in the corner.
 - **Project timeline:** commits per day (7-day average) wherever GitHub's daily data covers the
   view (the last 12 months), else per week (4-week average); lines added and removed, releases,
   and the top authors' weekly lanes. Drag across it to zoom, double-click to zoom out.
 - **Leaderboard** by week, month or all time; click an author for their detail, or list a
-  period's commits.
+  period's commits. **Export** it as a plain-text activity report (issues, triage, merges and
+  commits, with top 10s), CSV, an image, or a retro arcade card.
 - **Lines of code by language** (Rust, C, C++, headers, JS, Python, …) on the overview: counted
   in the latest commit by the history helper (non-blank lines), or, without it, estimated from
   GitHub's bytes per language (marked ≈). The timeline adds a **lines-of-code band**: the running
