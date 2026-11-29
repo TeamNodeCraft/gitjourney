@@ -1,7 +1,8 @@
 // GitHub tracker: fetches a public repo's stats from the GitHub API, builds its timeline in wasm
 // (gitjourney_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
 
-import { initPlayback, resetPlayback, playbackTokenChanged } from './playback.js';
+import { initPlayback, resetPlayback, playbackTokenChanged, playLocal } from './playback.js';
+import { gitDirFromHandle, gitDirFromFiles, filesFromDrop, readHistory } from './localgit.js';
 import { exportReport, exportCsv, exportImage, exportArcade, shapeOf } from './board-export.js';
 
 const $ = (s) => document.querySelector(s);
@@ -294,6 +295,7 @@ async function track(input) {
     return;
   }
   loading = true;
+  document.body.classList.remove('local');
   $('#go').disabled = true;
   $('#repo').value = repo;
   $('#repo2').value = repo;
@@ -1681,6 +1683,77 @@ function leave() {
 // ------------------------------------------------------------ wiring
 
 $('#form').addEventListener('submit', (e) => { e.preventDefault(); track($('#repo').value); });
+
+// ------------------------------------------------------------ a local repository
+
+// On a desktop browser that can hand the page a folder: Open (next to Track), or a folder dropped
+// on the page. Its .git is read here (localgit.js), nothing goes anywhere, and the playback plays
+// it; the other panels come from GitHub, so they stay hidden.
+const canOpen = ('showDirectoryPicker' in window || 'webkitdirectory' in document.createElement('input')) && matchMedia('(pointer: fine)').matches;
+if (canOpen) {
+  $('#open').hidden = false;
+  $('#repo').placeholder = 'github.com/owner/repo, or open a folder';
+}
+
+async function openLocal(getDir) {
+  if (loading) return;
+  loading = true;
+  try {
+    setStatus('Opening the repository…');
+    const dir = await getDir();
+    if (!dir) { setStatus(''); return; }
+    const { commits } = await readHistory(dir, (t) => setStatus(t));
+    if (!commits.length) throw new Error('This repository has no commits on its current branch.');
+    setStatus(`${dir.name}: ${fmt.format(commits.length)} commits, read from this computer.`);
+    history.replaceState(null, '', location.pathname);
+    model = null;
+    document.body.classList.add('local', 'loaded');
+    $('#result').hidden = false;
+    playLocal(dir.name, commits);
+    $('#play-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (e) {
+    if (e?.name === 'AbortError') setStatus(''); // (the picker closed)
+    else setStatus(e?.message || String(e), true);
+  } finally {
+    loading = false;
+  }
+}
+
+$('#open').addEventListener('click', () => {
+  if ('showDirectoryPicker' in window) openLocal(async () => gitDirFromHandle(await window.showDirectoryPicker({ id: 'gitjourney-repo', mode: 'read' })));
+  else $('#open-input').click();
+});
+$('#open-input').addEventListener('change', (e) => {
+  const files = e.target.files;
+  if (files?.length) openLocal(async () => gitDirFromFiles(files));
+  e.target.value = '';
+});
+
+if (canOpen) {
+  let depth = 0;
+  const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes('Files');
+  addEventListener('dragenter', (e) => { if (hasFiles(e)) { depth++; document.body.classList.add('drop-over'); } });
+  addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; document.body.classList.remove('drop-over'); } });
+  addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+  addEventListener('drop', (e) => {
+    depth = 0;
+    document.body.classList.remove('drop-over');
+    const item = [...(e.dataTransfer?.items ?? [])].find((i) => i.kind === 'file');
+    if (!item) return;
+    e.preventDefault();
+    // (both asked for now: a drop's items are only readable during the event)
+    const handle = item.getAsFileSystemHandle?.();
+    const files = handle ? null : filesFromDrop(item);
+    openLocal(async () => {
+      if (handle) {
+        const h = await handle;
+        if (h?.kind !== 'directory') throw new Error('Drop a folder: the repository’s folder.');
+        return gitDirFromHandle(h);
+      }
+      return gitDirFromFiles(await files);
+    });
+  });
+}
 // the top bar: shown once the main repo box has scrolled away; its box and the main one stay in step
 $('#form2').addEventListener('submit', (e) => { e.preventDefault(); track($('#repo2').value); });
 $('#repo2').addEventListener('input', () => { $('#repo').value = $('#repo2').value; $('#go').disabled = loading || !wasm || !$('#repo').value.trim(); });

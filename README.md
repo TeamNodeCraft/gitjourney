@@ -28,6 +28,16 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
     resizable panel; scrolling it rewinds the playback.
   - **Record:** a video (MP4 or WebM) of the picture with the date, names and commit log as shown,
     the gitJourney logo in the corner.
+  - **A local repository** (desktop): **Open**, next to Track, or a folder dropped on the page.
+    `www/localgit.js` reads its `.git` in the browser (HEAD and its branch, then the commit and
+    tree objects, loose or packed, deltas resolved, inflated by the browser's own
+    DecompressionStream) and works out each commit's files against its first parent, only where
+    their trees differ. Nothing is uploaded and nothing is asked of GitHub; only git's own data
+    is read, never the project's files, so private repositories and history-only clones work
+    too (a shallow clone's cut commits count as roots, as in git). Checked against `git log
+    --no-merges --no-renames --name-status`: relax 5,188 commits identical, read in 4.3 s;
+    solidcraft 16,441 in 16 s; a full clone and a shallow one identical too. The other panels
+    come from GitHub, so a local repository shows the playback only.
 - **Project timeline:** commits per day (7-day average) wherever GitHub's daily data covers the
   view (the last 12 months), else per week (4-week average); lines added and removed, releases,
   and the top authors' weekly lanes. Drag across it to zoom, double-click to zoom out.

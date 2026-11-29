@@ -29,6 +29,7 @@ let viz = null; // the wasm-bindgen module
 let player = null;
 let creating = null;
 let repo = null;
+let local = null; // a local repository's history (localgit.js), when one is open: no GitHub at all
 let gen = 0; // bumped to drop a history (another repository, or a new load)
 let raf = 0, last = 0, visible = true;
 let frameMs = 0, spd = 1, autoSpeed = true;
@@ -127,6 +128,7 @@ export function resetPlayback(newRepo) {
   clearHistory();
   hideLoader(false);
   repo = newRepo;
+  local = null;
   $('#play-stage').hidden = true;
   $('#play-controls').hidden = true;
   $('#play-scrub-wrap').hidden = true;
@@ -136,9 +138,17 @@ export function resetPlayback(newRepo) {
   showCost();
 }
 
+/** A local repository's history (read on this computer): plays at once, nothing asked of GitHub. */
+export function playLocal(name, commits) {
+  resetPlayback(`${name} (local)`);
+  local = commits;
+  $('#play-cost').textContent = `${deps.fmt.format(commits.length)} commits, read from this computer: no requests to GitHub.`;
+  load();
+}
+
 function showCost() {
   const rate = deps.getRate();
-  let text = 'Starts with 3 requests. Then about 2 requests load each 200–300 commits with their files (GitHub’s compare: a few MB each), a little ahead of the playhead';
+  let text = 'The whole history downloads at once: about 2 requests per 300 commits with their files (GitHub’s compare: a few MB each), kept on this device for next time';
   if (rate) text += `. You have ${deps.fmt.format(rate.rem)} left this hour`;
   text += deps.hasToken() ? '.' : '. Add a token above for 5,000 an hour.';
   $('#play-cost').textContent = text;
@@ -792,6 +802,22 @@ async function load() {
   msg.textContent = '';
   player.reset();
   resize();
+  // a local repository: its whole history is here already
+  if (local) {
+    addPatched(local);
+    if (!plan.length) { stopWith(new Error('This repository has no commits on its current branch.')); return; }
+    mapped = true;
+    nextAsk = plan.length;
+    listing.nextPage = 0;
+    listing.total = plan.length;
+    range = { t0: plan[0].ts, t1: Math.max(plan[plan.length - 1].k, plan[0].ts + 60) };
+    applySpeed();
+    showDate(range.t0);
+    drawScrub();
+    tick();
+    flush();
+    return;
+  }
   showLoading('Finding the start of the history…');
 
   // the newest page (the head, and about how many commits there are), then the map
@@ -1164,7 +1190,7 @@ function tick() {
     const at = playheadTs();
     showDate(at);
     const stats =
-      `${deps.fmt.format(fed)} of ${deps.fmt.format(listing.total)} commits loaded (${deps.fmt.format(fromCache)} from this device) · ` +
+      `${deps.fmt.format(fed)} of ${deps.fmt.format(listing.total)} commits loaded (${local ? 'read from this computer' : `${deps.fmt.format(fromCache)} from this device`}) · ` +
       `${deps.fmt.format(player.live_files())} files · ${deps.fmt.format(player.instance_count())} shapes · ${frameMs.toFixed(1)} ms/frame`;
     if ($('#play-stats').textContent !== stats) $('#play-stats').textContent = stats;
     if (player.at_end() && fed >= listing.total && listing.nextPage < 1 && player.playing() && !scrub.down) {
@@ -1605,14 +1631,14 @@ const LIVE_HELP = 'Live: follow the repository in real time, new commits as they
 const LIVE_NEEDS = 'Live needs the whole history at hand: play or move to the end first so it loads.';
 /** Live works once the history is loaded to the end. */
 function liveReady() {
-  return !!(player && started && range) && fed >= listing.total && listing.nextPage < 1;
+  return !local && !!(player && started && range) && fed >= listing.total && listing.nextPage < 1;
 }
 /** The button greyed out, with the reason on hover, while live can't run. */
 function syncLiveButton() {
   const btn = $('#play-live');
   if (!btn) return;
   const ready = live || liveReady();
-  const title = live ? 'Live: following in real time (click to stop)' : ready ? LIVE_HELP : LIVE_NEEDS;
+  const title = live ? 'Live: following in real time (click to stop)' : ready ? LIVE_HELP : local ? 'Live follows repositories on GitHub (open the folder again for new commits)' : LIVE_NEEDS;
   if (btn.getAttribute('aria-disabled') !== String(!ready)) btn.setAttribute('aria-disabled', String(!ready));
   if (btn.title !== title) btn.title = title;
 }
@@ -1622,7 +1648,7 @@ function setLive(on) {
   const btn = $('#play-live');
   if (on) {
     if (!liveReady()) {
-      $('#play-msg').textContent = LIVE_NEEDS;
+      if (!local) $('#play-msg').textContent = LIVE_NEEDS;
       return;
     }
     $('#play-msg').textContent = '';
