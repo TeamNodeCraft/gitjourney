@@ -124,3 +124,10 @@ The source code is MIT licensed (`LICENSE`), © 2026 Alex Mitchell. The gitJourn
 (`www/brand/`, `brand-source/`) are not covered by that licence. The wordmark's "git" is set in
 Baloo 2 (SIL Open Font License). Whatever a visitor exports from the site is theirs to use; the
 repositories it shows belong to their owners, under their own licences.
+
+## Credit
+
+The history playback is inspired by [Gource](https://gource.io/), Andrew Caudwell's visualisation of
+a project's history. gitJourney's playback is its own code (Rust, wgpu), extending the idea with a
+3D view, a 4D view (the past trailing into the distance), live following, a commit log and video
+recording.
