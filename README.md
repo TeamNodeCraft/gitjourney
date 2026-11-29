@@ -4,8 +4,10 @@ Static web pages whose processing is Rust compiled to WebAssembly, run in the br
 
 - `www/index.html`: **GitHub tracker.** Enter a public repo, and the page fetches its stats from the
   GitHub API (3 requests, no sign-in), builds the timeline in wasm (`core/src/timeline.rs`) and
-  draws it: commits per week with a 4-week average, lines added and removed, releases, and the
-  top authors' activity lanes. Underneath, a leaderboard ranks authors by commits for a week, a
+  draws it: commits per day (with a 7-day average) wherever GitHub's daily data covers the view,
+  the last 12 months, else per week (4-week average); lines added and removed, releases, and the
+  top authors' activity lanes (weekly). Drag across the chart to zoom in (double-click or Reset to
+  zoom out); a click picks the week for the leaderboard. Underneath, a leaderboard ranks authors by commits for a week, a
   month or all time (ranked in wasm: `timeline::leaderboard`). Click the timeline to pick a week.
   Click an author for their detail (all-time weekly sparkline, streaks, best week, lines per
   commit: `timeline::author`), and list the actual commits of the period (1 request, on demand).

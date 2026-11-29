@@ -287,6 +287,7 @@ async function track(input) {
     board.month = Math.max(0, model.months.findIndex((m) => latest >= m.from && latest < m.to));
     board.showAll = false;
     leave();
+    zoom = null;
     resetPlayback(repo);
     showSummary();
     $('#result').hidden = false;
@@ -626,9 +627,11 @@ function processDaily(data) {
   const counts = Uint32Array.from(all.slice(0, Math.max(0, Math.min(all.length, today + 1))));
   const v = withU32(counts, (p, n) => wasm.days_summary(p, n));
   if (!v) return null;
+  // (the chart's 7-day average line, when it shows days)
+  const smooth = withU32(counts, (p, n) => wasm.rolling_mean(p, n, 7));
   const o = (x) => (x < 0 ? null : x);
   return {
-    startTs, counts, cells: all.length,
+    startTs, counts, cells: all.length, smooth,
     total: v[0], active: v[1], longest: v[2], longestEnd: o(v[3]), current: v[4], busiest: o(v[5]), max: v[6],
   };
 }
@@ -782,7 +785,7 @@ function renderPunch() {
 const EXTRAS = {
   daily: {
     path: (repo) => `/repos/${repo}/stats/commit_activity`, stats: true,
-    process: processDaily, render: () => renderCalendar(),
+    process: processDaily, render: () => { renderCalendar(); draw(); },
   },
   punch: {
     path: (repo) => `/repos/${repo}/stats/punch_card`, stats: true,
@@ -878,7 +881,7 @@ function setBoard(change) {
 function niceMax(v) {
   if (v <= 0) return 1;
   const p = 10 ** Math.floor(Math.log10(v));
-  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
+  for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p;
   return 10 * p;
 }
 
@@ -895,6 +898,100 @@ function withAlpha(color, a) {
   const n = parseInt(h.slice(0, 6), 16);
   if (Number.isNaN(n)) return color;
   return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+}
+
+/** The chart's view: the whole history, or the range dragged out (null). */
+let zoom = null;
+const DAY_S = 86400;
+
+/** the whole history's range: first week to the end of the last week (or today, for daily data) */
+function fullRange() {
+  const ws = model.weeksTs;
+  const t1 = ws.length ? ws[ws.length - 1] + WEEK_S : Date.now() / 1000;
+  return [ws.length ? ws[0] : t1 - WEEK_S, t1];
+}
+
+/** Time ticks for [t0, t1] over `width` px: hours, days, weeks, months or years, labelled.
+ * `utc`: days and hours by UTC (the daily bars are UTC days, as GitHub counts them); a day
+ * tick's label then sits under the middle of its day (`mid`). */
+function timeTicks(t0, t1, width, utc = false) {
+  const span = t1 - t0, H = 3600, D = DAY_S;
+  const steps = [6 * H, 12 * H, D, 2 * D, 7 * D, 14 * D, 30.44 * D, 91.3 * D, 182.6 * D, 365.25 * D, 2 * 365.25 * D, 5 * 365.25 * D];
+  const step = steps.find((st) => (st / span) * width >= 70) ?? steps[steps.length - 1];
+  const out = [];
+  const d0 = new Date(t0 * 1000);
+  let t;
+  if (utc && step < 28 * D) {
+    // (whole UTC days or hours: plain arithmetic on the epoch)
+    // (week steps start on Sundays, as GitHub's weeks do: day 0 of the epoch was a Thursday)
+    const off = step % (7 * D) === 0 ? 3 * D : 0;
+    for (let ts = Math.ceil((t0 - off) / step) * step + off; ts <= t1 && out.length < 500; ts += step) {
+      const d = new Date(ts * 1000);
+      const label = step < D
+        ? (d.getUTCHours() === 0 ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' }) : `${String(d.getUTCHours()).padStart(2, '0')}:00`)
+        : (d.getUTCDate() === 1 || out.length === 0 ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' }) : String(d.getUTCDate()));
+      out.push({ ts, label, mid: step === D ? ts + D / 2 : ts });
+    }
+    return out;
+  }
+  if (step < D) t = new Date(d0.getFullYear(), d0.getMonth(), d0.getDate(), Math.ceil(d0.getHours() / (step / H)) * (step / H));
+  else if (step < 28 * D) t = new Date(d0.getFullYear(), d0.getMonth(), d0.getDate() + 1);
+  else if (step < 365 * D) {
+    // (every n months, on months that divide the year evenly: quarters on Jan/Apr/Jul/Oct)
+    const n = Math.round(step / (30.44 * D));
+    t = new Date(d0.getFullYear(), Math.ceil((d0.getMonth() + 1) / n) * n, 1);
+  } else t = new Date(d0.getFullYear() + 1, 0, 1);
+  for (let guard = 0; t.getTime() / 1000 <= t1 && guard < 500; guard++) {
+    let label;
+    if (step < D) label = t.getHours() === 0 ? t.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : `${String(t.getHours()).padStart(2, '0')}:00`;
+    else if (step < 28 * D) label = t.getDate() === 1 || out.length === 0 ? t.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : String(t.getDate());
+    else if (step < 365 * D) label = t.getMonth() === 0 ? String(t.getFullYear()) : step > 60 * D ? t.toLocaleDateString(undefined, { month: 'short', year: 'numeric' }) : t.toLocaleDateString(undefined, { month: 'short' });
+    else label = String(t.getFullYear());
+    out.push({ ts: t.getTime() / 1000, label });
+    if (step < D) t = new Date(t.getTime() + step * 1000);
+    else if (step < 28 * D) t = new Date(t.getFullYear(), t.getMonth(), t.getDate() + Math.round(step / D));
+    else if (step < 365 * D) t = new Date(t.getFullYear(), t.getMonth() + Math.round(step / (30.44 * D)), 1);
+    else t = new Date(t.getFullYear() + Math.round(step / (365.25 * D)), 0, 1);
+  }
+  return out;
+}
+
+/** the week starting at or before `ts` (-1: before the first) */
+function weekIndexAt(ts) {
+  const ws = model.weeksTs;
+  let lo = 0, hi = ws.length - 1, ans = -1;
+  while (lo <= hi) { const mid = (lo + hi) >> 1; if (ws[mid] <= ts) { ans = mid; lo = mid + 1; } else hi = mid - 1; }
+  return ans;
+}
+
+/** Bars for the view: by day where the daily data (the last 52 weeks) covers most of it and there
+ * is room, else by week. Weeks before the daily data, in a daily view, are per-day averages
+ * (`avg`), drawn lighter. { daily, items: [{ ts, span, commits, smooth, avg? }] } */
+function seriesFor(v0, v1, plotW) {
+  const d = model.daily;
+  const days = (v1 - v0) / DAY_S;
+  const covered = d ? (v1 - Math.max(v0, d.startTs)) / (v1 - v0) : 0;
+  if (d && d.smooth && covered >= 0.5 && plotW / days >= 2) {
+    const items = [];
+    model.tl.weeks.forEach((w, i) => {
+      const ts = model.weeksTs[i];
+      if (ts >= d.startTs || ts + WEEK_S <= v0 || ts >= v1) return;
+      items.push({ ts, span: Math.min(WEEK_S, d.startTs - ts), commits: w.commits / 7, smooth: w.smooth / 7, avg: true, week: i });
+    });
+    for (let i = 0; i < d.counts.length; i++) {
+      const ts = d.startTs + i * DAY_S;
+      if (ts + DAY_S <= v0 || ts >= v1) continue;
+      items.push({ ts, span: DAY_S, commits: d.counts[i], smooth: d.smooth[i] });
+    }
+    return { daily: true, items };
+  }
+  const items = [];
+  model.tl.weeks.forEach((w, i) => {
+    const ts = model.weeksTs[i];
+    if (ts + WEEK_S <= v0 || ts >= v1) return;
+    items.push({ ts, span: WEEK_S, commits: w.commits, smooth: w.smooth, week: i });
+  });
+  return { daily: false, items };
 }
 
 function draw() {
@@ -918,23 +1015,34 @@ function draw() {
   canvas.style.height = cssH + 'px';
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cssW, cssH);
-  const W = Math.max(tl.weeks.length, 1);
   const plotW = cssW - L - R;
-  const step = plotW / W;
-  const x = (i) => L + i * step;
-  const bw = Math.max(1, step > 3 ? step - 1 : step);
+  const [f0, f1] = fullRange();
+  const [v0, v1] = zoom ? [zoom.t0, zoom.t1] : [f0, f1];
+  const xT = (ts) => L + ((ts - v0) / (v1 - v0)) * plotW;
+  /** a span's bar: x and width, a pixel apart when there is room */
+  const bar = (ts, span) => {
+    const a = xT(ts), b = xT(ts + span), w = b - a;
+    return [a, Math.max(1, w > 3 ? w - 1 : w)];
+  };
+  const series = seriesFor(v0, v1, plotW);
+  const unit = series.daily ? 'day' : 'week';
   ctx.font = '11px system-ui, sans-serif';
   ctx.textBaseline = 'middle';
+  // (the data is clipped to the plot; labels sit outside it)
+  const clipPlot = () => { ctx.save(); ctx.beginPath(); ctx.rect(L, 0, plotW, cssH); ctx.clip(); };
 
   // the leaderboard's period, shaded behind everything
+  clipPlot();
   if (board.mode !== 'all' && model.months) {
     const p = period();
+    const a = xT(weeksTs[p.from]), b = xT(weeksTs[p.to - 1] + WEEK_S);
     ctx.fillStyle = withAlpha(c.accent, 0.12);
-    ctx.fillRect(x(p.from), yCom, Math.max(x(p.to) - x(p.from), 2), yAx - yCom);
+    ctx.fillRect(a, yCom, Math.max(b - a, 2), yAx - yCom);
   }
+  ctx.restore();
 
-  // commits per week: grid, bars, 4-week average
-  const top = niceMax(tl.maxCommits);
+  // commits per day or week: grid, bars, average
+  const top = niceMax(series.items.reduce((m, it) => Math.max(m, it.commits), 0));
   const yC = (v) => yCom + H_COM - (v / top) * H_COM;
   ctx.strokeStyle = c.grid;
   ctx.fillStyle = c.muted;
@@ -949,49 +1057,60 @@ function draw() {
   ctx.translate(12, yCom + H_COM / 2);
   ctx.rotate(-Math.PI / 2);
   ctx.textAlign = 'center';
-  ctx.fillText('commits / week', 0, 0);
+  ctx.fillText(`commits / ${unit}`, 0, 0);
   ctx.restore();
 
-  ctx.fillStyle = withAlpha(c.accent, 0.45);
-  tl.weeks.forEach((w, i) => {
-    if (w.commits > 0) { const y = yC(w.commits); ctx.fillRect(x(i), y, bw, yCom + H_COM - y); }
-  });
+  clipPlot();
+  for (const it of series.items) {
+    if (!it.commits) continue;
+    ctx.fillStyle = withAlpha(c.accent, it.avg ? 0.2 : 0.45);
+    const [x, w] = bar(it.ts, it.span);
+    const y = yC(it.commits);
+    ctx.fillRect(x, y, w, yCom + H_COM - y);
+  }
   ctx.strokeStyle = c.accent;
   ctx.lineWidth = 1.5;
   ctx.lineJoin = 'round';
   ctx.beginPath();
-  tl.weeks.forEach((w, i) => { const px = x(i) + bw / 2, py = yC(w.smooth); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
+  series.items.forEach((it, i) => { const px = xT(it.ts + it.span / 2), py = yC(it.smooth); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
   ctx.stroke();
 
   // releases: a tick through the commit chart, a dot on top (stable brighter than pre-release)
   ctx.lineWidth = 1;
   for (const r of releases) {
-    const px = Math.round(x(r.week) + bw / 2) + 0.5;
+    if (r.ts < v0 || r.ts > v1) continue;
+    const px = Math.round(xT(r.ts)) + 0.5;
     ctx.strokeStyle = withAlpha(c.release, r.pre ? 0.25 : 0.55);
     ctx.beginPath(); ctx.moveTo(px, yCom); ctx.lineTo(px, yCom + H_COM); ctx.stroke();
     ctx.fillStyle = withAlpha(c.release, r.pre ? 0.5 : 1);
     ctx.beginPath(); ctx.arc(px, yCom + 2, 2.5, 0, Math.PI * 2); ctx.fill();
   }
+  ctx.restore();
 
-  // churn: lines added up, removed down, on a square-root scale (a few huge weeks would flatten the rest)
+  // churn (weekly: GitHub gives lines by week only): added up, removed down, square-root scale
   if (hasChurn) {
     const mid = yCh + H_CH / 2;
     const s = Math.sqrt(Math.max(tl.maxAdditions, tl.maxDeletions, 1));
     const h = (v) => (Math.sqrt(v) / s) * (H_CH / 2);
     ctx.strokeStyle = c.grid;
     ctx.beginPath(); ctx.moveTo(L, Math.round(mid) + 0.5); ctx.lineTo(cssW - R, Math.round(mid) + 0.5); ctx.stroke();
+    clipPlot();
     tl.weeks.forEach((w, i) => {
-      if (w.additions) { ctx.fillStyle = withAlpha(c.add, 0.75); const hh = h(w.additions); ctx.fillRect(x(i), mid - hh, bw, hh); }
-      if (w.deletions) { ctx.fillStyle = withAlpha(c.del, 0.75); const hh = h(w.deletions); ctx.fillRect(x(i), mid, bw, hh); }
+      const ts = weeksTs[i];
+      if (ts + WEEK_S <= v0 || ts >= v1) return;
+      const [x, bw] = bar(ts, WEEK_S);
+      if (w.additions) { ctx.fillStyle = withAlpha(c.add, 0.75); const hh = h(w.additions); ctx.fillRect(x, mid - hh, bw, hh); }
+      if (w.deletions) { ctx.fillStyle = withAlpha(c.del, 0.75); const hh = h(w.deletions); ctx.fillRect(x, mid, bw, hh); }
     });
+    ctx.restore();
     ctx.fillStyle = c.muted;
     ctx.textAlign = 'right';
     ctx.fillText('+' + compact.format(Math.max(tl.maxAdditions, tl.maxDeletions)), L - 6, yCh + 6);
     ctx.fillText('−' + compact.format(Math.max(tl.maxAdditions, tl.maxDeletions)), L - 6, yCh + H_CH - 6);
-    ctx.fillText('lines √', L - 6, mid);
+    ctx.fillText(series.daily ? 'lines/wk √' : 'lines √', L - 6, mid);
   }
 
-  // contributor lanes: one row per top author, each week shaded by their commits that week
+  // contributor lanes (weekly): one row per top author, each week shaded by their commits
   const W0 = packed.W;
   lanes.forEach((ct, li) => {
     const y = yLanes + li * LANE;
@@ -1004,44 +1123,39 @@ function draw() {
     let maxC = 1;
     const base = ct.index * W0 * 3;
     for (let i = 0; i < W0; i++) maxC = Math.max(maxC, packed.data[base + i * 3]);
+    clipPlot();
     for (let i = 0; i < W0; i++) {
       const v = packed.data[base + i * 3];
-      if (!v) continue;
+      const ts = weeksTs[i];
+      if (!v || ts + WEEK_S <= v0 || ts >= v1) continue;
+      const [x, bw] = bar(ts, WEEK_S);
       ctx.fillStyle = withAlpha(c.accent, 0.2 + 0.8 * Math.sqrt(v / maxC));
-      ctx.fillRect(x(i), y + 2, bw, LANE - 4);
+      ctx.fillRect(x, y + 2, bw, LANE - 4);
     }
+    ctx.restore();
   });
 
-  // time axis: years, or months for spans under two years
+  // the time axis
   ctx.fillStyle = c.muted;
   ctx.strokeStyle = c.line;
   ctx.textAlign = 'center';
   ctx.beginPath(); ctx.moveTo(L, yAx + 0.5); ctx.lineTo(cssW - R, yAx + 0.5); ctx.stroke();
-  if (weeksTs.length) {
-    const t0s = weeksTs[0], t1s = weeksTs[weeksTs.length - 1] + WEEK_S;
-    const xt = (ts) => L + ((ts - t0s) / WEEK_S) * step;
-    const d0 = new Date(t0s * 1000), years = (t1s - t0s) / (365.25 * 86400);
-    const monthly = years < 2;
-    const every = monthly ? (years < 1 ? 1 : 3) : Math.max(1, Math.ceil(years / (plotW / 60)));
-    let d = monthly ? new Date(d0.getFullYear(), d0.getMonth() + 1, 1) : new Date(d0.getFullYear() + 1, 0, 1);
-    let lastX = -1e9;
-    while (d.getTime() / 1000 < t1s) {
-      const px = xt(d.getTime() / 1000);
-      const show = monthly ? d.getMonth() % every === 0 : d.getFullYear() % every === 0;
-      if (show && px - lastX > 34 && px < cssW - R - 8) {
-        ctx.beginPath(); ctx.moveTo(Math.round(px) + 0.5, yAx); ctx.lineTo(Math.round(px) + 0.5, yAx + 4); ctx.stroke();
-        const label = monthly
-          ? (d.getMonth() === 0 ? String(d.getFullYear()) : d.toLocaleDateString(undefined, { month: 'short' }))
-          : String(d.getFullYear());
-        ctx.fillText(label, px, yAx + 14);
-        lastX = px;
-      }
-      d = monthly ? new Date(d.getFullYear(), d.getMonth() + 1, 1) : new Date(d.getFullYear() + 1, 0, 1);
-    }
+  let lastX = -1e9;
+  for (const tk of timeTicks(v0, v1, plotW, series.daily)) {
+    const px = xT(tk.ts), lx = xT(tk.mid ?? tk.ts);
+    if (lx < L + 4 || lx > cssW - R - 8 || lx - lastX < 30) continue;
+    if (px >= L) { ctx.beginPath(); ctx.moveTo(Math.round(px) + 0.5, yAx); ctx.lineTo(Math.round(px) + 0.5, yAx + 4); ctx.stroke(); }
+    ctx.fillText(tk.label, lx, yAx + 14);
+    lastX = lx;
   }
 
-  layout = { L, R, step, W: tl.weeks.length, yCom, yLanes, lanes, LANE, cssW, cssH, yAx };
+  layout = { L, R, plotW, v0, v1, series, yCom, H_COM, yLanes, lanes, LANE, cssW, cssH, yAx };
   $('#cursor').style.height = yAx + 'px';
+  const zoomed = !!zoom;
+  $('#zoom-reset').hidden = !zoomed;
+  $('#lg-bars').textContent = `commits / ${unit}`;
+  $('#lg-avg').textContent = series.daily ? '7-day average' : '4-week average';
+  $('#chart-res').textContent = `${series.daily ? 'Daily' : 'Weekly'} · ${zoomed ? 'double-click or Reset to zoom out' : 'drag across to zoom in'}`;
   model.timing.render = performance.now() - t0;
   showTiming();
 }
@@ -1070,32 +1184,48 @@ function hover(e) {
   if (!model || !layout) return;
   const rect = $('#canvas').getBoundingClientRect();
   const mx = e.clientX - rect.left, my = e.clientY - rect.top;
-  const { L, step, W, yLanes, lanes, LANE, cssW, yAx } = layout;
-  const i = Math.floor((mx - L) / step);
-  if (mx < L || i < 0 || i >= W || my > yAx) return leave();
-  const w = model.tl.weeks[i];
+  if (drag) return showDrag(mx);
+  const { L, plotW, v0, v1, series, yLanes, lanes, LANE, cssW, yAx } = layout;
+  if (mx < L || mx > L + plotW || my > yAx) return leave();
+  const ts = v0 + ((mx - L) / plotW) * (v1 - v0);
+  const wi = weekIndexAt(ts);
+  if (wi < 0) return leave();
+  const w = model.tl.weeks[wi];
+  // the bar under the pointer: a day or a week
+  const item = series.items.find((it) => ts >= it.ts && ts < it.ts + it.span);
   const cur = $('#cursor');
   cur.style.display = 'block';
-  cur.style.left = Math.round(L + (i + 0.5) * step) + 'px';
-  const rows = [
-    ['Commits', fmt.format(w.commits)],
-    ['4-week average', w.smooth.toFixed(1)],
-    ['Active authors', fmt.format(w.active)],
-  ];
-  if (model.hasChurn) rows.push(['Lines', `+${fmt.format(w.additions)} / −${fmt.format(w.deletions)}`]);
+  const centre = item ? item.ts + item.span / 2 : model.weeksTs[wi] + WEEK_S / 2;
+  cur.style.left = Math.round(L + ((centre - v0) / (v1 - v0)) * plotW) + 'px';
+  const rows = [];
+  let title;
+  if (series.daily && item && item.avg) {
+    title = `Week of ${dateStr(model.weeksTs[wi])}`;
+    rows.push(['Commits / day (week’s average)', item.commits.toFixed(1)], ['Commits (week)', fmt.format(w.commits)], ['Day by day', 'only for the last 12 months']);
+  } else if (series.daily && item) {
+    title = new Date(item.ts * 1000).toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
+    rows.push(['Commits', fmt.format(item.commits)], ['7-day average', item.smooth.toFixed(1)]);
+    rows.push([`Week of ${dateStr(model.weeksTs[wi])}`, `${fmt.format(w.commits)} commits`]);
+  } else {
+    title = `Week of ${dateStr(model.weeksTs[wi])}`;
+    rows.push(['Commits', fmt.format(w.commits)], ['4-week average', w.smooth.toFixed(1)]);
+  }
+  rows.push(['Active authors (week)', fmt.format(w.active)]);
+  if (model.hasChurn) rows.push(['Lines (week)', `+${fmt.format(w.additions)} / −${fmt.format(w.deletions)}`]);
   rows.push(['Total so far', fmt.format(w.cumulative)]);
   const li = Math.floor((my - yLanes) / LANE);
   let who = '';
   if (my >= yLanes && li >= 0 && li < lanes.length) {
     const ct = lanes[li];
-    const v = model.packed.data[(ct.index * model.packed.W + i) * 3];
-    who = `${model.contribs[ct.index].author?.login ?? 'unknown'}: ${fmt.format(v)} commit${v === 1 ? '' : 's'} this week, ${fmt.format(ct.commits)} in all`;
+    const v = model.packed.data[(ct.index * model.packed.W + wi) * 3];
+    who = `${model.contribs[ct.index].author?.login ?? 'unknown'}: ${fmt.format(v)} commit${v === 1 ? '' : 's'} that week, ${fmt.format(ct.commits)} in all`;
   }
-  const rel = model.releases.filter((r) => r.week === i);
+  const lo = item ? item.ts : model.weeksTs[wi], hi = lo + (item ? item.span : WEEK_S);
+  const rel = model.releases.filter((r) => r.ts >= lo && r.ts < hi);
   const tip = $('#tip');
   tip.innerHTML = '';
   const b = document.createElement('b');
-  b.textContent = `Week of ${dateStr(model.weeksTs[i])}`;
+  b.textContent = title;
   tip.append(b);
   for (const [k, v] of rows) {
     const d = document.createElement('div');
@@ -1120,6 +1250,46 @@ function hover(e) {
   tip.style.top = Math.max(0, Math.min(my - 20, layout.cssH - tip.offsetHeight)) + 'px';
 }
 
+// ------------------------------------------------------------ zoom: drag across the chart
+
+/** a drag in progress: where it started (px); a short one is a click (it picks the week) */
+let drag = null;
+
+function tsAtX(x) {
+  const { L, plotW, v0, v1 } = layout;
+  return v0 + (Math.min(Math.max(x - L, 0), plotW) / plotW) * (v1 - v0);
+}
+
+function showDrag(mx) {
+  const sel = $('#zoom-sel');
+  const { L, plotW, yAx } = layout;
+  const a = Math.min(Math.max(Math.min(drag.x, mx), L), L + plotW), b = Math.min(Math.max(Math.max(drag.x, mx), L), L + plotW);
+  drag.moved = drag.moved || Math.abs(mx - drag.x) > 6;
+  sel.hidden = !drag.moved;
+  sel.style.left = a + 'px';
+  sel.style.width = b - a + 'px';
+  sel.style.height = yAx + 'px';
+  $('#tip').style.display = 'none';
+}
+
+function setZoom(t0, t1) {
+  const [f0, f1] = fullRange();
+  t0 = Math.max(t0, f0);
+  t1 = Math.min(t1, f1);
+  // (at least two days on screen)
+  if (t1 - t0 < 2 * DAY_S) { const m = (t0 + t1) / 2; t0 = m - DAY_S; t1 = m + DAY_S; }
+  zoom = t0 <= f0 && t1 >= f1 ? null : { t0, t1 };
+  leave();
+  draw();
+}
+
+function pickWeekAt(x) {
+  const wi = weekIndexAt(tsAtX(x));
+  if (wi < 0) return;
+  const month = Math.max(0, model.months.findIndex((m) => wi >= m.from && wi < m.to));
+  setBoard({ mode: board.mode === 'all' ? 'week' : board.mode, week: wi, month, showAll: false });
+}
+
 function leave() {
   $('#cursor').style.display = 'none';
   $('#tip').style.display = 'none';
@@ -1132,15 +1302,28 @@ $('#repo').addEventListener('input', () => { $('#go').disabled = loading || !was
 for (const b of document.querySelectorAll('.examples button')) b.addEventListener('click', () => track(b.dataset.repo));
 $('#canvas').addEventListener('mousemove', hover);
 $('#canvas').addEventListener('mouseleave', leave);
-// a click on the timeline picks that week (or its month) for the leaderboard
-$('#canvas').addEventListener('click', (e) => {
-  if (!model || !layout) return;
-  const rect = $('#canvas').getBoundingClientRect();
-  const i = Math.floor((e.clientX - rect.left - layout.L) / layout.step);
-  if (i < 0 || i >= layout.W) return;
-  const month = Math.max(0, model.months.findIndex((m) => i >= m.from && i < m.to));
-  setBoard({ mode: board.mode === 'all' ? 'week' : board.mode, week: i, month, showAll: false });
+// on the timeline: a drag zooms into that range; a click picks the week (or its month) for the
+// leaderboard; a double-click zooms out
+$('#canvas').addEventListener('pointerdown', (e) => {
+  if (!model || !layout || e.button !== 0) return;
+  const x = e.clientX - $('#canvas').getBoundingClientRect().left;
+  if (x < layout.L || x > layout.L + layout.plotW) return;
+  $('#canvas').setPointerCapture(e.pointerId);
+  drag = { x, moved: false };
 });
+$('#canvas').addEventListener('pointermove', (e) => { if (drag) hover(e); });
+$('#canvas').addEventListener('pointerup', (e) => {
+  if (!drag) return;
+  const x = e.clientX - $('#canvas').getBoundingClientRect().left;
+  const d = drag;
+  drag = null;
+  $('#zoom-sel').hidden = true;
+  if (d.moved) setZoom(tsAtX(Math.min(d.x, x)), tsAtX(Math.max(d.x, x)));
+  else pickWeekAt(x);
+});
+$('#canvas').addEventListener('pointercancel', () => { drag = null; $('#zoom-sel').hidden = true; });
+$('#canvas').addEventListener('dblclick', () => { if (zoom) { zoom = null; leave(); draw(); } });
+$('#zoom-reset').addEventListener('click', () => { zoom = null; leave(); draw(); });
 for (const b of document.querySelectorAll('.seg button')) {
   b.addEventListener('click', () => setBoard({ mode: b.dataset.mode, showAll: false }));
 }

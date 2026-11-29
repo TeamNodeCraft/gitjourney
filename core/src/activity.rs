@@ -88,9 +88,32 @@ pub fn punch(cells: &[u32]) -> Option<Punch> {
     Some(p)
 }
 
+/// The trailing mean of `counts` over `window` entries (fewer at the start): the project
+/// timeline's average line, e.g. 7 days over daily counts.
+pub fn rolling_mean(counts: &[u32], window: usize) -> Vec<f32> {
+    let window = window.max(1);
+    let mut out = Vec::with_capacity(counts.len());
+    let mut sum = 0u64;
+    for (i, &c) in counts.iter().enumerate() {
+        sum += c as u64;
+        if i >= window {
+            sum -= counts[i - window] as u64;
+        }
+        out.push(sum as f32 / (i + 1).min(window) as f32);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_mean_is_trailing() {
+        assert_eq!(rolling_mean(&[7, 0, 0, 0, 0, 0, 0, 7], 7), [7.0, 3.5, 7.0 / 3.0, 1.75, 1.4, 7.0 / 6.0, 1.0, 1.0]);
+        assert_eq!(rolling_mean(&[2, 4], 0), [2.0, 4.0]);
+        assert!(rolling_mean(&[], 7).is_empty());
+    }
 
     #[test]
     fn days_streaks_and_busiest() {

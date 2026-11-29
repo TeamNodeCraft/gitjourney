@@ -134,6 +134,16 @@ pub unsafe extern "C" fn punch_summary(ptr: *const u32, len: usize) -> i32 {
     put_result(head.into_iter().chain(p.by_day.map(|v| v as f64)).chain(p.by_hour.map(|v| v as f64)))
 }
 
+/// The trailing mean of `len` counts over `window` entries: `len` f64s at result_ptr.
+///
+/// # Safety
+/// `ptr..ptr+len` must be a buffer from `alloc_u32`.
+#[no_mangle]
+pub unsafe extern "C" fn rolling_mean(ptr: *const u32, len: usize, window: usize) -> i32 {
+    let counts = if len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
+    put_result(webapp_core::activity::rolling_mean(counts, window).into_iter().map(|v| v as f64))
+}
+
 /// Contributor `index`'s detail over the stats the last timeline_build was given: 9 f64s at
 /// result_ptr (timeline::encode_author), or -1.
 #[no_mangle]

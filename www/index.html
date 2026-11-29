@@ -85,7 +85,9 @@
 
     #timing { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 10px; }
     #timing b { color: var(--fg); font-weight: 600; }
-    #chart canvas { cursor: pointer; }
+    #chart canvas { cursor: crosshair; touch-action: pan-y; }
+    #zoom-sel { position: absolute; top: 0; background: color-mix(in srgb, var(--accent) 16%, transparent); border-left: 1px solid var(--accent); border-right: 1px solid var(--accent); pointer-events: none; }
+    .chart-sub { display: flex; gap: 12px; align-items: baseline; margin: -4px 0 6px; }
 
     .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
     .seg button { font: inherit; font-size: 13px; padding: 4px 12px; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
@@ -278,13 +280,14 @@
       <div class="chart-head">
         <h3>Project timeline</h3>
         <div class="legend">
-          <span><i style="background:color-mix(in srgb, var(--accent) 45%, transparent)"></i>commits / week</span>
-          <span><i style="background:var(--accent);height:2px;vertical-align:3px"></i>4-week average</span>
+          <span><i style="background:color-mix(in srgb, var(--accent) 45%, transparent)"></i><span id="lg-bars">commits / week</span></span>
+          <span><i style="background:var(--accent);height:2px;vertical-align:3px"></i><span id="lg-avg">4-week average</span></span>
           <span id="lg-churn"><i style="background:var(--add)"></i>lines added <i style="background:var(--del);margin-left:6px"></i>removed</span>
           <span><i style="background:var(--release);width:2px"></i>release</span>
         </div>
       </div>
-      <div id="chart"><canvas id="canvas"></canvas><div id="cursor"></div><div id="tip"></div></div>
+      <div class="chart-sub"><span id="chart-res" class="muted small"></span><button type="button" id="zoom-reset" class="linkish small" hidden>Reset zoom</button></div>
+      <div id="chart"><canvas id="canvas"></canvas><div id="cursor"></div><div id="zoom-sel" hidden></div><div id="tip"></div></div>
       <div id="timing"></div>
     </div>
 
