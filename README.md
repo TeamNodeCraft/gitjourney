@@ -9,7 +9,7 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
 
 - **History playback** (top): a Gource-style animation of the whole history (default branch),
   with directories as a radial tree, files as dots coloured by extension, and authors beaming to
-  the files they touch. Simulated in `core/src/gource.rs` (plain Rust, tested) and drawn by `viz/`
+  the files they touch. Simulated in `core/src/journeyview.rs` (plain Rust, tested) and drawn by `viz/`
   with wgpu on WebGPU, or WebGL2 where the browser has no WebGPU. Each frame is one instanced
   draw: thousands of files cost under a millisecond. The renderer (577 KB gzipped) loads only
   when someone opens the playback. Scrub anywhere on the timeline strip under it.
@@ -75,7 +75,7 @@ and the page then falls back to the API.)
 ```
 core/     the processing and the playback simulation: plain Rust, no dependencies
 web/      the tracker's wasm: extern "C" exports over core (no wasm-bindgen)
-viz/      the playback's renderer: wgpu + wasm-bindgen over core::gource
+viz/      the playback's renderer: wgpu + wasm-bindgen over core::journeyview
 history/  the history helper (native)
 www/      the site: index.html, tracker.js, playback.js, brand/ (the wordmark, light and dark)
 brand-source/   the traced wordmark; scripts/wordmark.py cleans its Journey into www/brand/ and

@@ -1,5 +1,5 @@
 // History playback: a Gource-style animation of which files each commit touched, simulated in
-// Rust (core/src/gource.rs) and drawn with wgpu (viz/), both loaded only when someone opens it.
+// Rust (core/src/journeyview.rs) and drawn with wgpu (viz/), both loaded only when someone opens it.
 //
 // It covers the repository's whole history (its default branch), all loaded lazily:
 // - The commit list: GitHub's first answer says how many pages of 100 there are, and the oldest

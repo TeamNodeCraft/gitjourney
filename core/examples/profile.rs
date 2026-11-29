@@ -6,7 +6,7 @@
 //! Times loading the commits, jumps (seek), and frames while playing and paused (step and draw
 //! separately), in 2D and 3D.
 
-use gitjourney_core::gource::{Action, Sim};
+use gitjourney_core::journeyview::{Action, Sim};
 use std::time::Instant;
 
 fn ms(t: Instant) -> f64 {

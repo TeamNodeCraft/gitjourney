@@ -1,4 +1,4 @@
-//! The Gource-style playback's renderer: gitjourney_core::gource::Sim drawn with wgpu, on WebGPU where
+//! The Gource-inspired playback's renderer: gitjourney_core::journeyview::Sim drawn with wgpu, on WebGPU where
 //! the browser has it and WebGL2 elsewhere. Every frame is one instanced draw: each instance is a
 //! disc or a line (a quad shaped in the fragment shader, anti-aliased), so tens of thousands of
 //! files cost one buffer upload and one draw call.
@@ -8,7 +8,7 @@
 //! are drawn by the page on a 2D canvas above this one, at the positions `labels()` gives.
 
 use wasm_bindgen::prelude::*;
-use gitjourney_core::gource::{Action, Instance, Sim};
+use gitjourney_core::journeyview::{Action, Instance, Sim};
 
 const SHADER: &str = r#"
 struct U {
@@ -573,7 +573,7 @@ impl Player {
     }
     /// An author's colour in the picture, as CSS (`rgb(r g b)`).
     pub fn author_css(&self, name: &str) -> String {
-        let c = gitjourney_core::gource::author_colour(name);
+        let c = gitjourney_core::journeyview::author_colour(name);
         format!("rgb({} {} {})", (c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8)
     }
     pub fn author_name(&self, i: u32) -> String {

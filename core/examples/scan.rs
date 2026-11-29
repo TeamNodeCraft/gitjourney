@@ -3,7 +3,7 @@
 //!
 //!     cargo run --release -p gitjourney-core --example scan -- solidcraft.hist [3d]
 
-use gitjourney_core::gource::{Action, Sim};
+use gitjourney_core::journeyview::{Action, Sim};
 
 fn main() {
     let path = std::env::args().nth(1).expect("a history file");
