@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>gitStory</title>
+  <title>gitJourney</title>
   <meta name="description" content="A GitHub project's story: its timeline, leaderboard and a GPU-drawn history playback, processed in your browser.">
   <!-- the page talks to api.github.com only (a token goes nowhere else), loads avatars from GitHub, and runs its own wasm -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com http://127.0.0.1:8787; img-src 'self' data: https://avatars.githubusercontent.com; base-uri 'none'; form-action 'none'; object-src 'none'">
@@ -301,9 +301,9 @@
 <div id="topbar" class="topbar" inert>
   <div class="topbar-bg"></div>
   <div class="topbar-inner">
-    <a href="#" class="topbar-logo" id="topbar-logo" aria-label="gitStory: back to the top"><picture>
-      <source srcset="brand/gitstory-dark.svg" media="(prefers-color-scheme: dark)">
-      <img src="brand/gitstory.svg" alt="gitStory" width="1870" height="671">
+    <a href="#" class="topbar-logo" id="topbar-logo" aria-label="gitJourney: back to the top"><picture>
+      <source srcset="brand/gitjourney-dark.svg" media="(prefers-color-scheme: dark)">
+      <img src="brand/gitjourney.svg" alt="gitJourney" width="2012" height="619">
     </picture></a>
     <form class="repo compact" id="form2" autocomplete="off">
       <input id="repo2" type="text" spellcheck="false" placeholder="github.com/owner/repo" aria-label="GitHub project address">
@@ -313,19 +313,19 @@
 </div>
 <!-- always at the top right. (The links: change them here.) -->
 <div class="corner">
-  <a class="donate" href="https://github.com/sponsors/alexmitchellmus" target="_blank" rel="noopener" title="Support gitStory">
+  <a class="donate" href="https://github.com/sponsors/alexmitchellmus" target="_blank" rel="noopener" title="Support gitJourney">
     <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 14.25.345 6.7a4.2 4.2 0 0 1 0-6.04 4.36 4.36 0 0 1 6.12 0L8 2.17 9.535.66a4.36 4.36 0 0 1 6.12 0 4.2 4.2 0 0 1 0 6.04Z" transform="translate(0 .8) scale(1 .95)"/></svg>
     <span>Sponsor</span>
   </a>
-  <a class="gh" href="https://github.com/alexmitchellmus/gitstory" target="_blank" rel="noopener" aria-label="View gitStory on GitHub" title="View gitStory on GitHub">
+  <a class="gh" href="https://github.com/alexmitchellmus/gitstory" target="_blank" rel="noopener" aria-label="View gitJourney on GitHub" title="View gitJourney on GitHub">
     <svg width="20" height="20" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>
   </a>
 </div>
 <main>
   <header class="hero">
     <h1><picture>
-      <source srcset="brand/gitstory-dark.svg" media="(prefers-color-scheme: dark)">
-      <img src="brand/gitstory.svg" alt="gitStory" width="1870" height="671">
+      <source srcset="brand/gitjourney-dark.svg" media="(prefers-color-scheme: dark)">
+      <img src="brand/gitjourney.svg" alt="gitJourney" width="2012" height="619">
     </picture></h1>
     <form class="repo" id="form" autocomplete="off">
       <input id="repo" name="repo" type="text" spellcheck="false" placeholder="github.com/owner/repo" aria-label="GitHub project address" autofocus>
@@ -371,7 +371,7 @@
         <!-- the loader: until the first picture is drawn, then it fades out -->
         <div id="play-loader" class="play-loader" hidden role="status" aria-live="polite">
           <div class="pl-inner">
-            <img class="pl-mark" src="brand/gitstory-dark.svg" alt="gitStory" width="1870" height="671">
+            <img class="pl-mark" src="brand/gitjourney-dark.svg" alt="gitJourney" width="2012" height="619">
             <svg class="pl-graph" viewBox="0 0 160 34" aria-hidden="true">
               <path class="pl-line" d="M8 24 H152" />
               <path class="pl-branch" d="M44 24 C56 24 56 8 68 8 H104 C116 8 116 24 128 24" />
@@ -515,7 +515,7 @@
     </div>
   </section>
 
-  <footer>gitStory · data from the public GitHub API (or your local git, with the history helper), processed in this tab: Rust compiled to WebAssembly, the playback drawn with wgpu.</footer>
+  <footer>gitJourney · data from the public GitHub API (or your local git, with the history helper), processed in this tab: Rust compiled to WebAssembly, the playback drawn with wgpu.</footer>
 </main>
 <script type="module" src="header.js"></script>
 <script type="module" src="tracker.js"></script>

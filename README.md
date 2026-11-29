@@ -1,4 +1,4 @@
-# gitStory
+# gitJourney
 
 A GitHub project's story, in the browser: enter a public repository and see its timeline,
 leaderboard and day-to-day rhythm, and watch its history grow in a GPU-drawn playback. The
@@ -78,6 +78,7 @@ web/      the tracker's wasm: extern "C" exports over core (no wasm-bindgen)
 viz/      the playback's renderer: wgpu + wasm-bindgen over core::gource
 history/  the history helper (native)
 www/      the site: index.html, tracker.js, playback.js, brand/ (the wordmark, light and dark)
+brand-source/   the traced wordmark; scripts/wordmark.py cleans it into www/brand/
 vendor/relax   relax, the developer JIT, as a git submodule (development only)
 scripts/relax.sh   builds relax from the submodule once and runs it on a gitstory-* package
 .github/workflows/pages.yml   builds the site and publishes it to GitHub Pages

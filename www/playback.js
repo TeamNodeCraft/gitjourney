@@ -793,7 +793,7 @@ function drawLabels() {
 async function recover(why) {
   if (recovering || !player) return;
   recovering = true;
-  console.warn('gitStory: rebuilding the playback renderer:', why);
+  console.warn('gitJourney: rebuilding the playback renderer:', why);
   const at = started ? player.time() : null, wasPlaying = player.playing();
   try { player.free(); } catch {}
   player = null;
