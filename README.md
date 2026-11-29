@@ -64,22 +64,24 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   the history with nothing missed, even when it is merge-heavy or has several roots, where
   boundaries by date order alone would leave commits out.
 
-  The chunks load oldest first, a little ahead of the playhead. A chunk GitHub can't make in one
-  patch (422: a merge that brings in a long-lived or separate branch) splits at the merges on its
-  newer end's first-parent line: the main line up to the middle one, the branch it brought in
-  against the line it joined (or, sharing no history with it, mapped and loaded as a history of
-  its own), then on from the merge. Merges have no files of their own, as in git log.
+  The whole history downloads at once, 4 chunks at a time, each from as soon as the map finds
+  it; once the map reaches the oldest commit, the oldest chunks still waiting go first, so the
+  picture starts early, and chunks are fed to it strictly oldest first. What came is kept on the
+  device (IndexedDB): the map, and each range's commits (or how it split); a range ends at
+  commits, so what it holds never changes, and a later visit asks for the newest page (1
+  request) and only what is new. A chunk GitHub can't make in one patch (422) splits into exact parts, each a range from
+  a commit to one with it in its history, so no part takes in older history again: a side
+  branch becomes the range from where it forked; along the newer end's first-parent line, a few
+  probes find how far it still holds the older end; a merge splits at the parent that does. A
+  branch with no common ancestor (404) loads as a history of its own. Merges have no files of
+  their own, as in git log.
 
-  Requests for every commit (checked against each repository's own git history): makepad/relax
-  (5,188 commits) 43; bevyengine/bevy (12,625) 89; tangency-labs/solidcraft (16,441, two roots and
-  thousands of merges) ~150. The free 60 requests an hour cover small and medium projects; a
-  token covers the rest. The download is the patches' code as well: ~4.7 MB per 300 of relax's
-  commits, uncompressed.
-
-  Everything loaded is kept on the device (IndexedDB): the map, and each range's commits (or how
-  it was split). A range ends at commits, so what it holds never changes. A later visit asks for
-  the newest page (1 request), and if the head moved on, extends the map by the new range: relax
-  again with nothing new, 1 request; with 40 new commits, 2.
+  Brakes: each load has a budget of requests (about twice what its size should need), a part
+  GitHub still can't make is skipped with a note rather than asked for again, and splitting has
+  limits. Requests for every commit (checked against each repository's own git history, GitHub
+  simulated): makepad/relax (5,188 commits, one chunk GitHub can't make) 112;
+  bevyengine/bevy (12,625) 89; tangency-labs/solidcraft (16,441, two roots and thousands of
+  merges) 254. The download is the patches' code as well: ~4.7 MB per 300 of relax's commits.
 - **The overview's answers** (the repository, its stats, releases, languages, a period's commits)
   are kept on the device for an hour too, so a reload or another tab asks GitHub nothing.
 
