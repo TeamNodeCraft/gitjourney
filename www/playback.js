@@ -735,11 +735,7 @@ function tick() {
     frameMs = frameMs * 0.9 + (performance.now() - t0) * 0.1;
     if (loaderUp && started && player.instance_count() > 0) hideLoader();
     settlePending();
-    // playing past the window's edge moves the window along with it
-    if (view && player.playing() && !scrub.down && !rangeDrag) {
-      const now = player.time(), span = view.t1 - view.t0;
-      if (now > view.t1 || now < view.t0) setView(now - span * 0.1, now + span * 0.9);
-    }
+    // (the range bar's window stays where it was put: playing never moves it)
     drawLabels();
     drawScrub();
     showProgress();
