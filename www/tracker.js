@@ -2,6 +2,7 @@
 // (gitjourney_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
 
 import { initPlayback, resetPlayback, playbackTokenChanged, historyHelper } from './playback.js';
+import { exportText, exportCsv, exportImage, exportArcade } from './board-export.js';
 
 const $ = (s) => document.querySelector(s);
 const API = 'https://api.github.com';
@@ -380,6 +381,19 @@ function period() {
   return { from: 0, to: W, label, at: 0, count: 1 };
 }
 
+let lastBoard = null;
+
+// the leaderboard's export menu
+for (const b of document.querySelectorAll('#board-export button')) {
+  b.addEventListener('click', async () => {
+    $('#board-export').open = false;
+    if (!lastBoard?.rows.length) return;
+    const run = { text: exportText, csv: exportCsv, image: exportImage, arcade: exportArcade }[b.dataset.kind];
+    try { await run(lastBoard); } catch (e) { console.warn('gitJourney: export failed:', e); }
+  });
+}
+document.addEventListener('click', (e) => { const d = $('#board-export'); if (d?.open && !d.contains(e.target)) d.open = false; });
+
 function renderBoard() {
   if (!model) return;
   const p = period();
@@ -417,6 +431,15 @@ function renderBoard() {
     if (r.commits !== prev) { rank = i + 1; prev = r.commits; }
     r.rank = rank;
   });
+  // (what the export menu exports: this period, every author)
+  lastBoard = {
+    repo: model.repo, period: p.label, churn: model.authorChurn, periodWeeks,
+    rows: rows.map((r) => {
+      const a = model.contribs[r.index].author;
+      return { rank: r.rank, login: a?.login ?? 'unknown', avatar: a?.avatar_url ?? null, commits: r.commits,
+        share: total ? (r.commits / total) * 100 : 0, additions: r.additions, deletions: r.deletions, weeks: r.weeks };
+    }),
+  };
   for (const r of shown) {
     const author = model.contribs[r.index].author;
     const tr = document.createElement('tr');

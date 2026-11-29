@@ -88,6 +88,7 @@ export function initPlayback(d) {
   initView3d();
   initLog();
   initNames();
+  initFullscreen();
   syncToggle();
   $('#play-speed').addEventListener('change', applySpeed);
   new ResizeObserver(resize).observe($('#play-stage'));
@@ -904,6 +905,29 @@ function tick() {
 // Contributor names over the picture: shown unless the eye is turned off (remembered on this device).
 let showNames = true;
 try { showNames = localStorage.getItem('gitjourney-names') !== '0'; } catch {}
+/** Full screen: just the picture (date, eye, log and this button stay on it); Esc or the button
+ * comes back. Where the browser can't, the button isn't shown. */
+function initFullscreen() {
+  const b = $('#fs-toggle'), stage = $('#play-stage');
+  const can = !!(stage.requestFullscreen || stage.webkitRequestFullscreen);
+  b.hidden = !can;
+  if (!can) return;
+  const current = () => document.fullscreenElement ?? document.webkitFullscreenElement;
+  b.addEventListener('click', () => {
+    if (current()) (document.exitFullscreen ?? document.webkitExitFullscreen).call(document);
+    else (stage.requestFullscreen ?? stage.webkitRequestFullscreen).call(stage).catch?.(() => {});
+  });
+  const sync = () => {
+    const on = current() === stage;
+    b.setAttribute('aria-pressed', String(on));
+    b.setAttribute('aria-label', on ? 'Leave full screen' : 'Full screen');
+    b.title = on ? 'Leave full screen (Esc)' : 'Full screen';
+    tick();
+  };
+  document.addEventListener('fullscreenchange', sync);
+  document.addEventListener('webkitfullscreenchange', sync);
+}
+
 function initNames() {
   const b = $('#names-toggle');
   const show = () => {

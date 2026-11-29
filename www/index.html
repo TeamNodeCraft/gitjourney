@@ -95,6 +95,18 @@
     .chart-sub { display: flex; gap: 12px; align-items: baseline; margin: -4px 0 6px; }
 
     .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+    /* the leaderboard's export menu */
+    .export { position: relative; margin-left: auto; margin-right: 8px; }
+    .export summary { list-style: none; cursor: pointer; font-size: 13px; padding: 4px 12px; border: 1px solid var(--line); border-radius: 6px; color: var(--fg); }
+    .export summary::-webkit-details-marker { display: none; }
+    .export summary::after { content: ' ▾'; color: var(--muted); }
+    .export[open] summary { background: var(--grid); }
+    .export-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; min-width: 210px; padding: 4px; border: 1px solid var(--line); border-radius: 8px;
+      background: var(--bg); box-shadow: 0 8px 24px rgb(0 0 0 / .25); display: grid; }
+    .export-menu button { font: inherit; font-size: 13px; text-align: left; padding: 7px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer;
+      display: flex; justify-content: space-between; gap: 12px; }
+    .export-menu button:hover, .export-menu button:focus-visible { background: var(--grid); }
+    .export-menu small { color: var(--muted); }
     .seg button { font: inherit; font-size: 13px; padding: 4px 12px; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
     .seg button + button { border-left: 1px solid var(--line); }
     .seg button[aria-selected="true"] { background: var(--accent); color: #fff; }
@@ -214,6 +226,15 @@
     #play-panel #names-toggle { position: absolute; right: 108px; top: 10px; z-index: 2; width: 30px; height: 27px; padding: 0; display: grid; place-items: center;
       border: 1px solid rgb(255 255 255 / .12); border-radius: 8px; color: #e8eaf0;
       background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+    #play-panel #fs-toggle { position: absolute; right: 146px; top: 10px; z-index: 2; width: 30px; height: 27px; padding: 0; display: grid; place-items: center;
+      border: 1px solid rgb(255 255 255 / .12); border-radius: 8px; color: #e8eaf0;
+      background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+    #fs-toggle svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    #fs-toggle .fs-close, #fs-toggle[aria-pressed="true"] .fs-open { display: none; }
+    #fs-toggle[aria-pressed="true"] .fs-close { display: inline; }
+    /* full screen: just the picture, filling the screen */
+    #play-stage:fullscreen { height: 100vh; min-height: 0; border-radius: 0; margin: 0; }
+    #play-stage:-webkit-full-screen { height: 100vh; min-height: 0; border-radius: 0; margin: 0; }
     #names-toggle svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
     #names-toggle[aria-pressed="false"] { color: #9aa0b0; }
     #names-toggle[aria-pressed="true"] .slash { display: none; }
@@ -434,6 +455,7 @@
         <div id="play-date"></div>
         <div id="play-loading" hidden></div>
         <!-- the commit log: each commit as the playhead passes it, newest on top -->
+        <button type="button" id="fs-toggle" aria-pressed="false" aria-label="Full screen" title="Full screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="fs-open" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><path class="fs-close" d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>
         <button type="button" id="names-toggle" aria-pressed="false" aria-label="Show contributor names" title="Show contributor names"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="eye" d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12Z"/><circle class="eye" cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg></button>
         <button type="button" id="log-toggle" aria-expanded="false" aria-controls="play-log"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5 L7.5 5 L3 8.5 Z"/></svg>Commits</button>
         <div id="play-log" hidden><div class="log-scroll"><ol></ol></div></div>
@@ -541,6 +563,15 @@
     <div class="panel" id="board-panel">
       <div class="chart-head">
         <h3>Leaderboard</h3>
+        <details class="export" id="board-export">
+          <summary>Export</summary>
+          <div class="export-menu" role="menu">
+            <button type="button" role="menuitem" data-kind="text">Plain text <small>copied and saved</small></button>
+            <button type="button" role="menuitem" data-kind="csv">CSV <small>every author</small></button>
+            <button type="button" role="menuitem" data-kind="image">Image <small>top 10, PNG</small></button>
+            <button type="button" role="menuitem" data-kind="arcade">Arcade card <small>top 8, retro PNG</small></button>
+          </div>
+        </details>
         <div class="seg" id="board-period" role="tablist" aria-label="Leaderboard period">
           <button type="button" role="tab" data-mode="week">Week</button>
           <button type="button" role="tab" data-mode="month">Month</button>
