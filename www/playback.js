@@ -996,8 +996,9 @@ function stopRecording(now = false) {
   syncRecordButton();
 }
 
-// The outro: the last frame fades out (0.8 s), the end card fades in (0.6 s) and holds: the
-// gitJourney wordmark, the git-pipes throbber running as on the page, and a line of text.
+// The outro: the last frame fades out (0.8 s), the end card fades in (0.6 s) and holds:
+// "visualisation / made with" over the gitJourney wordmark, the git-pipes throbber running as on
+// the page, and the repository.
 const OUTRO = { fade: 0.8, cardIn: 0.6, total: 4.4 };
 const wordmark = new Image();
 wordmark.src = 'brand/gitjourney-dark.svg';
@@ -1024,17 +1025,22 @@ function outroFrame() {
   const a = Math.min(1, Math.max(0, (t - OUTRO.fade) / OUTRO.cardIn));
   if (a > 0) {
     g.globalAlpha = a;
-    // the wordmark, centred a little above the middle
+    // "visualisation / made with" over the wordmark, centred a little above the middle
     const ww = Math.min(W * 0.62, 560 * k), wh = ww * (619 / 2012);
-    const cy = H * 0.44;
-    if (wordmark.complete && wordmark.naturalWidth) g.drawImage(wordmark, (W - ww) / 2, cy - wh / 2, ww, wh);
-    // the throbber under it, timed from when the card appears
-    drawThrobber(g, W / 2, cy + wh / 2 + 34 * k, 180 * k, t - OUTRO.fade);
-    g.font = `500 ${14 * k}px system-ui, -apple-system, sans-serif`;
-    g.fillStyle = 'rgba(232,234,240,0.75)';
+    const cy = H * 0.46;
     g.textAlign = 'center';
+    g.textBaseline = 'alphabetic';
+    g.fillStyle = 'rgba(232,234,240,0.82)';
+    g.font = `500 ${17 * k}px system-ui, -apple-system, sans-serif`;
+    g.fillText('visualisation', W / 2, cy - wh / 2 - 34 * k);
+    g.fillText('made with', W / 2, cy - wh / 2 - 12 * k);
+    if (wordmark.complete && wordmark.naturalWidth) g.drawImage(wordmark, (W - ww) / 2, cy - wh / 2, ww, wh);
+    // the throbber under it, timed from when the card appears, and the repository
+    drawThrobber(g, W / 2, cy + wh / 2 + 34 * k, 180 * k, t - OUTRO.fade);
+    g.font = `500 ${13 * k}px system-ui, -apple-system, sans-serif`;
+    g.fillStyle = 'rgba(232,234,240,0.55)';
     g.textBaseline = 'top';
-    g.fillText(`${repo} · Made with gitJourney`, W / 2, cy + wh / 2 + 80 * k);
+    g.fillText(repo, W / 2, cy + wh / 2 + 78 * k);
   }
   g.restore();
   if (t >= OUTRO.total) { stopRecording(true); return; }
