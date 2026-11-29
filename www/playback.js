@@ -901,7 +901,9 @@ function showTip() {
     const more = countUpTo(ts) - fed;
     note = ` · ${scrub.down ? 'let go' : 'click'} to load ${listed ? `${deps.fmt.format(more)} more commit${more === 1 ? '' : 's'}` : 'the history'} up to here`;
   }
-  tip.querySelector('.muted').textContent = near ? `· ${near.author}${note}` : note;
+  const counted = near ? deps.lineCounts?.(near.sha) : null;
+  const lines = counted ? ` · +${deps.fmt.format(counted[0])} −${deps.fmt.format(counted[1])}` : '';
+  tip.querySelector('.muted').textContent = near ? `· ${near.author}${lines}${note}` : note;
   tip.querySelector('.msg').textContent = near ? near.msg : '';
   tip.hidden = false;
   const w = c.clientWidth, tw = tip.offsetWidth;

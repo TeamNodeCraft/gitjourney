@@ -238,6 +238,17 @@
       .pl-line, .pl-branch { stroke-dasharray: none; }
     }
 
+    .lines-box { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+    .lines-head { margin-bottom: 8px; font-size: 14px; }
+    .lines-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 10px 20px; }
+    .lines-opt { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+    .lines-opt button { font: inherit; font-size: 13px; padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer; }
+    .lines-opt button:hover:not(:disabled) { border-color: var(--accent); }
+    .lines-opt button:disabled { opacity: .5; cursor: default; }
+    .lines-progress { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+    .lines-bar { flex: 1; min-width: 160px; max-width: 420px; height: 6px; border-radius: 3px; background: var(--grid); overflow: hidden; }
+    .lines-bar span { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+
     footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 24px; }
     [hidden] { display: none !important; }
     @media (max-width: 560px) {
@@ -374,6 +385,23 @@
       <div class="chart-sub"><span id="chart-res" class="muted small"></span><button type="button" id="zoom-reset" class="linkish small" hidden>Reset zoom</button></div>
       <div id="chart"><canvas id="canvas"></canvas><div id="cursor"></div><div id="zoom-sel" hidden></div><div id="tip"></div></div>
       <div id="timing"></div>
+      <div id="lines-box" class="lines-box" hidden>
+        <div class="lines-head"><b>Lines added and removed per commit</b> <span id="lines-state" class="muted small"></span></div>
+        <div class="lines-options">
+          <div class="lines-opt">
+            <button type="button" id="lines-gql">Count with GitHub (GraphQL)</button>
+            <span class="muted small" id="lines-gql-note"></span>
+          </div>
+          <div class="lines-opt">
+            <button type="button" id="lines-local">Load repo locally (full clone)</button>
+            <span class="muted small" id="lines-local-note"></span>
+          </div>
+        </div>
+        <div class="lines-progress" id="lines-progress" hidden>
+          <div class="lines-bar"><span id="lines-bar"></span></div><span id="lines-status" class="small"></span>
+          <button type="button" id="lines-cancel" class="linkish small">Cancel</button>
+        </div>
+      </div>
     </div>
 
     <div class="panel" id="board-panel">

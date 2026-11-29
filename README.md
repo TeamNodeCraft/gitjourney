@@ -22,6 +22,15 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   in the latest commit by the history helper (non-blank lines), or, without it, estimated from
   GitHub's bytes per language (marked ≈). The timeline adds a **lines-of-code band**: the running
   total of lines added minus removed, week by week (from GitHub's stats, so its top authors).
+- **Lines added and removed per commit**, on request, two ways (GitHub's own stats give lines by
+  week for its top authors only, and none at all for repositories with 10,000+ commits):
+  - **Count with GitHub (GraphQL):** each commit's additions/deletions, 100 commits a request,
+    several date ranges at once. Fast; needs the visitor's token (about 1 request per 100 commits).
+  - **Load repo locally (full clone):** no tokens. The history helper downloads the whole
+    repository, runs `git log --numstat`, keeps only the counts and deletes the download
+    (makepad/relax: 560 MB downloaded, 15 s counting, 382 KB kept).
+  The counts fill the churn bars and the lines-of-code band for all authors, and show in the
+  playback strip's tooltips. They are kept (in the browser, or by the helper) for next time.
 - **Last 12 months by day** (streaks) and **when commits happen** (weekday × hour).
 
 ## Where the data comes from

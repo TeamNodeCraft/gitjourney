@@ -273,6 +273,8 @@ async function track(input) {
       repo, info: info.data, weeksTs, tl, packed, contribs, releases: rel,
       releasesCapped: Array.isArray(releases.data) && releases.data.length === 100,
       hasChurn: tl.maxAdditions + tl.maxDeletions > 0,
+      // (per-author lines come only from GitHub's stats; counted lines are per commit)
+      authorChurn: tl.maxAdditions + tl.maxDeletions > 0,
       timing: {
         fetch: tFetch, pack: tPack, wasm: tWasm, render: 0,
         requests: fetched.reduce((n, f) => n + f.requests, 0),
@@ -298,6 +300,9 @@ async function track(input) {
     // the detail panels load after the main view, each on its own
     model.extras = {};
     for (const name of Object.keys(EXTRAS)) fetchExtra(model, name);
+    // line counts per commit: a saved count shows at once; otherwise the two ways to count
+    restoreLines(model);
+    renderLinesBox();
     setStatus(contribs.length ? '' : 'No commit stats for this repo yet (empty, or GitHub has not computed them).');
   } catch (e) {
     setStatus(e.message || String(e), true);
@@ -398,7 +403,7 @@ function renderBoard() {
 
   const body = $('#board-body');
   body.innerHTML = '';
-  $('table.board').classList.toggle('no-churn', !model.hasChurn);
+  $('table.board').classList.toggle('no-churn', !model.authorChurn);
   if (!rows.length) {
     const tr = document.createElement('tr');
     tr.className = 'board-empty';
@@ -438,7 +443,7 @@ function renderBoard() {
     const share = (r.commits / total) * 100;
     td[3].querySelector('em').textContent = share < 0.1 ? '<0.1%' : `${share.toFixed(share < 10 ? 1 : 0)}%`;
     td[3].querySelector('em').style.fontStyle = 'normal';
-    if (model.hasChurn) {
+    if (model.authorChurn) {
       td[4].querySelector('.add').textContent = '+' + compact.format(r.additions);
       td[4].querySelector('.del').textContent = '−' + compact.format(r.deletions);
     }
@@ -479,8 +484,8 @@ function detailRow(index, p) {
   const span = first >= 0 ? Math.round(last - first + 1) : 0;
   const facts = [
     ['Commits', fmt.format(commitsN)],
-    model.hasChurn ? ['Lines', `+${compact.format(adds)} / −${compact.format(dels)}`] : null,
-    model.hasChurn && commitsN ? ['Lines per commit', fmt.format(Math.round((adds + dels) / commitsN))] : null,
+    model.authorChurn ? ['Lines', `+${compact.format(adds)} / −${compact.format(dels)}`] : null,
+    model.authorChurn && commitsN ? ['Lines per commit', fmt.format(Math.round((adds + dels) / commitsN))] : null,
     ['Active weeks', `${fmt.format(active)} of ${fmt.format(span)}`],
     ['Per active week', (commitsN / Math.max(active, 1)).toFixed(1)],
     ['Longest streak', `${fmt.format(streak)} week${streak === 1 ? '' : 's'}`],
@@ -908,6 +913,251 @@ function setBoard(change) {
   draw();
 }
 
+// ------------------------------------------------------------ line counts per commit
+
+// Lines added and removed per commit, two ways, the visitor's choice:
+// - GitHub GraphQL: each commit's additions/deletions, 100 commits a request, several date ranges
+//   at once. Fast, nothing downloaded but the numbers; needs the visitor's token.
+// - A local full clone, by the history helper: no API requests; it downloads the whole repository,
+//   runs git log --numstat, keeps only the numbers and deletes the download.
+// Either way the counts fill the churn bars and the lines-of-code band (all authors, any repository
+// size: GitHub's own stats stop at 10,000 commits) and the playback strip's tooltips.
+
+let linesJob = null; // the count running: { kind, abort }
+let helperUp = false;
+
+const linesDbOpen = (() => {
+  let p = null;
+  return () => (p ??= new Promise((resolve) => {
+    try {
+      const r = indexedDB.open('gitstory-lines', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('counts');
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = r.onblocked = () => resolve(null);
+    } catch { resolve(null); }
+  }));
+})();
+async function linesCache(repo, value) {
+  const d = await linesDbOpen();
+  if (!d) return undefined;
+  return new Promise((resolve) => {
+    try {
+      const st = d.transaction('counts', value === undefined ? 'readonly' : 'readwrite').objectStore('counts');
+      const q = value === undefined ? st.get(repo.toLowerCase()) : st.put(value, repo.toLowerCase());
+      q.onsuccess = () => resolve(q.result);
+      q.onerror = () => resolve(undefined);
+    } catch { resolve(undefined); }
+  });
+}
+
+/** The helper's saved counts: "#gitstory-lines 1 <head> <at>", then sha, time, added, removed, files. */
+function parseLocalLines(text) {
+  const lines = text.split('\n');
+  const head = lines[0].split(' ');
+  const commits = [];
+  for (const l of lines.slice(1)) {
+    const [sha, ts, a, d] = l.split('\t');
+    if (sha && ts) commits.push({ sha, ts: +ts, a: +a || 0, d: +d || 0 });
+  }
+  return { head: head[2] ?? '', at: +(head[3] ?? 0), commits };
+}
+
+/** Puts counts into the chart: weekly added/removed and the running lines of code, all authors. */
+function applyLines(m, result, source) {
+  if (m !== model || !result?.commits?.length) return;
+  m.lines = { ...result, source, map: new Map(result.commits.map((c) => [c.sha, [c.a, c.d]])) };
+  const W = m.weeksTs.length;
+  const adds = new Float64Array(W), dels = new Float64Array(W);
+  for (const c of result.commits) {
+    const i = Math.min(Math.max(weekIndexAt(c.ts), 0), W - 1);
+    adds[i] += c.a;
+    dels[i] += c.d;
+  }
+  let net = 0;
+  m.tl.weeks.forEach((w, i) => {
+    w.additions = adds[i];
+    w.deletions = dels[i];
+    net += adds[i] - dels[i];
+    w.netLines = net;
+  });
+  m.tl.maxAdditions = Math.max(0, ...adds);
+  m.tl.maxDeletions = Math.max(0, ...dels);
+  m.hasChurn = true;
+  $('#lg-churn').hidden = false;
+  renderLinesBox();
+  draw();
+}
+
+/** A saved count, from this browser (GraphQL) or the helper (local), whichever is newer. */
+async function restoreLines(m) {
+  const repo = m.repo;
+  const [cached, local] = await Promise.all([
+    linesCache(repo),
+    (async () => {
+      const base = await historyHelper();
+      helperUp = !!base;
+      if (m === model) renderLinesBox();
+      if (!base) return null;
+      try {
+        const r = await fetch(`${base}/lines?repo=${encodeURIComponent(repo)}`, { cache: 'no-store' });
+        return r.ok ? parseLocalLines(await r.text()) : null;
+      } catch { return null; }
+    })(),
+  ]);
+  if (m !== model || m.lines) return;
+  const best = [cached && { ...cached, kind: 'graphql' }, local && { ...local, kind: 'local' }].filter(Boolean).sort((a, b) => b.at - a.at)[0];
+  if (best) applyLines(m, best, best.kind);
+}
+
+function renderLinesBox() {
+  const box = $('#lines-box');
+  if (!model) { box.hidden = true; return; }
+  box.hidden = false;
+  const running = !!linesJob;
+  const est = Math.max(1, Math.ceil(model.tl.total / 100));
+  const sizeKb = model.info?.size ?? 0;
+  const size = sizeKb > 1024 ? `about ${fmt.format(Math.round(sizeKb / 1024))} MB` : sizeKb ? `about ${fmt.format(sizeKb)} KB` : 'the whole repository';
+  const l = model.lines;
+  $('#lines-state').textContent = l
+    ? `· ${l.source === 'graphql' ? 'counted with GitHub GraphQL' : 'counted locally'}${l.at ? ` on ${new Date(l.at * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : ''}, ${fmt.format(l.commits.length)} commits`
+    : model.authorChurn ? '· GitHub’s stats give these by week for its top authors; count every commit for all of them' : '· GitHub gives none for this repository (10,000+ commits)';
+  const g = $('#lines-gql'), lo = $('#lines-local');
+  g.textContent = `${l ? 'Recount' : 'Count'} with GitHub (GraphQL)`;
+  lo.textContent = `${l ? 'Recount: load' : 'Load'} repo locally (full clone)`;
+  g.disabled = running || !token;
+  lo.disabled = running || !helperUp;
+  $('#lines-gql-note').textContent = token
+    ? `Fast: GitHub sends only the numbers, 100 commits a request (about ${fmt.format(est)} requests of your token’s 5,000 an hour).`
+    : 'Needs your GitHub token (add one above). About 1 request per 100 commits.';
+  $('#lines-local-note').textContent = helperUp
+    ? `No tokens. Local only: the history helper downloads ${size} to this computer, counts, keeps just the numbers and deletes the download.`
+    : 'No tokens, but needs the history helper running on this computer (see the README): it downloads the whole repository, counts, and deletes it.';
+}
+
+function linesProgress(frac, text) {
+  const p = $('#lines-progress');
+  p.hidden = frac == null;
+  if (frac == null) return;
+  $('#lines-bar').style.width = `${Math.round(Math.min(Math.max(frac, 0), 1) * 100)}%`;
+  $('#lines-status').textContent = text;
+}
+
+const HISTORY_Q = `query($owner:String!,$name:String!,$cursor:String,$since:GitTimestamp,$until:GitTimestamp){
+  repository(owner:$owner,name:$name){defaultBranchRef{target{... on Commit{
+    history(first:100,after:$cursor,since:$since,until:$until){
+      totalCount pageInfo{hasNextPage endCursor} nodes{oid authoredDate additions deletions}}}}}}}`;
+
+async function graphql(variables, signal) {
+  const r = await fetch(API + '/graphql', { method: 'POST', headers: { ...apiHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ query: HISTORY_Q, variables }), signal });
+  if (r.status === 401) throw new Error('GitHub rejected the token.');
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.message || `GitHub GraphQL answered ${r.status}`);
+  if (j.errors && !j.data?.repository) throw new Error(j.errors[0]?.message || 'GraphQL error');
+  return j.data?.repository?.defaultBranchRef?.target?.history;
+}
+
+/** Date ranges of about `per` commits each, from the weekly counts (so they can load at once). */
+function windowsOf(m, per = 700) {
+  const cuts = [];
+  let acc = 0;
+  m.tl.weeks.forEach((w, i) => {
+    acc += w.commits;
+    if (acc >= per && i + 1 < m.weeksTs.length) { cuts.push(m.weeksTs[i + 1]); acc = 0; }
+  });
+  const iso = (ts) => new Date(ts * 1000).toISOString();
+  const out = [];
+  let since = null;
+  for (const c of cuts) { out.push({ since, until: iso(c - 1) }); since = iso(c); }
+  out.push({ since, until: null });
+  return out;
+}
+
+async function countWithGraphql() {
+  const m = model;
+  const [owner, name] = m.repo.split('/');
+  const ctl = new AbortController();
+  linesJob = { kind: 'graphql', abort: () => ctl.abort() };
+  renderLinesBox();
+  const windows = windowsOf(m);
+  const totals = new Array(windows.length).fill(null);
+  const commits = new Map();
+  let requests = 0;
+  const show = () => {
+    const known = totals.every((t) => t != null) ? totals.reduce((s, t) => s + t, 0) : Math.max(m.tl.total, commits.size);
+    linesProgress(commits.size / Math.max(known, 1), `${fmt.format(commits.size)} of ${fmt.format(known)} commits · ${fmt.format(requests)} requests`);
+  };
+  show();
+  try {
+    let next = 0;
+    const worker = async () => {
+      while (next < windows.length) {
+        const wi = next++;
+        let cursor = null;
+        do {
+          const h = await graphql({ owner, name, cursor, since: windows[wi].since, until: windows[wi].until }, ctl.signal);
+          requests++;
+          if (!h) throw new Error('No history: the repository or its default branch was not found.');
+          totals[wi] = h.totalCount;
+          for (const n of h.nodes) commits.set(n.oid, { sha: n.oid, ts: Date.parse(n.authoredDate) / 1000, a: n.additions ?? 0, d: n.deletions ?? 0 });
+          cursor = h.pageInfo.hasNextPage ? h.pageInfo.endCursor : null;
+          if (m !== model) return;
+          show();
+        } while (cursor);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(6, windows.length) }, worker));
+    if (m !== model) return;
+    const result = { head: '', at: Math.floor(Date.now() / 1000), commits: [...commits.values()].sort((a, b) => a.ts - b.ts) };
+    linesCache(m.repo, result);
+    linesJob = null;
+    linesProgress(null);
+    applyLines(m, result, 'graphql');
+    showTiming();
+  } catch (e) {
+    linesJob = null;
+    if (m === model) {
+      linesProgress(1, ctl.signal.aborted ? 'Cancelled.' : `Stopped: ${e.message || e}`);
+      renderLinesBox();
+    }
+  }
+}
+
+async function countLocally() {
+  const m = model;
+  const base = await historyHelper();
+  if (!base) { helperUp = false; renderLinesBox(); return; }
+  let stop = false;
+  linesJob = { kind: 'local', abort: () => { stop = true; } };
+  renderLinesBox();
+  const q = `repo=${encodeURIComponent(m.repo)}`;
+  linesProgress(0, 'Starting the full clone…');
+  try {
+    await fetch(`${base}/lines/start?${q}`, { cache: 'no-store' });
+    for (;;) {
+      await sleep(1000);
+      if (stop || m !== model) throw new Error('cancelled');
+      const st = await (await fetch(`${base}/lines/status?${q}`, { cache: 'no-store' })).json();
+      if (st.state === 'error') throw new Error(st.detail || 'the helper failed');
+      if (st.state === 'done') break;
+      // (downloading is most of the time; counting the rest)
+      const frac = st.state === 'counting' ? 0.85 + 0.15 * (st.percent / 100) : 0.85 * (st.percent / 100);
+      linesProgress(frac, `${st.state === 'counting' ? 'Counting' : 'Downloading'}: ${st.detail}`);
+    }
+    const r = await fetch(`${base}/lines?${q}`, { cache: 'no-store' });
+    if (!r.ok) throw new Error('the helper has no counts');
+    linesJob = null;
+    linesProgress(null);
+    applyLines(m, parseLocalLines(await r.text()), 'local');
+    showTiming();
+  } catch (e) {
+    linesJob = null;
+    if (m === model) {
+      linesProgress(1, stop ? 'Stopped watching: the helper finishes the count by itself and the result shows next time.' : `Stopped: ${e.message || e}`);
+      renderLinesBox();
+    }
+  }
+}
+
 // ------------------------------------------------------------ drawing
 
 function niceMax(v) {
@@ -1257,7 +1507,8 @@ function showTiming() {
   if (t.detail != null) parts.splice(3, 0, `days + hours <b>${f(t.detail)}</b>`);
   if (rate) parts.push(`API ${rate.rem}/${rate.limit} left this hour`);
   let note = '';
-  if (!model.hasChurn && model.tl.total > 0) note = '<br>No line counts: GitHub omits them for repositories with 10,000 or more commits.';
+  if (model.lines) note = `<br>Lines added and removed: ${model.lines.source === 'graphql' ? 'counted with GitHub GraphQL' : 'counted locally from a full clone'}, ${fmt.format(model.lines.commits.length)} commits (all authors).`;
+  else if (!model.hasChurn && model.tl.total > 0) note = '<br>No line counts: GitHub omits them for repositories with 10,000 or more commits. Count them below.';
   $('#timing').innerHTML = parts.join(' · ') + note;
 }
 
@@ -1435,6 +1686,9 @@ const stepPeriod = (d) => {
 $('#prev').addEventListener('click', () => stepPeriod(-1));
 $('#next').addEventListener('click', () => stepPeriod(1));
 $('#load-commits').addEventListener('click', () => loadCommits(null));
+$('#lines-gql').addEventListener('click', () => { if (!linesJob && model) countWithGraphql(); });
+$('#lines-local').addEventListener('click', () => { if (!linesJob && model) countLocally(); });
+$('#lines-cancel').addEventListener('click', () => linesJob?.abort());
 $('#token-toggle').addEventListener('click', () => {
   const panel = $('#token-panel');
   panel.hidden = !panel.hidden;
@@ -1458,6 +1712,8 @@ initPlayback({
   // (the tracker's weekly commit counts: the playback's density bars over all time, free)
   weekly: () => (model ? { weeksTs: model.weeksTs, commits: model.tl.weeks.map((w) => w.commits) } : null),
   daily: () => (model && model.daily ? { startTs: model.daily.startTs, counts: model.daily.counts } : null),
+  // (a commit's counted lines, for the strip's tooltip)
+  lineCounts: (sha) => model?.lines?.map.get(sha) ?? null,
 });
 $('#token-remember').addEventListener('change', (e) => { if (token) storeToken(token, e.target.checked); });
 showTokenState();

@@ -12,6 +12,13 @@
 //! - `GET /loc?repo=owner/name`: lines of code by language in the latest commit, as JSON
 //!   (`{"commit":…,"languages":[{"language":"Rust","files":…,"lines":…,"blank":…}…]}`), counted
 //!   from a depth-1 snapshot clone (this one with file contents), cached per commit.
+//! - Line counts per commit, on request only (they need every file's contents, so a full clone):
+//!   `GET /lines/start?repo=` starts a job that makes a temporary full clone, runs
+//!   `git log --numstat` once, keeps only the counts and deletes the clone;
+//!   `GET /lines/status?repo=` reports it (`{"state":"cloning|counting|done|error|idle",
+//!   "percent":…,"detail":…}`); `GET /lines?repo=` serves the saved counts (404 until counted):
+//!   `#gitstory-lines 1 <head> <counted-at>`, then `sha<TAB>time<TAB>added<TAB>removed<TAB>files`
+//!   per commit, oldest first.
 //! - `GET /health`: `gitstory-history 1`, for the page to find the helper.
 //!
 //! It listens on 127.0.0.1 only (HISTORY_ADDR to change it) and keeps its clones in
@@ -223,6 +230,200 @@ fn history(repo: &str) -> Result<Vec<u8>, String> {
     run(c)
 }
 
+// ------------------------------------------------------------ line counts (on request)
+
+#[derive(Clone, Default)]
+struct Job {
+    state: &'static str,
+    percent: u32,
+    detail: String,
+}
+
+fn jobs() -> &'static Mutex<HashMap<String, Job>> {
+    static JOBS: OnceLock<Mutex<HashMap<String, Job>>> = OnceLock::new();
+    JOBS.get_or_init(Default::default)
+}
+
+fn set_job(repo: &str, state: &'static str, percent: u32, detail: impl Into<String>) {
+    let mut j = jobs().lock().unwrap_or_else(|e| e.into_inner());
+    j.insert(repo.to_ascii_lowercase(), Job { state, percent, detail: detail.into() });
+}
+
+fn job_of(repo: &str) -> Job {
+    let j = jobs().lock().unwrap_or_else(|e| e.into_inner());
+    j.get(&repo.to_ascii_lowercase()).cloned().unwrap_or(Job { state: if lines_file(repo).exists() { "done" } else { "idle" }, ..Default::default() })
+}
+
+fn lines_file(repo: &str) -> PathBuf {
+    cache_dir().join(repo.replace('/', "__").to_ascii_lowercase() + ".lines.txt")
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push(' '),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// Starts the count in the background, unless one runs already.
+fn start_lines(repo: &str) {
+    {
+        let mut j = jobs().lock().unwrap_or_else(|e| e.into_inner());
+        let key = repo.to_ascii_lowercase();
+        if j.get(&key).is_some_and(|j| j.state == "cloning" || j.state == "counting") {
+            return;
+        }
+        j.insert(key, Job { state: "cloning", percent: 0, detail: "starting".into() });
+    }
+    let repo = repo.to_string();
+    std::thread::spawn(move || {
+        if let Err(e) = count_lines(&repo) {
+            eprintln!("history: {repo} (lines): {e}");
+            set_job(&repo, "error", 0, e);
+        }
+    });
+}
+
+/// The temporary full clone, `git log --numstat`, the counts saved, the clone deleted.
+fn count_lines(repo: &str) -> Result<(), String> {
+    let name = repo.replace('/', "__").to_ascii_lowercase();
+    let tmp = cache_dir().join(format!("{name}.full-tmp"));
+    std::fs::create_dir_all(cache_dir()).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    // (whatever happens below, the clone goes)
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _gone = Gone(tmp.clone());
+
+    let t = Instant::now();
+    let mut c = git(None);
+    c.args(["clone", "--bare", "--progress"]).arg(format!("https://github.com/{repo}.git")).arg(&tmp);
+    c.stderr(std::process::Stdio::piped()).stdout(std::process::Stdio::null());
+    let mut child = c.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    let mut err = child.stderr.take().ok_or("no stderr")?;
+    // git's progress: "Receiving objects:  45% (1234/2741), 120.50 MiB | 5.00 MiB/s", by \r
+    let mut buf = [0u8; 4096];
+    let mut line = Vec::new();
+    let mut last_error = String::new();
+    loop {
+        let n = err.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if b == b'\r' || b == b'\n' {
+                let l = String::from_utf8_lossy(&line).trim().to_string();
+                line.clear();
+                if l.is_empty() {
+                    continue;
+                }
+                let pct = l.split('%').next().and_then(|p| p.rsplit(' ').next()).and_then(|p| p.trim().parse::<u32>().ok());
+                if let Some(rest) = l.strip_prefix("Receiving objects:") {
+                    set_job(repo, "cloning", pct.unwrap_or(0), format!("downloading{}", rest.split(',').nth(1).map(|s| format!(": {}", s.trim())).unwrap_or_default()));
+                } else if l.starts_with("Resolving deltas:") {
+                    set_job(repo, "cloning", pct.unwrap_or(100), "unpacking");
+                } else if l.starts_with("fatal:") || l.starts_with("error:") {
+                    last_error = l;
+                }
+            } else {
+                line.push(b);
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(if last_error.contains("not found") || last_error.contains("could not read Username") { "not found (or private)".into() } else { last_error });
+    }
+    let cloned = t.elapsed();
+    let size = dir_size(&tmp);
+
+    set_job(repo, "counting", 0, "counting lines");
+    let head = String::from_utf8_lossy(&run({
+        let mut c = git(Some(&tmp));
+        c.args(["rev-parse", "HEAD"]);
+        c
+    })?)
+    .trim()
+    .to_string();
+    let total: u64 = String::from_utf8_lossy(&run({
+        let mut c = git(Some(&tmp));
+        c.args(["rev-list", "--count", "HEAD"]);
+        c
+    })?)
+    .trim()
+    .parse()
+    .unwrap_or(0);
+    let mut c = git(Some(&tmp));
+    c.args(["log", "--reverse", "-M", "--numstat", "--format=C%x09%H%x09%at", "HEAD"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let mut child = c.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    let out = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    let mut result = String::new();
+    let counted_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    result.push_str(&format!("#gitstory-lines 1 {head} {counted_at}\n"));
+    let (mut cur, mut adds, mut dels, mut files, mut n) = (String::new(), 0u64, 0u64, 0u64, 0u64);
+    let flush = |result: &mut String, cur: &str, adds: u64, dels: u64, files: u64| {
+        if !cur.is_empty() {
+            result.push_str(&format!("{cur}\t{adds}\t{dels}\t{files}\n"));
+        }
+    };
+    for l in out.lines() {
+        let l = l.map_err(|e| e.to_string())?;
+        if let Some(rest) = l.strip_prefix("C\t") {
+            flush(&mut result, &cur, adds, dels, files);
+            cur = rest.to_string();
+            (adds, dels, files) = (0, 0, 0);
+            n += 1;
+            if n % 500 == 0 {
+                set_job(repo, "counting", (n * 100 / total.max(1)) as u32, format!("counting lines: {n} of {total} commits"));
+            }
+        } else if !l.is_empty() {
+            // "added<TAB>removed<TAB>path"; a binary file is "-<TAB>-"
+            let mut f = l.splitn(3, '\t');
+            let (a, d) = (f.next().unwrap_or("-"), f.next().unwrap_or("-"));
+            files += 1;
+            adds += a.parse::<u64>().unwrap_or(0);
+            dels += d.parse::<u64>().unwrap_or(0);
+        }
+    }
+    flush(&mut result, &cur, adds, dels, files);
+    let _ = child.wait();
+    let file = lines_file(repo);
+    let part = file.with_extension("part");
+    std::fs::write(&part, &result).map_err(|e| e.to_string())?;
+    std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
+    eprintln!(
+        "history: {repo}: lines counted for {n} commits (clone {} MB in {:.0} s, total {:.0} s; kept {} KB, clone deleted)",
+        size / (1024 * 1024),
+        cloned.as_secs_f64(),
+        t.elapsed().as_secs_f64(),
+        result.len() / 1024
+    );
+    set_job(repo, "done", 100, format!("{n} commits counted; the {} MB download is deleted", size / (1024 * 1024)));
+    Ok(())
+}
+
+fn dir_size(p: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+    rd.flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
 fn respond(s: &mut TcpStream, status: &str, kind: &str, body: &[u8], extra: &[(&str, String)]) {
     let mut head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: X-Commits, X-Took-Ms\r\nCache-Control: no-store\r\nConnection: close\r\n",
@@ -287,6 +488,23 @@ fn handle(mut s: TcpStream) {
                     respond(&mut s, status, "text/plain", e.as_bytes(), &[]);
                 }
             }
+        }
+        ("GET", "/lines" | "/lines/start" | "/lines/status") => {
+            let Some(repo) = query_param(query, "repo").filter(|r| valid_repo(r)) else {
+                return respond(&mut s, "400 Bad Request", "text/plain", b"repo=owner/name", &[]);
+            };
+            if path == "/lines/start" {
+                start_lines(&repo);
+            }
+            if path == "/lines" {
+                return match std::fs::read(lines_file(&repo)) {
+                    Ok(body) => respond(&mut s, "200 OK", "text/plain; charset=utf-8", &body, &[]),
+                    Err(_) => respond(&mut s, "404 Not Found", "text/plain", b"not counted", &[]),
+                };
+            }
+            let j = job_of(&repo);
+            let body = format!(r#"{{"state":"{}","percent":{},"detail":{}}}"#, j.state, j.percent.min(100), json_str(&j.detail));
+            respond(&mut s, "200 OK", "application/json", body.as_bytes(), &[]);
         }
         ("GET", "/loc") => {
             let Some(repo) = query_param(query, "repo").filter(|r| valid_repo(r)) else {
