@@ -138,6 +138,8 @@ pub struct Sim {
     pub seconds_per_day: f64,
     pub playing: bool,
     cam: [f32; 4],
+    /// the view's width / height: the layout stretches to fill it
+    aspect: f32,
 }
 
 impl Default for Sim {
@@ -225,6 +227,7 @@ impl Sim {
             seconds_per_day: 1.0,
             playing: true,
             cam: [0.0, 0.0, 60.0, 60.0],
+            aspect: 1.6,
         }
     }
 
@@ -439,6 +442,10 @@ impl Sim {
             if total <= 0.0 {
                 continue;
             }
+            // (a folder with no files of its own and one sub-folder is just a step in a path, as in
+            // libs/relax/compiler/src: a short link, or deep paths become long thin stalks)
+            let live = self.dirs[d].children.iter().filter(|&&c| self.dirs[c as usize].weight > 0).count();
+            let passthrough = d != 0 && self.dirs[d].files.is_empty() && live == 1;
             let mut cursor = start;
             for i in 0..self.dirs[d].children.len() {
                 let c = self.dirs[d].children[i] as usize;
@@ -449,14 +456,39 @@ impl Sim {
                 let sw = width * share(w) / total;
                 let angle = cursor + sw / 2.0;
                 cursor += sw;
-                let dist = parent_radius + self.dirs[c].radius + 18.0 + 3.0 * (w as f32).sqrt();
+                // (bigger subtrees sit a little further out, but capped: a huge folder far away
+                // leaves the rest of the view empty)
+                let gap = if passthrough { 6.0 } else { 18.0 + (3.0 * (w as f32).sqrt()).min(30.0) };
+                let dist = parent_radius + self.dirs[c].radius + gap;
                 self.dirs[c].target = [parent_target[0] + dist * angle.cos(), parent_target[1] + dist * angle.sin()];
                 // (a narrow sector would stack a deep subtree on a line: widen it, up to a half turn)
                 let child_width = sw.max(std::f32::consts::PI / 2.0).min(std::f32::consts::PI);
                 self.dirs[c].sector = (angle - child_width / 2.0, child_width);
             }
         }
+        self.fit_aspect();
         self.layout_dirty = false;
+    }
+
+    /// Stretches the layout (the folders' places, not the files' spirals around them) so its
+    /// shape matches the view's: wider on a wide view, taller on a tall one, up to 3x.
+    fn fit_aspect(&mut self) {
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for d in &self.dirs {
+            if d.weight > 0 {
+                lo = [lo[0].min(d.target[0] - d.radius), lo[1].min(d.target[1] - d.radius)];
+                hi = [hi[0].max(d.target[0] + d.radius), hi[1].max(d.target[1] + d.radius)];
+            }
+        }
+        if lo[0] > hi[0] {
+            return;
+        }
+        let (bw, bh) = ((hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0));
+        let shape = bw / bh;
+        let (sx, sy) = if shape < self.aspect { ((self.aspect / shape).min(3.0), 1.0) } else { (1.0, (shape / self.aspect).min(3.0)) };
+        for d in &mut self.dirs {
+            d.target = [d.target[0] * sx, d.target[1] * sy];
+        }
     }
 
     fn place_files(&mut self, k: f32) {
@@ -493,17 +525,26 @@ impl Sim {
         }
         for a in &self.actors {
             if a.seen && a.idle < AUTHOR_IDLE + 2.0 {
-                grow(a.pos, AUTHOR_SIZE + 30.0);
+                grow(a.pos, AUTHOR_SIZE + 18.0);
             }
         }
         if lo[0] > hi[0] {
             lo = [-60.0; 2];
             hi = [60.0; 2];
         }
-        let target = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, ((hi[0] - lo[0]) / 2.0).max(40.0) * 1.08, ((hi[1] - lo[1]) / 2.0).max(40.0) * 1.08];
+        let target = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, ((hi[0] - lo[0]) / 2.0).max(40.0) * 1.03, ((hi[1] - lo[1]) / 2.0).max(40.0) * 1.03];
         for i in 0..4 {
             let k = if i >= 2 && target[i] > self.cam[i] { k_out } else { k };
             self.cam[i] += (target[i] - self.cam[i]) * k;
+        }
+    }
+
+    /// The view's shape (width / height): the layout stretches to fill it.
+    pub fn set_aspect(&mut self, aspect: f32) {
+        let a = aspect.clamp(0.3, 5.0);
+        if (a - self.aspect).abs() > 0.01 {
+            self.aspect = a;
+            self.layout_dirty = true;
         }
     }
 
@@ -686,6 +727,32 @@ mod tests {
         // and backwards does nothing
         s.advance_to(100.0);
         assert!(s.time() >= 5000.0);
+    }
+
+    #[test]
+    fn layout_fills_the_view_and_shortens_path_steps() {
+        // a fan of eight folders: round by itself, stretched to a wide view
+        let mut s = Sim::new();
+        let paths: Vec<String> = (0..8).map(|i| format!("d{i}/f.rs")).collect();
+        let changes: Vec<(&str, Action)> = paths.iter().map(|p| (p.as_str(), Add)).collect();
+        s.add_commit(1.0, "ann", &changes);
+        s.set_aspect(2.5);
+        s.seek(1.0);
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for d in s.dirs.iter().skip(1) {
+            lo = [lo[0].min(d.pos[0]), lo[1].min(d.pos[1])];
+            hi = [hi[0].max(d.pos[0]), hi[1].max(d.pos[1])];
+        }
+        let shape = (hi[0] - lo[0]) / (hi[1] - lo[1]);
+        assert!(shape > 1.8, "{shape}");
+        // a path of folders with one sub-folder each: short steps
+        let mut s = Sim::new();
+        s.add_commit(1.0, "ann", &[("a/b/c/d/f.rs", Add), ("x.rs", Add)]);
+        s.set_aspect(1.0);
+        s.seek(1.0);
+        let at = |k: &str| s.dirs[s.dir_ids[k] as usize].target;
+        let step = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+        assert!(step(at("a/b"), at("a/b/c")) < 20.0, "{}", step(at("a/b"), at("a/b/c")));
     }
 
     #[test]

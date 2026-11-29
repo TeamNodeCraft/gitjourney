@@ -251,6 +251,7 @@ impl Player {
     pub fn reset(&mut self) {
         let (playing, spd) = (self.sim.playing, self.sim.seconds_per_day);
         self.sim = Sim::new();
+        self.sim.set_aspect(self.gpu.config.width as f32 / self.gpu.config.height.max(1) as f32);
         self.sim.playing = playing;
         self.sim.seconds_per_day = spd;
     }
@@ -266,6 +267,8 @@ impl Player {
     pub fn resize(&mut self, width: u32, height: u32, dpr: f32) {
         self.dpr = dpr.max(0.5);
         let (w, h) = (width.max(1), height.max(1));
+        // (the layout stretches to the view's shape)
+        self.sim.set_aspect(w as f32 / h as f32);
         if (w, h) != (self.gpu.config.width, self.gpu.config.height) {
             self.gpu.config.width = w;
             self.gpu.config.height = h;
