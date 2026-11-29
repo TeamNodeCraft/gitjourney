@@ -214,6 +214,8 @@
     form.repo.compact input { font-size: 15px; padding: 7px 12px; border-radius: 8px; }
     form.repo.compact button { font-size: 14px; padding: 0 16px; border-radius: 8px; }
     .hero h1 img, #form { will-change: transform; }
+    .form-slot { width: min(760px, 100%); display: flex; justify-content: center; }
+    .hero h1 img.to-top { cursor: pointer; }
     /* always at the top right: sponsor, and the project on GitHub */
     .corner { position: fixed; top: 9px; right: 16px; z-index: 60; display: flex; align-items: center; gap: 8px; }
     .corner a { display: inline-flex; align-items: center; gap: 6px; height: 36px; border-radius: 18px; border: 1px solid var(--line);
@@ -304,10 +306,12 @@
       <source srcset="brand/gitstory-dark.svg" media="(prefers-color-scheme: dark)">
       <img src="brand/gitstory.svg" alt="gitStory" width="1870" height="671">
     </picture></h1>
+    <div id="form-slot" class="form-slot">
     <form class="repo" id="form" autocomplete="off">
       <input id="repo" name="repo" type="text" spellcheck="false" placeholder="github.com/owner/repo" aria-label="GitHub project address" autofocus>
       <button id="go" type="submit" disabled>Track</button>
     </form>
+    </div>
     <div class="examples">Try:
       <button type="button" data-repo="makepad/relax">makepad/relax</button>
       <button type="button" data-repo="makepad/makepad">makepad/makepad</button>
