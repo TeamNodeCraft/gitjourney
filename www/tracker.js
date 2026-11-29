@@ -2,7 +2,7 @@
 // (gitjourney_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
 
 import { initPlayback, resetPlayback, playbackTokenChanged, historyHelper } from './playback.js';
-import { exportReport, exportCsv, exportImage, exportArcade } from './board-export.js';
+import { exportReport, exportCsv, exportImage, exportArcade, shapeOf } from './board-export.js';
 
 const $ = (s) => document.querySelector(s);
 const API = 'https://api.github.com';
@@ -410,14 +410,31 @@ for (const b of document.querySelectorAll('#board-export button')) {
         await exportReport(lastBoard, { gh, hasToken: () => !!token, getRate: () => rate }, skip, status);
         status('Report copied and saved.');
         setTimeout(() => status(''), 4000);
+      } else if (b.dataset.kind === 'csv') {
+        await exportCsv(lastBoard);
       } else {
-        await { csv: exportCsv, image: exportImage, arcade: exportArcade }[b.dataset.kind](lastBoard);
+        const shape = shapeOf($('#export-aspect').value, $('#export-w').value, $('#export-h').value);
+        await (b.dataset.kind === 'image' ? exportImage : exportArcade)(lastBoard, { shape });
       }
     } catch (e) {
       status(`Export failed: ${e?.message ?? e}`);
       console.warn('gitJourney: export failed:', e);
     }
   });
+}
+// (the image size: a shape, or custom pixels; remembered on this device)
+{
+  const sel = $('#export-aspect'), custom = $('#export-custom'), w = $('#export-w'), h = $('#export-h');
+  try {
+    const saved = JSON.parse(localStorage.getItem('gitjourney-export-size') || 'null');
+    if (saved) { sel.value = saved.choice; w.value = saved.w; h.value = saved.h; }
+  } catch {}
+  const sync = () => {
+    custom.hidden = sel.value !== 'custom';
+    try { localStorage.setItem('gitjourney-export-size', JSON.stringify({ choice: sel.value, w: w.value, h: h.value })); } catch {}
+  };
+  for (const el of [sel, w, h]) el.addEventListener('change', sync);
+  sync();
 }
 // (the labels to leave out of the open-bug count, remembered per repository)
 $('#board-export')?.addEventListener('toggle', () => {

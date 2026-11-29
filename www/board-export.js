@@ -233,6 +233,34 @@ function canvasOf(w, h) {
   return c;
 }
 
+/** The image's frame. `shape` null: the content's own size (drawn at 2x). Else { w, h } pixels:
+ * the background fills it all and the content is scaled to fit, centred. Returns the canvas, its
+ * context set up for the background (`bg`: its width and height in content units), and `content()`
+ * to call before drawing the content in its own units (0..W, 0..H). */
+function frame(W, H, shape) {
+  const cw = shape ? shape.w : W * 2, ch = shape ? shape.h : H * 2;
+  const c = canvasOf(cw, ch);
+  const g = c.getContext('2d');
+  const s = Math.min(cw / W, ch / H);
+  g.scale(s, s);
+  const bg = { w: cw / s, h: ch / s };
+  return { c, g, bg, content: () => g.translate((bg.w - W) / 2, (bg.h - H) / 2) };
+}
+
+/** An image size from the menu: 'auto' (null: the content's size), a ratio 'w:h' (the longer
+ * side 2,000 px), or custom pixels. */
+export function shapeOf(choice, customW, customH) {
+  if (!choice || choice === 'auto') return null;
+  if (choice === 'custom') {
+    const w = Math.round(+customW), h = Math.round(+customH);
+    return w >= 64 && h >= 64 && w <= 8192 && h <= 8192 ? { w, h } : null;
+  }
+  const [a, b] = choice.split(':').map(Number);
+  if (!(a > 0 && b > 0)) return null;
+  const long = 2000;
+  return a >= b ? { w: long, h: Math.round((long * b) / a) } : { w: Math.round((long * a) / b), h: long };
+}
+
 async function savePng(canvas, name) {
   const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
   if (blob) save(blob, name);
@@ -240,17 +268,15 @@ async function savePng(canvas, name) {
 
 // ------------------------------------------------------------ the clean image
 
-export async function exportImage(data, top = 10) {
+export async function exportImage(data, { top = 10, shape = null } = {}) {
   const rows = data.rows.slice(0, top);
-  const S = 2; // drawn at 2x for sharpness
   const W = 900, rowH = 64, headH = 120, footH = 50;
   const H = headH + rows.length * rowH + footH;
-  const c = canvasOf(W * S, H * S);
-  const g = c.getContext('2d');
-  g.scale(S, S);
+  const { c, g, bg, content } = frame(W, H, shape);
   const font = (w, px) => `${w} ${px}px system-ui, -apple-system, "Segoe UI", sans-serif`;
   g.fillStyle = '#0e1016';
-  g.fillRect(0, 0, W, H);
+  g.fillRect(0, 0, bg.w, bg.h);
+  content();
   g.fillStyle = '#e8eaf0';
   g.font = font(700, 28);
   g.fillText(data.repo, 40, 58);
@@ -368,16 +394,8 @@ const ordinal = (n) => {
   return n + (s[(v - 20) % 10] || s[v] || s[0]);
 };
 
-export async function exportArcade(data, top = 8) {
-  const rows = data.rows.slice(0, top);
-  const S = 2; // drawn at 2x: crisp anywhere
-  const W = 960, headH = 220, rowH = 96, footH = 130;
-  const H = headH + rows.length * rowH + footH;
-  const c = canvasOf(W * S, H * S);
-  const g = c.getContext('2d');
-  g.scale(S, S);
-
-  // night sky, stars, and a grid floor running to the horizon
+/** The arcade card's night sky, stars, sun glow and grid floor, over the whole frame (W x H). */
+function arcadeBackdrop(g, W, H) {
   const sky = g.createLinearGradient(0, 0, 0, H);
   sky.addColorStop(0, '#0f0a2a');
   sky.addColorStop(0.6, '#2a1050');
@@ -408,6 +426,16 @@ export async function exportArcade(data, top = 8) {
     g.beginPath(); g.moveTo(W / 2 + i * 14, horizon); g.lineTo(W / 2 + i * 120, H); g.stroke();
   }
 
+}
+
+export async function exportArcade(data, { top = 8, shape = null } = {}) {
+  const rows = data.rows.slice(0, top);
+  const W = 960, headH = 220, rowH = 96, footH = 130;
+  const H = headH + rows.length * rowH + footH;
+  const { c, g, bg, content } = frame(W, H, shape);
+  arcadeBackdrop(g, bg.w, bg.h);
+  content();
+
   // title
   text3D(g, 'TOP CONTRIBUTORS', W / 2, 100, { size: 72, depth: 8, align: 'center', maxW: W - 70, glow: 'rgba(255,90,60,0.35)' });
   text3D(g, data.repo.toUpperCase(), W / 2, 152, { size: 28, depth: 3, align: 'center', maxW: W - 100, face: ['#c8fbff', '#3ad6f0'], side: '#123a66', italic: false, weight: 800 });
@@ -419,10 +447,10 @@ export async function exportArcade(data, top = 8) {
   const avatars = await Promise.all(rows.map((r) => loadAvatar(r.avatar, 160)));
   const topCommits = rows[0]?.commits || 1;
   const medal = [['#fff3b0', '#ffb400'], ['#ffffff', '#aeb8c8'], ['#ffd7b0', '#d9772f']];
-  const frame = ['#ffc53d', '#d9e2ef', '#e8894a'];
+  const rim = ['#ffc53d', '#d9e2ef', '#e8894a'];
   rows.forEach((r, i) => {
     const y = headH + i * rowH;
-    const col = r.rank <= 3 ? frame[r.rank - 1] : '#6fe39a';
+    const col = r.rank <= 3 ? rim[r.rank - 1] : '#6fe39a';
     const rankFace = r.rank <= 3 ? medal[r.rank - 1] : ['#d9ffe6', '#3ddc84'];
     text3D(g, ordinal(r.rank), 44, y + 52, { size: 34, depth: 4, face: rankFace, side: '#1d0f3d', maxW: 90 });
     // portrait: the avatar at full resolution, in a rounded frame

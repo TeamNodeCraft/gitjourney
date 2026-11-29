@@ -129,6 +129,10 @@
     .export-menu button:hover, .export-menu button:focus-visible { background: var(--grid); }
     .export-menu small { color: var(--muted); }
     .export-skip { display: grid; gap: 4px; padding: 8px 10px 6px; margin-top: 4px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+    .export-skip select { font: inherit; font-size: 12px; padding: 3px 4px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--fg); }
+    .export-custom { display: flex; align-items: center; gap: 4px; }
+    .export-custom[hidden] { display: none; }
+    .export-custom input { width: 72px; }
     .export-skip input { font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 5px; background: transparent; color: var(--fg); }
     #board-export-status:empty { display: none; }
     .seg button { font: inherit; font-size: 13px; padding: 4px 12px; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
@@ -695,6 +699,18 @@
             <button type="button" role="menuitem" data-kind="csv" title="Every author in the period, as a spreadsheet file">CSV <small>every author</small></button>
             <button type="button" role="menuitem" data-kind="image" title="The top 10 with avatars, as a PNG">Image <small>top 10, PNG</small></button>
             <button type="button" role="menuitem" data-kind="arcade" title="The top 8 as a retro arcade card, as a PNG">Arcade card <small>top 8, retro PNG</small></button>
+            <label class="export-skip" title="The shape of the Image and Arcade card exports">Image size
+              <select id="export-aspect">
+                <option value="auto">Auto (fits the list)</option>
+                <option value="1:1">Square 1:1</option>
+                <option value="4:5">Portrait 4:5</option>
+                <option value="9:16">Story 9:16</option>
+                <option value="16:9">Landscape 16:9</option>
+                <option value="1.91:1">Link preview 1.91:1</option>
+                <option value="custom">Custom…</option>
+              </select>
+              <span id="export-custom" class="export-custom" hidden><input id="export-w" type="number" min="64" max="8192" value="1600" aria-label="Width in pixels"> × <input id="export-h" type="number" min="64" max="8192" value="900" aria-label="Height in pixels"> px</span>
+            </label>
             <label class="export-skip">Leave out labels <input id="export-skip" type="text" spellcheck="false" placeholder="e.g. wontfix, paused"></label>
           </div>
         </details>
