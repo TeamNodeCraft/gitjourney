@@ -733,8 +733,8 @@ const fmtPlayhead = (ts) => (planSpan() < 4 * 86400 ? fmtDateTime(ts) : fmtDate(
 // own place, numbers digit by digit. A digit (or the month's word) that changes drops in from
 // above, fading in, as the old one drops out below, fading out: 20 to 21 moves only the 1. Updated
 // every frame, but the page is only touched when something changes.
-const dateFmt = { long: new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' }),
-  short: new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) };
+// (the date and time, as the commit log shows a commit's: every part drops as it changes)
+const dateFmt = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
 let dateShape = '', dateParts = [], dateAt = null;
 
 /** The widest each part of a date gets, in the label's own font (px): every day, every month's
@@ -783,7 +783,7 @@ function dropInto(slot, text, down) {
 function showDate(ts) {
   const el = $('#play-date');
   if (ts == null) { el.textContent = ''; dateShape = ''; dateParts = []; return; }
-  const fmt = planSpan() < 4 * 86400 ? dateFmt.short : dateFmt.long;
+  const fmt = dateFmt;
   const parts = fmt.formatToParts(new Date(ts * 1000));
   // (later in time drops in from above; earlier, after a jump back, rises from below)
   const down = !(dateAt > ts);
@@ -1602,9 +1602,11 @@ function initLog() {
   show();
 }
 
-const fmtLogTime = (ts) => new Date(ts * 1000).toLocaleString(undefined, planSpan() < 30 * 86400
-  ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }
-  : { year: 'numeric', month: 'short', day: 'numeric' });
+// (a commit's time is its author time, an exact moment: shown in the viewer's time zone, the full
+// date, with the zone, on hover)
+const logTimeFmt = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+const logTimeFull = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'long' });
+const fmtLogTime = (ts) => logTimeFmt.format(new Date(ts * 1000));
 
 function logEntry(i, animate) {
   const c = fedLog[i];
@@ -1618,6 +1620,7 @@ function logEntry(i, animate) {
   const dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = colour;
   const who = document.createElement('span'); who.className = 'who'; who.style.color = colour; who.textContent = c.author;
   const when = document.createElement('span'); when.className = 'when'; when.textContent = fmtLogTime(c.ts);
+  when.title = `Committed ${logTimeFull.format(new Date(c.ts * 1000))} (author time)`;
   const what = document.createElement('span'); what.className = 'what'; what.textContent = c.msg || '(no message)';
   what.title = c.msg;
   a.append(dot, who, when, what);
