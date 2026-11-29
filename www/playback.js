@@ -43,7 +43,7 @@ let frameMs = 0, spd = 1, autoSpeed = true;
 
 // the listing: the head commit it is pinned to, the next page to list (pages count from the
 // newest; 0: all listed), the newest page kept from the first request, and the commit total
-const listing = { head: null, nextPage: 0, firstPage: null, total: 0, busy: false };
+const listing = { head: null, nextPage: 0, firstPage: null, total: 0, busy: false, patchedTo: null };
 // the whole range (oldest and newest commit times), known after the first 2 requests
 let range = null;
 // the listed commits, oldest first: { sha, ts, k, author, msg } (k: ts, kept non-decreasing, for
@@ -102,7 +102,10 @@ export function initPlayback(d) {
 
 function clearHistory() {
   gen++;
-  Object.assign(listing, { head: null, nextPage: 0, firstPage: null, total: 0, busy: false });
+  Object.assign(listing, { head: null, nextPage: 0, firstPage: null, total: 0, busy: false, patchedTo: null });
+  patchMode = true;
+  span = SPAN;
+  planIndex.clear();
   range = null;
   plan = [];
   got = [];
@@ -194,7 +197,7 @@ function showCost() {
     return;
   }
   const rate = deps.getRate();
-  let text = 'Starts with 2 requests. Then 1 request lists 100 more commits and 1 loads a commit’s files, only as the playhead reaches them (kept on this device)';
+  let text = 'Starts with 3 requests. Then about 2 requests load each 200–300 commits with their files (GitHub’s compare: a few MB each), a little ahead of the playhead';
   if (rate) text += `. You have ${deps.fmt.format(rate.rem)} left this hour`;
   text += deps.hasToken() ? '.' : '. Add a token above for 5,000 an hour.';
   $('#play-cost').textContent = text;
@@ -299,7 +302,7 @@ function statusOf(file) {
 /** A commit's API answer → what the player needs (renames are a removal and an addition). */
 function strip(c) {
   const when = Date.parse(c.commit?.author?.date ?? c.commit?.committer?.date ?? '');
-  const author = c.author?.login ?? c.commit?.author?.name ?? 'unknown';
+  const author = c.commit?.author?.name ?? c.author?.login ?? 'unknown';
   const paths = [], actions = [];
   for (const f of c.files ?? []) {
     if (f.status === 'renamed' && f.previous_filename) {
@@ -329,7 +332,9 @@ function entryOf(c) {
   return {
     sha: c.sha,
     ts: Date.parse(c.commit?.author?.date ?? c.commit?.committer?.date ?? '') / 1000,
-    author: c.author?.login ?? c.commit?.author?.name ?? 'unknown',
+    // (git's author name, as the patches and local git give it: one name per person throughout)
+    author: c.commit?.author?.name ?? c.author?.login ?? 'unknown',
+    merge: (c.parents?.length ?? 1) > 1,
     msg: (c.commit?.message ?? '').split('\n')[0],
   };
 }
@@ -343,6 +348,7 @@ function appendPage(items) {
     seen.add(c.sha);
     k = Math.max(k, c.ts);
     c.k = k;
+    planIndex.set(c.sha, plan.length);
     plan.push(c);
   }
 }
@@ -380,6 +386,214 @@ async function listNextPage() {
   }
 }
 
+// ------------------------------------------------------------ the patch loader
+//
+// Without the helper, the files come from GitHub's compare in `format-patch` form: one request
+// gives ~300 commits, each with the files it touched (the page reads the file headers and skips
+// the code). Its chunks go oldest first: the listing's oldest page (the whole range, as before),
+// then, `span` pages at a time, the newest commit of the page that far up is the next chunk's end.
+// So a chunk costs 2 requests (that page and the patch), against 1 per commit before. Commits a
+// chunk doesn't give (the oldest, which has nothing to compare from; any outside base...head in
+// an unusual history) are asked one by one, as before; merges have no files of their own (as in
+// git log). A compare GitHub can't make in time (422) is asked again with fewer pages; anything
+// else unexpected turns the patches off for this load and the per-commit asks carry on.
+
+const PATCH = 'application/vnd.github.patch';
+const PREFETCH = 200;
+const SPAN = 3; // pages (100 commits each) per patch, when GitHub manages it
+let span = SPAN;
+let patchMode = true;
+const planIndex = new Map(); // sha → index in plan
+
+/** A git path as a diff header writes it: bare, or "quoted" with C escapes (octal bytes). */
+function unquote(s) {
+  if (!s.startsWith('"')) return s;
+  const bytes = [];
+  for (let i = 1; i < s.length - 1; i++) {
+    const ch = s[i];
+    if (ch !== '\\') { for (const b of new TextEncoder().encode(ch)) bytes.push(b); continue; }
+    const n = s[++i];
+    if (/[0-7]/.test(n)) { bytes.push(parseInt(s.substr(i, 3), 8)); i += 2; }
+    else bytes.push(({ n: 10, t: 9, r: 13, '"': 34, '\\': 92, a: 7, b: 8, f: 12, v: 11 })[n] ?? n.charCodeAt(0));
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+/** The path in `diff --git a/P b/P` (renames and copies name theirs on their own lines). */
+function diffPath(rest) {
+  if (rest.endsWith('"')) {
+    const q = rest.lastIndexOf(' "');
+    return unquote(rest.slice(q + 1)).replace(/^b\//, '');
+  }
+  // (a/P b/P with the same P: the space in the middle splits them, even if P has spaces)
+  const mid = (rest.length - 1) / 2;
+  if (Number.isInteger(mid) && rest[mid] === ' ' && rest.slice(2, mid) === rest.slice(mid + 3)) return rest.slice(mid + 3);
+  const b = rest.lastIndexOf(' b/');
+  return b >= 0 ? rest.slice(b + 3) : rest;
+}
+
+/** An RFC 2047 header word (=?UTF-8?q?…?= or ?b?), as format-patch writes non-ASCII names. */
+function mimeWords(s) {
+  return s.replace(/=\?([^?]+)\?([qQbB])\?([^?]*)\?=\s*/g, (_, cs, enc, txt) => {
+    try {
+      const bytes = /b/i.test(enc)
+        ? Uint8Array.from(atob(txt), (c) => c.charCodeAt(0))
+        : Uint8Array.from(txt.replace(/_/g, ' ').replace(/=([0-9A-Fa-f]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16))), (c) => c.charCodeAt(0));
+      return new TextDecoder(cs).decode(bytes);
+    } catch { return txt; }
+  });
+}
+
+/** format-patch text → [{ sha, ts, author, msg, paths, actions }], in the patch's order. */
+export function parsePatch(text) {
+  const out = [];
+  let cur = null, head = false, field = '', file = null;
+  const endFile = () => {
+    if (!file || !cur) return;
+    if (file.from != null && file.to != null) {
+      if (file.copy) { cur.paths.push(file.to); cur.actions.push(0); }
+      else { cur.paths.push(file.from, file.to); cur.actions.push(2, 0); }
+    } else { cur.paths.push(file.path); cur.actions.push(file.act); }
+    file = null;
+  };
+  for (const l of text.split('\n')) {
+    if (l.startsWith('From ') && /^From [0-9a-f]{40} /.test(l)) {
+      endFile();
+      cur = { sha: l.slice(5, 45), ts: NaN, author: '', msg: '', paths: [], actions: [] };
+      out.push(cur);
+      head = true; field = '';
+      continue;
+    }
+    if (!cur) continue;
+    if (head) {
+      if (l === '') { head = false; continue; }
+      if (l[0] === ' ' || l[0] === '\t') { if (field === 'msg') cur.msg += l.replace(/^\s+/, ' '); continue; }
+      if (l.startsWith('From: ')) { field = 'author'; cur.author = mimeWords(l.slice(6)).replace(/\s*<[^>]*>\s*$/, '').replace(/^"(.*)"$/, '$1'); }
+      else if (l.startsWith('Date: ')) { field = 'date'; cur.ts = Date.parse(l.slice(6)) / 1000; }
+      else if (l.startsWith('Subject: ')) { field = 'msg'; cur.msg = l.slice(9); }
+      else field = '';
+      continue;
+    }
+    if (l.startsWith('diff --git ')) { endFile(); file = { path: diffPath(l.slice(11)), act: 1, from: null, to: null, copy: false }; continue; }
+    if (!file) continue;
+    // (the header lines before the hunks; hunk lines all start with ' ', '+', '-', '@' or '\\')
+    if (l.startsWith('new file mode')) file.act = 0;
+    else if (l.startsWith('deleted file mode')) file.act = 2;
+    else if (l.startsWith('rename from ')) file.from = unquote(l.slice(12));
+    else if (l.startsWith('rename to ')) file.to = unquote(l.slice(10));
+    else if (l.startsWith('copy from ')) { file.from = unquote(l.slice(10)); file.copy = true; }
+    else if (l.startsWith('copy to ')) { file.to = unquote(l.slice(8)); file.copy = true; }
+  }
+  endFile();
+  for (const c of out) {
+    c.msg = mimeWords(c.msg).replace(/^\[PATCH[^\]]*\]\s*/, '').trim();
+    c.author = c.author || 'unknown';
+  }
+  return out;
+}
+
+/** One commit's files by its own request (cached), into got[i]; rate-limit errors go up. */
+async function askOne(i, my) {
+  got[i] = PENDING;
+  try {
+    const d = await commitFiles(plan[i].sha);
+    if (my === gen) got[i] = d;
+  } catch (e) {
+    if (my !== gen) return;
+    if (/rate limit|refused|token|limit/i.test(e.message)) { got[i] = undefined; throw e; }
+    got[i] = false; // (skipped)
+  }
+}
+
+/** A patch's commits into the plan: those listed already get their files, the rest join it. */
+function addPatched(commits) {
+  const fresh = [];
+  for (const c of commits) {
+    const d = { ts: Number.isNaN(c.ts) ? null : c.ts, author: c.author, paths: c.paths.join('\n'), actions: c.actions };
+    const at = planIndex.get(c.sha);
+    if (at !== undefined) {
+      if (got[at] === undefined || got[at] === PENDING) got[at] = d;
+    } else if (!seen.has(c.sha) && !Number.isNaN(c.ts)) {
+      fresh.push({ c, d });
+    }
+    cachePut(`${repo}@${c.sha}`, d);
+  }
+  fresh.sort((a, b) => a.c.ts - b.c.ts);
+  let k = plan.length ? plan[plan.length - 1].k : -Infinity;
+  for (const { c, d } of fresh) {
+    seen.add(c.sha);
+    k = Math.max(k, c.ts);
+    planIndex.set(c.sha, plan.length);
+    got[plan.length] = d;
+    plan.push({ sha: c.sha, ts: c.ts, k, author: c.author, msg: c.msg });
+  }
+}
+
+/** The next chunk: its end (a listing page, unless it's the first page, in hand), the patch up
+ *  to it, then whatever it left out one by one. */
+async function patchNext() {
+  if (listing.busy) return;
+  const my = gen;
+  listing.busy = true;
+  try {
+    // (the oldest commit: nothing older to compare from)
+    if (got[0] === undefined) await askOne(0, my);
+    if (my !== gen) return;
+    listing.patchedTo ??= plan[0].sha;
+    const done = listing.nextPage < 1 && listing.patchedTo === listing.head;
+    if (!done) {
+      // the chunk's end: the newest commit `span` pages up (or the head, on the last chunk)
+      const page = listing.nextPage >= 1 ? Math.max(1, listing.nextPage - (span - 1)) : 0;
+      let items = null, end = listing.head;
+      if (page === 1) items = listing.firstPage;
+      else if (page > 1) {
+        const r = await deps.gh(`/repos/${repo}/commits?sha=${listing.head}&per_page=100&page=${page}`, { cache: false });
+        if (my !== gen) return;
+        items = Array.isArray(r.data) ? r.data : [];
+      }
+      if (items?.length) end = items[0].sha;
+      if (end !== listing.patchedTo) {
+        let text;
+        try {
+          text = (await deps.gh(`/repos/${repo}/compare/${listing.patchedTo}...${end}`, { cache: false, accept: PATCH, text: true })).data;
+        } catch (e) {
+          if (my !== gen) return;
+          if (/rate limit|refused|token|limit/i.test(e.message)) throw e;
+          if ((e.status === 422 || e.status === 406) && span > 1) { span--; return; } // (fewer pages next time: the finally goes on)
+          // (no patch for this one: list its pages as before and ask their commits one by one)
+          console.warn('gitJourney: patches off for this load:', e);
+          patchMode = false;
+          return;
+        }
+        if (my !== gen) return;
+        addPatched(parsePatch(text));
+      }
+      if (items) appendPage(items); // (its merges, and anything the patch didn't reach)
+      listing.patchedTo = end;
+      listing.nextPage = page >= 1 ? page - 1 : 0;
+    }
+    // what the patches left: merges have no files; the rest one by one (rarely any)
+    for (let i = 0; i < plan.length; i++) {
+      if (got[i] !== undefined) continue;
+      if (plan[i].merge) { got[i] = false; continue; }
+      await askOne(i, my);
+      if (my !== gen) return;
+    }
+    nextAsk = plan.length;
+    if (listing.nextPage < 1) listing.total = plan.length;
+    else listing.total = Math.max(listing.total, plan.length);
+  } catch (e) {
+    if (my === gen) failed = e;
+  } finally {
+    if (my === gen) {
+      listing.busy = false;
+      flush();
+      pump();
+      showProgress();
+    }
+  }
+}
+
 // ------------------------------------------------------------ the loader
 
 /** listed commits at or before `ts` */
@@ -407,6 +621,13 @@ function loadedThrough(ts) {
 /** Asks for the next commits toward the goal, a few at a time, listing more as it goes. */
 function pump() {
   if (failed || !range) return;
+  if (patchMode) {
+    // (the next chunk while the playhead is still ~200 commits short of the last: a patch takes
+    // a few seconds)
+    const done = listing.nextPage < 1 && listing.patchedTo === listing.head && nextAsk >= plan.length;
+    if (!done && (goalPastListing() || goalCount() > nextAsk - PREFETCH)) patchNext();
+    return;
+  }
   const my = gen;
   // (keep a page listed ahead of the asks while loading, so they never wait on the listing: a
   // page takes ~0.8 s, and waiting for it at each page's end stalled every 100 commits)
@@ -415,6 +636,7 @@ function pump() {
   const n = goalCount();
   while (!failed && inflight < CONCURRENCY && nextAsk < n) {
     const i = nextAsk++;
+    if (got[i] !== undefined) continue; // (a patch gave it already)
     got[i] = PENDING;
     inflight++;
     commitFiles(plan[i].sha).then(
@@ -445,7 +667,7 @@ function flush() {
   while (fed < plan.length && got[fed] !== undefined && got[fed] !== PENDING) {
     const d = got[fed];
     if (d && d.paths) {
-      const c = { ts: d.ts ?? plan[fed].ts, k: plan[fed].k, sha: plan[fed].sha, msg: d.msg ?? plan[fed].msg ?? '', author: d.author, paths: d.paths, actions: d.actions };
+      const c = { ts: d.ts ?? plan[fed].ts, k: plan[fed].k, sha: plan[fed].sha, msg: d.msg ?? plan[fed].msg ?? '', author: plan[fed].author ?? d.author, paths: d.paths, actions: d.actions };
       player.add_commit(c.ts, c.author, c.paths, Uint8Array.from(c.actions));
       fedLog.push(c);
     }
@@ -1421,7 +1643,7 @@ async function pollLive() {
       for (const item of (r.data ?? []).map(entryOf).reverse()) {
         if ((knownShas ??= new Set(plan.map((p) => p.sha))).has(item.sha)) continue;
         const d = await commitFiles(item.sha);
-        fresh.push({ sha: item.sha, ts: d.ts ?? item.ts, author: d.author ?? item.author, msg: item.msg, paths: d.paths, actions: d.actions });
+        fresh.push({ sha: item.sha, ts: d.ts ?? item.ts, author: item.author ?? d.author, msg: item.msg, paths: d.paths, actions: d.actions });
       }
     }
     if (g === gen && live) appendLive(fresh);

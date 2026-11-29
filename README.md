@@ -57,15 +57,23 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   api.github.com, and kept in the tab (or the device, if they tick Remember). Never put a token
   in the site itself: it is public. The page's Content-Security-Policy allows connections only to
   api.github.com and the local history helper.
-- **The playback's history.** Which files a commit touched costs 1 API request per commit, and a
-  browser can't clone from github.com (its git endpoint sends no CORS header). So:
+- **The playback's history.** A browser can't clone from github.com (its git endpoint sends no
+  CORS header, and codeload's archives allow only GitHub's own origin), but the API's compare
+  can answer as `git format-patch`: every commit in the range with the files it touched. So:
   - **With the history helper** (`history/`, below) running, the page gets the whole history from
     git in one response and uses no API requests for it. makepad/relax (6,598 commits): 5.6 s the
     first time (a history-only clone, 7.6 MB), then 175 ms; 1.8 s to the first frame.
-  - **Without it**, the page loads lazily through the API: the commit list 100 at a time, each
-    commit's files only as the playhead reaches them (playing: ~10 s ahead; a far move: up to
-    there, the picture catching up as they arrive; paused: nothing). Each commit's files are kept
-    in IndexedDB, so nothing is asked for twice.
+  - **Without it**, the page loads in chunks through the API, oldest first, a little ahead of the
+    playhead: one listing page marks the end of the next 200–300 commits, and one compare (as a
+    patch) gives all their files; the page reads the file headers and skips the code. About 2
+    requests per chunk instead of 1 per commit: makepad/relax's 6,607 commits in ~70 requests
+    rather than ~6,700, the same picture as local git at the end. The cost is download size (the
+    patch carries the code: ~4.7 MB per 300 of relax's commits, uncompressed) and a few seconds
+    per chunk. A compare GitHub can't make in time (422) is asked again with fewer pages; the
+    oldest commit, and any a chunk doesn't cover, are asked one by one; merges have no files of
+    their own, as in git log. Each commit's files are kept in IndexedDB (live mode and any
+    one-by-one asks use them), but a new visit asks for the patches again: their boundaries move
+    as commits arrive.
 
 ## The history helper
 

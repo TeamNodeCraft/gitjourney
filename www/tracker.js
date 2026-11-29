@@ -146,13 +146,16 @@ function cacheSet(key, d) {
 }
 
 /** GET path; `stats` endpoints answer 202 while GitHub computes them: retried with backoff. */
-async function gh(path, { stats = false, onWait, cache = true } = {}) {
+// (`accept`: another media type, such as a compare's patch; `text`: the answer as text, not JSON)
+async function gh(path, { stats = false, onWait, cache = true, accept = null, text = false } = {}) {
   const key = 'gh:' + path;
   const hit = cache ? cacheGet(key) : undefined;
   if (hit !== undefined) return { data: hit, cached: true, requests: 0 };
   let requests = 0;
   for (let attempt = 0; ; attempt++) {
-    const r = await fetch(API + path, { headers: apiHeaders() });
+    const headers = apiHeaders();
+    if (accept) headers.Accept = accept;
+    const r = await fetch(API + path, { headers });
     requests++;
     const rem = r.headers.get('x-ratelimit-remaining');
     if (rem !== null) {
@@ -175,8 +178,13 @@ async function gh(path, { stats = false, onWait, cache = true } = {}) {
           : `GitHub’s limit of ${rate.limit} requests an hour without a token is used up. It resets at ${new Date(rate.reset * 1000).toLocaleTimeString()}. Add a token to get 5,000 an hour.`)
         : `GitHub refused the request (${r.status}).`);
     }
-    if (!r.ok) throw new Error(`GitHub API error ${r.status}.`);
-    const data = await r.json();
+    if (!r.ok) {
+      // (422 on a compare: too big or too slow for GitHub to make; the caller asks for less)
+      const err = new Error(r.status === 422 ? `GitHub could not make that comparison (${(await r.text()).slice(0, 120)}).` : `GitHub API error ${r.status}.`);
+      err.status = r.status;
+      throw err;
+    }
+    const data = text ? await r.text() : await r.json();
     if (cache) cacheSet(key, data);
     return { data, cached: false, requests, link: r.headers.get('link') };
   }
