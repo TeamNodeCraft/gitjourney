@@ -171,23 +171,23 @@ pub struct Sim {
     /// 4D mode: the 2D tree in perspective, with its recent past trailing behind it into the
     /// distance (time is the depth)
     mode4d: bool,
-    /// 4D: snapshots of the tree, newest first, and real seconds since the last one
+    /// 4D: snapshots of the tree at fixed points in history, newest first
     trail: Vec<Snap>,
-    trail_clock: f32,
     /// 4D: real seconds the view has run (for its gentle sway)
     clock: f32,
 }
 
-/// 4D: the tree at one moment: its files (place and colour) and its branches.
+/// 4D: the tree at one moment in history: its files (place and colour) and its branches.
 struct Snap {
+    at: f64,
     files: Vec<([f32; 2], [f32; 3])>,
     lines: Vec<([f32; 2], [f32; 2])>,
 }
 
-/// 4D: how many snapshots trail behind, how often one is taken (real seconds, while playing),
-/// and at most how many files one keeps (a big tree keeps an even sample)
+/// 4D: how many snapshots trail behind, how many make up the whole history (so each is 1/80th of
+/// it apart, at least a day), and at most how many files one keeps (a big tree keeps a sample)
 const TRAIL_N: usize = 10;
-const TRAIL_EVERY: f32 = 0.35;
+const TRAIL_PARTS: f64 = 80.0;
 const TRAIL_FILES: usize = 6000;
 
 impl Default for Sim {
@@ -292,7 +292,6 @@ impl Sim {
             cam3: [0.0, 0.0, 0.0, 60.0],
             mode4d: false,
             trail: Vec::new(),
-            trail_clock: 0.0,
             clock: 0.0,
             heals: 0,
         }
@@ -451,7 +450,38 @@ impl Sim {
 
     /// Jumps to `ts`: replays the history up to it at once, with everything in place.
     pub fn seek(&mut self, ts: f64) {
+        self.seek_now(ts);
+        if self.mode4d {
+            self.rebuild_trail();
+        }
+    }
+
+    /// 4D: the trail at once, for the current time: the tree as it was at each of the last few
+    /// trail points, replayed one by one, then back to now.
+    fn rebuild_trail(&mut self) {
         self.trail.clear();
+        if self.events.is_empty() {
+            return;
+        }
+        let now = self.time;
+        let step = self.trail_step();
+        let newest = (now / step).floor() * step;
+        let points: Vec<f64> = (0..TRAIL_N).map(|k| newest - k as f64 * step).filter(|&t| t >= self.start() - step).collect();
+        for &t in points.iter().rev() {
+            self.seek_now(t);
+            let mut snap = self.snapshot();
+            snap.at = t;
+            self.trail.insert(0, snap);
+        }
+        self.seek_now(now);
+    }
+
+    /// 4D: the history time between snapshots
+    fn trail_step(&self) -> f64 {
+        ((self.end() - self.start()) / TRAIL_PARTS).max(86400.0)
+    }
+
+    fn seek_now(&mut self, ts: f64) {
         self.dirs.truncate(1);
         self.dirs[0] = root_dir();
         self.dir_ids.clear();
@@ -811,6 +841,7 @@ impl Sim {
                 // (seen from a little above and to the side, so the trail shows)
                 self.yaw = 0.5;
                 self.pitch = 0.35;
+                self.rebuild_trail();
             }
         }
     }
@@ -823,12 +854,13 @@ impl Sim {
     }
     /// 4D: the depth between snapshots, in proportion to the tree
     fn trail_gap(&self) -> f32 {
-        self.cam3[3].max(40.0) * 0.16
+        self.cam3[3].max(40.0) * 0.065
     }
     fn snapshot(&self) -> Snap {
         let live: Vec<&File> = self.files.iter().filter(|f| f.alive).collect();
         let every = live.len().div_ceil(TRAIL_FILES).max(1);
         Snap {
+            at: self.time,
             files: live.iter().step_by(every).map(|f| (f.pos, f.color)).collect(),
             lines: self.dirs.iter().skip(1).filter(|d| d.weight > 0).map(|d| (self.dirs[d.parent as usize].pos, d.pos)).collect(),
         }
@@ -941,11 +973,14 @@ impl Sim {
                 let want = 0.5 * (self.clock * 0.12).sin();
                 self.yaw += (want - self.yaw) * (1.0 - (-dt * 0.5).exp());
             }
-            if self.playing {
-                self.trail_clock += dt;
-                if self.trail_clock >= TRAIL_EVERY {
-                    self.trail_clock = 0.0;
-                    let snap = self.snapshot();
+            // (a snapshot each time the playhead passes the next trail point: the trail stays put
+            // while paused and moves on in steps of history, not of real time)
+            if !self.events.is_empty() {
+                let step = self.trail_step();
+                let point = (self.time / step).floor() * step;
+                if self.trail.first().is_none_or(|s| s.at < point) {
+                    let mut snap = self.snapshot();
+                    snap.at = point;
                     self.trail.insert(0, snap);
                     self.trail.truncate(TRAIL_N);
                 }
@@ -1495,12 +1530,25 @@ mod tests {
         s.set_aspect(1.6);
         s.set_mode4d(true);
         assert!(!s.mode3d());
-        s.seek(0.0);
-        s.seconds_per_day = 0.2;
-        s.playing = true;
-        for _ in 0..200 {
+        // a jump builds the whole trail at once, at whole trail points, without playing
+        s.seek(30.0 * 86400.0);
+        assert_eq!(s.trail.len(), TRAIL_N);
+        assert!(s.trail.iter().all(|t| (t.at / 86400.0).fract() == 0.0 && t.at <= s.time()));
+        assert_eq!(s.time(), 30.0 * 86400.0);
+        // paused, it stays put
+        s.playing = false;
+        let ats: Vec<f64> = s.trail.iter().map(|t| t.at).collect();
+        for _ in 0..60 {
             s.step(1.0 / 30.0);
         }
+        assert_eq!(s.trail.iter().map(|t| t.at).collect::<Vec<_>>(), ats);
+        // playing on adds snapshots as the playhead passes trail points
+        s.seconds_per_day = 0.2;
+        s.playing = true;
+        for _ in 0..60 {
+            s.step(1.0 / 30.0);
+        }
+        assert!(s.trail[0].at > ats[0]);
         assert_eq!(s.trail.len(), TRAIL_N);
         // the newest snapshot has more files than the oldest: it grew
         assert!(s.trail[0].files.len() > s.trail[TRAIL_N - 1].files.len());
@@ -1512,12 +1560,12 @@ mod tests {
         // the oldest is drawn first and darkest; the tree now comes after the trail
         let first = out.iter().find(|i| i.shape == DISC).unwrap();
         assert!(first.color[0] + first.color[1] + first.color[2] < 0.9, "{:?}", first.color);
-        // 3D turns 4D off; a seek clears the trail
+        // 3D turns 4D off (and drops the trail); back in 4D it's there at once
         s.set_mode3d(true);
         assert!(!s.mode4d());
-        s.set_mode4d(true);
-        s.seek(10.0 * 86400.0);
         assert!(s.trail.is_empty());
+        s.set_mode4d(true);
+        assert!(!s.trail.is_empty());
     }
 
     #[test]
