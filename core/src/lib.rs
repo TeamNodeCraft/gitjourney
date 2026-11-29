@@ -2,6 +2,7 @@
 //! Nothing here knows about the web: the same code runs natively under relax and in the browser.
 
 pub mod activity;
+pub mod gource;
 pub mod timeline;
 
 /// Luma (Rec. 601) into R, G and B; alpha kept.

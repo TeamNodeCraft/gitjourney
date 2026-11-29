@@ -1,0 +1,391 @@
+//! The Gource-style playback's renderer: webapp_core::gource::Sim drawn with wgpu, on WebGPU where
+//! the browser has it and WebGL2 elsewhere. Every frame is one instanced draw: each instance is a
+//! disc or a line (a quad shaped in the fragment shader, anti-aliased), so tens of thousands of
+//! files cost one buffer upload and one draw call.
+//!
+//! The page (www/playback.js) creates a Player with `create_player(canvas)`, feeds it commits
+//! oldest first with `add_commit`, and calls `frame(dt)` from requestAnimationFrame. Author names
+//! are drawn by the page on a 2D canvas above this one, at the positions `labels()` gives.
+
+use wasm_bindgen::prelude::*;
+use webapp_core::gource::{Action, Instance, Sim};
+
+const SHADER: &str = r#"
+struct U {
+    center: vec2<f32>,  // world point at the middle of the view
+    ppw: f32,           // device pixels per world unit
+    _pad0: f32,
+    viewport: vec2<f32>,// device pixels
+    _pad1: vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> u: U;
+
+struct I {
+    @location(0) a: vec2<f32>,
+    @location(1) b: vec2<f32>,
+    @location(2) width: f32,
+    @location(3) shape: f32,
+    @location(4) color: vec4<f32>,
+};
+
+struct V {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,                    // pixels from the shape's centre line
+    @location(1) color: vec4<f32>,
+    @location(2) @interpolate(flat) half: f32,     // half width in pixels
+    @location(3) @interpolate(flat) shape: f32,
+};
+
+fn to_clip(p: vec2<f32>) -> vec4<f32> {
+    let n = p / (u.viewport * 0.5);
+    return vec4<f32>(n.x, -n.y, 0.0, 1.0);
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, i: I) -> V {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    let c = corners[vi];
+    let a = (i.a - u.center) * u.ppw;
+    let b = (i.b - u.center) * u.ppw;
+    var out: V;
+    out.color = i.color;
+    out.shape = i.shape;
+    if (i.shape < 0.5) {
+        // disc: at least 2 px across
+        let half = max(i.width * u.ppw, 2.0) * 0.5;
+        let r = half + 1.0;
+        out.half = half;
+        out.uv = c * r;
+        out.pos = to_clip(a + c * r);
+    } else {
+        // line: at least 1 px thick
+        let d = b - a;
+        let len = length(d);
+        var dir = vec2<f32>(1.0, 0.0);
+        if (len > 0.0001) { dir = d / len; }
+        let nrm = vec2<f32>(-dir.y, dir.x);
+        let half = max(i.width * u.ppw, 1.0) * 0.5;
+        let h = half + 1.0;
+        out.half = half;
+        out.uv = vec2<f32>(0.0, c.y * h);
+        out.pos = to_clip(mix(a, b, (c.x + 1.0) * 0.5) + nrm * (c.y * h));
+    }
+    return out;
+}
+
+@fragment
+fn fs(v: V) -> @location(0) vec4<f32> {
+    var d = abs(v.uv.y);
+    if (v.shape < 0.5) { d = length(v.uv); }
+    let cover = clamp(v.half - d + 0.5, 0.0, 1.0);
+    return vec4<f32>(v.color.rgb, v.color.a * cover);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Uniforms {
+    center: [f32; 2],
+    ppw: f32,
+    _pad0: f32,
+    viewport: [f32; 2],
+    _pad1: [f32; 2],
+}
+
+fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
+    // (T is a #[repr(C)] struct of f32s here: no padding, any bit pattern valid)
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+struct Gpu {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    uniforms: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    instances: wgpu::Buffer,
+    capacity: usize,
+    backend: &'static str,
+}
+
+fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("instances"),
+        size: (capacity * std::mem::size_of::<Instance>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn js_err(e: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&e.to_string())
+}
+
+/// The playback: the simulation and the GPU state that draws it.
+#[wasm_bindgen]
+pub struct Player {
+    sim: Sim,
+    gpu: Gpu,
+    scratch: Vec<Instance>,
+    dpr: f32,
+}
+
+/// Sets up wgpu on `canvas` (WebGPU, else WebGL2) and returns a Player.
+#[wasm_bindgen]
+pub async fn create_player(canvas: web_sys::HtmlCanvasElement) -> Result<Player, JsValue> {
+    let (width, height) = (canvas.width().max(1), canvas.height().max(1));
+    let instance = wgpu::util::new_instance_with_webgpu_detection(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL,
+        ..Default::default()
+    })
+    .await;
+    let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).map_err(js_err)?;
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+        })
+        .await
+        .ok_or_else(|| JsValue::from_str("no WebGPU or WebGL2 adapter in this browser"))?;
+    let backend = match adapter.get_info().backend {
+        wgpu::Backend::BrowserWebGpu => "WebGPU",
+        wgpu::Backend::Gl => "WebGL2",
+        _ => "GPU",
+    };
+    let (device, queue) = adapter
+        .request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("playback"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        )
+        .await
+        .map_err(js_err)?;
+
+    let caps = surface.get_capabilities(&adapter);
+    // (a non-sRGB target: the colours are given in sRGB already)
+    let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+    let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) { wgpu::CompositeAlphaMode::Opaque } else { caps.alpha_modes[0] };
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width,
+        height,
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode,
+        view_formats: vec![],
+    };
+    surface.configure(&device, &config);
+
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("playback"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+    let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("uniforms"),
+        size: std::mem::size_of::<Uniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("uniforms"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        }],
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("uniforms"),
+        layout: &layout,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("playback"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
+    let attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Float32, 4 => Float32x4];
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("playback"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Instance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &attributes,
+            }],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        multiview: None,
+        cache: None,
+    });
+    let capacity = 4096;
+    let instances = instance_buffer(&device, capacity);
+    let gpu = Gpu { surface, device, queue, config, pipeline, uniforms, bind_group, instances, capacity, backend };
+    Ok(Player { sim: Sim::new(), gpu, scratch: Vec::new(), dpr: 1.0 })
+}
+
+#[wasm_bindgen]
+impl Player {
+    /// "WebGPU" or "WebGL2".
+    pub fn backend(&self) -> String {
+        self.gpu.backend.to_string()
+    }
+
+    /// Forgets the history (another repository), keeping the GPU set up.
+    pub fn reset(&mut self) {
+        let (playing, spd) = (self.sim.playing, self.sim.seconds_per_day);
+        self.sim = Sim::new();
+        self.sim.playing = playing;
+        self.sim.seconds_per_day = spd;
+    }
+
+    /// A commit: `paths` separated by '\n', `actions` one per path (0 added, 1 modified, 2 removed).
+    pub fn add_commit(&mut self, ts: f64, author: &str, paths: &str, actions: &[u8]) {
+        let changes: Vec<(&str, Action)> =
+            paths.split('\n').zip(actions.iter().copied().chain(std::iter::repeat(1))).map(|(p, a)| (p, Action::from_code(a))).collect();
+        self.sim.add_commit(ts, author, &changes);
+    }
+
+    /// The canvas's size in device pixels, and the device pixel ratio.
+    pub fn resize(&mut self, width: u32, height: u32, dpr: f32) {
+        self.dpr = dpr.max(0.5);
+        let (w, h) = (width.max(1), height.max(1));
+        if (w, h) != (self.gpu.config.width, self.gpu.config.height) {
+            self.gpu.config.width = w;
+            self.gpu.config.height = h;
+            self.gpu.surface.configure(&self.gpu.device, &self.gpu.config);
+        }
+    }
+
+    pub fn set_playing(&mut self, playing: bool) {
+        self.sim.playing = playing;
+    }
+    pub fn playing(&self) -> bool {
+        self.sim.playing
+    }
+    /// Real seconds one day of history takes.
+    pub fn set_seconds_per_day(&mut self, s: f64) {
+        self.sim.seconds_per_day = s;
+    }
+    pub fn seek(&mut self, ts: f64) {
+        self.sim.seek(ts);
+    }
+    pub fn time(&self) -> f64 {
+        self.sim.time()
+    }
+    pub fn start(&self) -> f64 {
+        self.sim.start()
+    }
+    pub fn end(&self) -> f64 {
+        self.sim.end()
+    }
+    pub fn at_end(&self) -> bool {
+        self.sim.at_end()
+    }
+    pub fn commit_count(&self) -> u32 {
+        self.sim.commit_count() as u32
+    }
+    pub fn live_files(&self) -> u32 {
+        self.sim.live_files() as u32
+    }
+    pub fn author_name(&self, i: u32) -> String {
+        self.sim.author_name(i as usize).to_string()
+    }
+    /// Instances drawn in the last frame.
+    pub fn instance_count(&self) -> u32 {
+        self.scratch.len() as u32
+    }
+
+    /// device pixels per world unit, so the camera's extents fill the view
+    fn ppw(&self) -> f32 {
+        let cam = self.sim.camera();
+        let (w, h) = (self.gpu.config.width as f32, self.gpu.config.height as f32);
+        (w / (2.0 * cam[2])).min(h / (2.0 * cam[3]))
+    }
+
+    /// The authors on screen for their name labels: [index, x, y, opacity] each, x and y in CSS
+    /// pixels from the canvas's top left.
+    pub fn labels(&self) -> Vec<f32> {
+        let cam = self.sim.camera();
+        let ppw = self.ppw();
+        let (w, h) = (self.gpu.config.width as f32, self.gpu.config.height as f32);
+        let mut out = Vec::new();
+        for (i, p, alpha) in self.sim.labels() {
+            let x = ((p[0] - cam[0]) * ppw + w / 2.0) / self.dpr;
+            let y = ((p[1] - cam[1]) * ppw + h / 2.0) / self.dpr;
+            out.extend([i as f32, x, y, alpha]);
+        }
+        out
+    }
+
+    /// Advances `dt` real seconds and draws.
+    pub fn frame(&mut self, dt: f32) -> Result<(), JsValue> {
+        self.sim.step(dt);
+        self.sim.draw(&mut self.scratch);
+        let cam = self.sim.camera();
+        let u = Uniforms {
+            center: [cam[0], cam[1]],
+            ppw: self.ppw(),
+            _pad0: 0.0,
+            viewport: [self.gpu.config.width as f32, self.gpu.config.height as f32],
+            _pad1: [0.0; 2],
+        };
+        let gpu = &mut self.gpu;
+        gpu.queue.write_buffer(&gpu.uniforms, 0, bytes_of(&[u]));
+        if self.scratch.len() > gpu.capacity {
+            gpu.capacity = self.scratch.len().next_power_of_two();
+            gpu.instances = instance_buffer(&gpu.device, gpu.capacity);
+        }
+        if !self.scratch.is_empty() {
+            gpu.queue.write_buffer(&gpu.instances, 0, bytes_of(&self.scratch));
+        }
+        let frame = match gpu.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+                return Ok(());
+            }
+            Err(e) => return Err(js_err(e)),
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("frame"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.035, g: 0.04, b: 0.055, a: 1.0 }), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if !self.scratch.is_empty() {
+                pass.set_pipeline(&gpu.pipeline);
+                pass.set_bind_group(0, &gpu.bind_group, &[]);
+                pass.set_vertex_buffer(0, gpu.instances.slice(..));
+                pass.draw(0..6, 0..self.scratch.len() as u32);
+            }
+        }
+        gpu.queue.submit(Some(encoder.finish()));
+        frame.present();
+        Ok(())
+    }
+}

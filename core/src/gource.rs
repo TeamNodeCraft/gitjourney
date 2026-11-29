@@ -1,0 +1,717 @@
+//! A Gource-style picture of a repository's history: directories as a radial tree, files as dots
+//! around their directory, coloured by extension, and authors flying to the files they touch,
+//! with a beam for each touch.
+//!
+//! Plain Rust with no GPU code: the renderer (the `viz` crate, wgpu) only draws the `Instance`s
+//! that `Sim::draw` writes, so all of this runs and is tested natively (and under relax).
+//!
+//! Layout: every directory gets a target position from a radial tree layout (each child takes a
+//! share of its parent's angular sector, by the square root of its subtree's live files, at a
+//! distance that grows with its size); positions ease toward their targets, so the tree moves
+//! smoothly as files arrive and leave. Files sit on a sunflower spiral around their directory.
+//! This costs O(dirs + files) per frame, unlike a pairwise force simulation, which is what keeps
+//! big trees cheap.
+
+use std::collections::HashMap;
+
+/// What a commit did to a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Add,
+    Modify,
+    Delete,
+}
+
+impl Action {
+    pub fn from_code(code: u8) -> Action {
+        match code {
+            0 => Action::Add,
+            2 => Action::Delete,
+            _ => Action::Modify,
+        }
+    }
+}
+
+/// One thing to draw: a disc (`shape` 0: centre `a`, diameter `width`) or a line (`shape` 1: from
+/// `a` to `b`, `width` thick), in world units; the renderer keeps each at least a pixel wide.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Instance {
+    pub a: [f32; 2],
+    pub b: [f32; 2],
+    pub width: f32,
+    pub shape: f32,
+    pub color: [f32; 4],
+}
+
+pub const DISC: f32 = 0.0;
+pub const LINE: f32 = 1.0;
+
+/// world units between neighbouring files on a directory's spiral
+const FILE_SPACING: f32 = 4.2;
+const FILE_SIZE: f32 = 4.6;
+const AUTHOR_SIZE: f32 = 11.0;
+/// real seconds an author stays after their last touch, then fades
+const AUTHOR_IDLE: f32 = 4.0;
+/// sim time never runs more than this many real seconds ahead of the next event: quiet stretches
+/// are skipped
+const MAX_GAP_REAL: f64 = 1.5;
+
+#[derive(Clone, Copy, Debug)]
+struct Event {
+    ts: f64,
+    author: u32,
+    path: u32,
+    action: Action,
+}
+
+#[derive(Clone, Debug)]
+struct Dir {
+    parent: u32,
+    children: Vec<u32>,
+    /// live files, in spiral order
+    files: Vec<u32>,
+    pos: [f32; 2],
+    target: [f32; 2],
+    /// live files in this directory's subtree
+    weight: u32,
+    radius: f32,
+    /// angular sector (start, width) its children share
+    sector: (f32, f32),
+}
+
+#[derive(Clone, Debug)]
+struct File {
+    dir: u32,
+    color: [f32; 3],
+    alive: bool,
+    /// 1 when touched, easing to 0 (real time)
+    flash: f32,
+    flash_kind: Action,
+    /// 1 while alive; a deleted file fades to 0, then goes
+    fade: f32,
+    pos: [f32; 2],
+    placed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Actor {
+    pos: [f32; 2],
+    target: [f32; 2],
+    color: [f32; 3],
+    /// real seconds since their last touch
+    idle: f32,
+    seen: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Beam {
+    author: u32,
+    file: u32,
+    life: f32,
+}
+
+/// The whole history and the picture at the current time.
+pub struct Sim {
+    events: Vec<Event>,
+    /// events applied so far (all with ts <= time)
+    cursor: usize,
+    /// the playhead (unix seconds)
+    time: f64,
+    commits: usize,
+
+    paths: Vec<String>,
+    path_ids: HashMap<String, u32>,
+    author_names: Vec<String>,
+    author_ids: HashMap<String, u32>,
+
+    dirs: Vec<Dir>,
+    dir_ids: HashMap<String, u32>,
+    files: Vec<File>,
+    /// path -> its live (or fading) file
+    file_of: HashMap<u32, u32>,
+    actors: Vec<Actor>,
+    beams: Vec<Beam>,
+    layout_dirty: bool,
+
+    /// real seconds one day of history takes
+    pub seconds_per_day: f64,
+    pub playing: bool,
+    cam: [f32; 4],
+}
+
+impl Default for Sim {
+    fn default() -> Self {
+        Sim::new()
+    }
+}
+
+fn root_dir() -> Dir {
+    Dir { parent: 0, children: Vec::new(), files: Vec::new(), pos: [0.0; 2], target: [0.0; 2], weight: 0, radius: 4.0, sector: (0.0, std::f32::consts::TAU) }
+}
+
+fn hash(s: &str) -> u32 {
+    // FNV-1a
+    let mut h = 0x811c_9dc5u32;
+    for b in s.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h = (h.fract() + 1.0).fract() * 6.0;
+    let i = h.floor();
+    let f = h - i;
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+    match i as u32 {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
+    }
+}
+
+/// A file's colour, by its extension (no extension: by its name).
+pub fn file_color(path: &str) -> [f32; 3] {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ext = match name.rfind('.') {
+        Some(i) if i > 0 => &name[i + 1..],
+        _ => name,
+    };
+    let h = hash(&ext.to_ascii_lowercase());
+    hsv((h % 360) as f32 / 360.0, 0.55 + (h >> 9 & 3) as f32 * 0.1, 0.95)
+}
+
+fn author_color(name: &str) -> [f32; 3] {
+    let h = hash(name);
+    hsv((h % 1000) as f32 / 1000.0, 0.45, 1.0)
+}
+
+/// the n-th position on a sunflower spiral around (0, 0)
+fn spiral(n: usize) -> [f32; 2] {
+    let r = FILE_SPACING * ((n as f32) + 0.5).sqrt();
+    let a = n as f32 * 2.399_963; // the golden angle
+    [r * a.cos(), r * a.sin()]
+}
+
+fn ease(from: [f32; 2], to: [f32; 2], k: f32) -> [f32; 2] {
+    [from[0] + (to[0] - from[0]) * k, from[1] + (to[1] - from[1]) * k]
+}
+
+impl Sim {
+    pub fn new() -> Sim {
+        let mut dir_ids = HashMap::new();
+        dir_ids.insert(String::new(), 0);
+        Sim {
+            events: Vec::new(),
+            cursor: 0,
+            time: f64::NEG_INFINITY,
+            commits: 0,
+            paths: Vec::new(),
+            path_ids: HashMap::new(),
+            author_names: Vec::new(),
+            author_ids: HashMap::new(),
+            dirs: vec![root_dir()],
+            dir_ids,
+            files: Vec::new(),
+            file_of: HashMap::new(),
+            actors: Vec::new(),
+            beams: Vec::new(),
+            layout_dirty: false,
+            seconds_per_day: 1.0,
+            playing: true,
+            cam: [0.0, 0.0, 60.0, 60.0],
+        }
+    }
+
+    // ------------------------------------------------------------ history
+
+    /// Adds a commit: at `ts` (unix seconds), by `author`, changing `changes` (path, action).
+    /// Commits should arrive oldest first; an older one is still placed in order, but if the
+    /// playhead has passed it, it only shows after a seek.
+    pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, Action)]) {
+        let author = match self.author_ids.get(author) {
+            Some(&a) => a,
+            None => {
+                let a = self.author_names.len() as u32;
+                self.author_names.push(author.to_string());
+                self.author_ids.insert(author.to_string(), a);
+                self.actors.push(Actor { pos: [0.0; 2], target: [0.0; 2], color: author_color(author), idle: AUTHOR_IDLE + 10.0, seen: false });
+                a
+            }
+        };
+        let ordered = self.events.last().map_or(true, |e| e.ts <= ts);
+        for &(path, action) in changes {
+            let path = path.trim_matches('/');
+            if path.is_empty() {
+                continue;
+            }
+            let p = match self.path_ids.get(path) {
+                Some(&p) => p,
+                None => {
+                    let p = self.paths.len() as u32;
+                    self.paths.push(path.to_string());
+                    self.path_ids.insert(path.to_string(), p);
+                    p
+                }
+            };
+            self.events.push(Event { ts, author, path: p, action });
+        }
+        if !ordered {
+            // (stable: a commit's own events keep their order)
+            let applied = self.cursor;
+            self.events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+            self.cursor = applied.min(self.events.partition_point(|e| e.ts <= self.time));
+        }
+        self.commits += 1;
+        if self.time == f64::NEG_INFINITY {
+            self.time = self.events.first().map_or(ts, |e| e.ts) - 1.0;
+        }
+    }
+
+    pub fn commit_count(&self) -> usize {
+        self.commits
+    }
+    pub fn start(&self) -> f64 {
+        self.events.first().map_or(0.0, |e| e.ts)
+    }
+    pub fn end(&self) -> f64 {
+        self.events.last().map_or(0.0, |e| e.ts)
+    }
+    pub fn time(&self) -> f64 {
+        self.time.max(self.start())
+    }
+    /// whether the playhead has passed every event added so far
+    pub fn at_end(&self) -> bool {
+        self.cursor >= self.events.len()
+    }
+    pub fn live_files(&self) -> usize {
+        self.files.iter().filter(|f| f.alive).count()
+    }
+    pub fn author_name(&self, i: usize) -> &str {
+        self.author_names.get(i).map_or("", |s| s.as_str())
+    }
+    pub fn author_count(&self) -> usize {
+        self.author_names.len()
+    }
+
+    fn dir_of(&mut self, path: &str) -> u32 {
+        if let Some(&d) = self.dir_ids.get(path) {
+            return d;
+        }
+        let (parent_path, _) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = self.dir_of(parent_path);
+        let d = self.dirs.len() as u32;
+        let ppos = self.dirs[parent as usize].pos;
+        self.dirs.push(Dir { parent, pos: ppos, target: ppos, ..root_dir() });
+        self.dirs[parent as usize].children.push(d);
+        self.dir_ids.insert(path.to_string(), d);
+        d
+    }
+
+    fn apply(&mut self, e: Event, instant: bool) {
+        let path = self.paths[e.path as usize].clone();
+        let file = match e.action {
+            Action::Delete => {
+                let Some(f) = self.file_of.remove(&e.path) else { return };
+                let file = &mut self.files[f as usize];
+                file.alive = false;
+                file.flash = 1.0;
+                file.flash_kind = Action::Delete;
+                if instant {
+                    file.fade = 0.0;
+                }
+                let dir = &mut self.dirs[file.dir as usize];
+                dir.files.retain(|&x| x != f);
+                self.layout_dirty = true;
+                f
+            }
+            Action::Add | Action::Modify => {
+                let f = match self.file_of.get(&e.path) {
+                    Some(&f) => f,
+                    None => {
+                        let (dir_path, _) = path.rsplit_once('/').unwrap_or(("", &path));
+                        let dir = self.dir_of(dir_path);
+                        let f = self.files.len() as u32;
+                        let pos = self.dirs[dir as usize].pos;
+                        self.files.push(File { dir, color: file_color(&path), alive: true, flash: 0.0, flash_kind: Action::Add, fade: 1.0, pos, placed: false });
+                        self.dirs[dir as usize].files.push(f);
+                        self.file_of.insert(e.path, f);
+                        self.layout_dirty = true;
+                        f
+                    }
+                };
+                let file = &mut self.files[f as usize];
+                file.flash = 1.0;
+                file.flash_kind = e.action;
+                f
+            }
+        };
+        let actor = &mut self.actors[e.author as usize];
+        actor.idle = 0.0;
+        if !actor.seen {
+            actor.seen = true;
+            actor.pos = self.files[file as usize].pos;
+        }
+        if !instant {
+            self.beams.retain(|b| !(b.author == e.author && b.file == file));
+            self.beams.push(Beam { author: e.author, file, life: 1.0 });
+        }
+    }
+
+    /// Jumps to `ts`: replays the history up to it at once, with everything in place.
+    pub fn seek(&mut self, ts: f64) {
+        self.dirs.truncate(1);
+        self.dirs[0] = root_dir();
+        self.dir_ids.clear();
+        self.dir_ids.insert(String::new(), 0);
+        self.files.clear();
+        self.file_of.clear();
+        self.beams.clear();
+        for a in &mut self.actors {
+            a.seen = false;
+            a.idle = AUTHOR_IDLE + 10.0;
+        }
+        self.cursor = 0;
+        let ts = ts.clamp(self.start() - 1.0, self.end());
+        while self.cursor < self.events.len() && self.events[self.cursor].ts <= ts {
+            let e = self.events[self.cursor];
+            self.apply(e, true);
+            self.cursor += 1;
+        }
+        // the authors of the last day stay on screen
+        if let Some(last) = self.events[..self.cursor].last().map(|e| e.ts) {
+            for e in self.events[..self.cursor].iter().rev().take_while(|e| last - e.ts < 86400.0) {
+                self.actors[e.author as usize].idle = 0.0;
+            }
+        }
+        self.time = ts;
+        self.layout();
+        for d in &mut self.dirs {
+            d.pos = d.target;
+        }
+        self.place_files(1.0);
+        for a in &mut self.actors {
+            a.pos = a.target;
+        }
+        self.fit_camera(1.0, 1.0);
+    }
+
+    // ------------------------------------------------------------ layout
+
+    fn layout(&mut self) {
+        let n = self.dirs.len();
+        for d in &mut self.dirs {
+            d.weight = d.files.len() as u32;
+            d.radius = FILE_SPACING * (d.files.len() as f32 + 0.5).sqrt() + 3.0;
+        }
+        for d in (1..n).rev() {
+            let (w, p) = (self.dirs[d].weight, self.dirs[d].parent as usize);
+            self.dirs[p].weight += w;
+        }
+        self.dirs[0].target = [0.0, 0.0];
+        self.dirs[0].sector = (0.0, std::f32::consts::TAU);
+        for d in 0..n {
+            let (start, width) = self.dirs[d].sector;
+            let parent_target = self.dirs[d].target;
+            let parent_radius = self.dirs[d].radius;
+            let share = |w: u32| (w as f32).sqrt() + 0.5;
+            let total: f32 = self.dirs[d].children.iter().map(|&c| self.dirs[c as usize].weight).filter(|&w| w > 0).map(share).sum();
+            if total <= 0.0 {
+                continue;
+            }
+            let mut cursor = start;
+            for i in 0..self.dirs[d].children.len() {
+                let c = self.dirs[d].children[i] as usize;
+                let w = self.dirs[c].weight;
+                if w == 0 {
+                    continue;
+                }
+                let sw = width * share(w) / total;
+                let angle = cursor + sw / 2.0;
+                cursor += sw;
+                let dist = parent_radius + self.dirs[c].radius + 18.0 + 3.0 * (w as f32).sqrt();
+                self.dirs[c].target = [parent_target[0] + dist * angle.cos(), parent_target[1] + dist * angle.sin()];
+                // (a narrow sector would stack a deep subtree on a line: widen it, up to a half turn)
+                let child_width = sw.max(std::f32::consts::PI / 2.0).min(std::f32::consts::PI);
+                self.dirs[c].sector = (angle - child_width / 2.0, child_width);
+            }
+        }
+        self.layout_dirty = false;
+    }
+
+    fn place_files(&mut self, k: f32) {
+        for d in 0..self.dirs.len() {
+            let center = self.dirs[d].pos;
+            for (slot, &f) in self.dirs[d].files.iter().enumerate() {
+                let o = spiral(slot);
+                let to = [center[0] + o[0], center[1] + o[1]];
+                let file = &mut self.files[f as usize];
+                file.pos = if file.placed { ease(file.pos, to, k) } else { to };
+                file.placed = true;
+            }
+        }
+        // authors go to the files they touched last, standing a little off
+        for b in &self.beams {
+            let f = &self.files[b.file as usize];
+            let a = &mut self.actors[b.author as usize];
+            a.target = [f.pos[0] + 14.0, f.pos[1] - 14.0];
+        }
+    }
+
+    /// Eases the camera toward the picture's bounds: `k` for moving and zooming in, `k_out` (faster)
+    /// for zooming out, so a growing tree never runs off the view.
+    fn fit_camera(&mut self, k: f32, k_out: f32) {
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        let mut grow = |p: [f32; 2], r: f32| {
+            lo = [lo[0].min(p[0] - r), lo[1].min(p[1] - r)];
+            hi = [hi[0].max(p[0] + r), hi[1].max(p[1] + r)];
+        };
+        for d in &self.dirs {
+            if d.weight > 0 {
+                grow(d.pos, d.radius + 4.0);
+            }
+        }
+        for a in &self.actors {
+            if a.seen && a.idle < AUTHOR_IDLE + 2.0 {
+                grow(a.pos, AUTHOR_SIZE + 30.0);
+            }
+        }
+        if lo[0] > hi[0] {
+            lo = [-60.0; 2];
+            hi = [60.0; 2];
+        }
+        let target = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, ((hi[0] - lo[0]) / 2.0).max(40.0) * 1.08, ((hi[1] - lo[1]) / 2.0).max(40.0) * 1.08];
+        for i in 0..4 {
+            let k = if i >= 2 && target[i] > self.cam[i] { k_out } else { k };
+            self.cam[i] += (target[i] - self.cam[i]) * k;
+        }
+    }
+
+    /// The camera: centre and half extents (world units) that the view should show.
+    pub fn camera(&self) -> [f32; 4] {
+        self.cam
+    }
+
+    // ------------------------------------------------------------ time
+
+    /// Advances `dt` real seconds: the playhead (when playing), then the motion.
+    pub fn step(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 0.25);
+        if self.playing && !self.events.is_empty() {
+            let rate = 86400.0 / self.seconds_per_day.max(1e-3);
+            let mut next = self.time + dt as f64 * rate;
+            // skip quiet stretches: the next event is never more than MAX_GAP_REAL away
+            if let Some(e) = self.events.get(self.cursor) {
+                if e.ts - next > MAX_GAP_REAL * rate {
+                    next = e.ts - MAX_GAP_REAL * rate;
+                }
+            }
+            self.time = next.min(self.end());
+            while self.cursor < self.events.len() && self.events[self.cursor].ts <= self.time {
+                let e = self.events[self.cursor];
+                self.apply(e, false);
+                self.cursor += 1;
+            }
+        }
+        if self.layout_dirty {
+            self.layout();
+        }
+        let k = 1.0 - (-dt * 3.0).exp();
+        for d in &mut self.dirs {
+            d.pos = ease(d.pos, d.target, k);
+        }
+        self.place_files(1.0 - (-dt * 8.0).exp());
+        let ka = 1.0 - (-dt * 2.5).exp();
+        for a in &mut self.actors {
+            a.pos = ease(a.pos, a.target, ka);
+            a.idle += dt;
+        }
+        for f in &mut self.files {
+            f.flash = (f.flash - dt * 1.4).max(0.0);
+            if !f.alive {
+                f.fade = (f.fade - dt * 1.2).max(0.0);
+            }
+        }
+        for b in &mut self.beams {
+            b.life -= dt * 1.6;
+        }
+        self.beams.retain(|b| b.life > 0.0);
+        self.fit_camera(1.0 - (-dt * 2.0).exp(), 1.0 - (-dt * 6.0).exp());
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    /// The picture as instances, back to front: branches, files, beams, authors.
+    pub fn draw(&self, out: &mut Vec<Instance>) {
+        out.clear();
+        for (i, d) in self.dirs.iter().enumerate().skip(1) {
+            if d.weight == 0 {
+                continue;
+            }
+            let p = &self.dirs[d.parent as usize];
+            out.push(Instance { a: p.pos, b: d.pos, width: 1.1, shape: LINE, color: [0.55, 0.62, 0.75, 0.35] });
+            let _ = i;
+        }
+        for f in &self.files {
+            if f.fade <= 0.0 {
+                continue;
+            }
+            let tint = match f.flash_kind {
+                Action::Add => [0.6, 1.0, 0.6],
+                Action::Modify => [1.0, 1.0, 1.0],
+                Action::Delete => [1.0, 0.35, 0.3],
+            };
+            let t = f.flash;
+            let c = [f.color[0] + (tint[0] - f.color[0]) * t, f.color[1] + (tint[1] - f.color[1]) * t, f.color[2] + (tint[2] - f.color[2]) * t];
+            out.push(Instance { a: f.pos, b: f.pos, width: FILE_SIZE * (1.0 + 0.6 * t), shape: DISC, color: [c[0], c[1], c[2], 0.95 * f.fade] });
+        }
+        for b in &self.beams {
+            let a = &self.actors[b.author as usize];
+            let f = &self.files[b.file as usize];
+            let c = a.color;
+            out.push(Instance { a: a.pos, b: f.pos, width: 1.4, shape: LINE, color: [c[0], c[1], c[2], 0.65 * b.life] });
+        }
+        for a in &self.actors {
+            let alpha = self.actor_alpha(a);
+            if alpha <= 0.0 {
+                continue;
+            }
+            out.push(Instance { a: a.pos, b: a.pos, width: AUTHOR_SIZE, shape: DISC, color: [a.color[0], a.color[1], a.color[2], alpha] });
+        }
+    }
+
+    fn actor_alpha(&self, a: &Actor) -> f32 {
+        if !a.seen {
+            return 0.0;
+        }
+        (1.0 - (a.idle - AUTHOR_IDLE) / 1.5).clamp(0.0, 1.0)
+    }
+
+    /// The authors on screen: (index, world position, opacity), for their name labels.
+    pub fn labels(&self) -> Vec<(u32, [f32; 2], f32)> {
+        self.actors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let alpha = self.actor_alpha(a);
+                (alpha > 0.0).then_some((i as u32, a.pos, alpha))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Action::*;
+
+    fn sample() -> Sim {
+        let mut s = Sim::new();
+        s.add_commit(1000.0, "ann", &[("README.md", Add), ("src/main.rs", Add)]);
+        s.add_commit(2000.0, "bob", &[("src/lib.rs", Add), ("src/util/io.rs", Add)]);
+        s.add_commit(3000.0, "ann", &[("src/main.rs", Modify), ("README.md", Delete)]);
+        s
+    }
+
+    #[test]
+    fn seek_builds_the_tree_up_to_a_time() {
+        let mut s = sample();
+        s.seek(2500.0);
+        assert_eq!(s.live_files(), 4);
+        // root, src, src/util
+        assert_eq!(s.dirs.len(), 3);
+        assert_eq!(s.dirs[0].weight, 4);
+        assert_eq!(s.dirs[s.dir_ids["src"] as usize].weight, 3);
+        s.seek(3000.0);
+        assert_eq!(s.live_files(), 3);
+        assert!(s.at_end());
+        s.seek(0.0);
+        assert_eq!(s.live_files(), 0);
+        assert_eq!((s.start(), s.end(), s.commit_count(), s.author_count()), (1000.0, 3000.0, 3, 2));
+    }
+
+    #[test]
+    fn playing_reaches_the_same_state_as_seeking() {
+        let mut played = sample();
+        played.seconds_per_day = 0.001; // a day in a millisecond: the whole history in a few steps
+        for _ in 0..100 {
+            played.step(0.1);
+        }
+        assert!(played.at_end());
+        let mut sought = sample();
+        sought.seek(3000.0);
+        assert_eq!(played.live_files(), sought.live_files());
+        assert_eq!(played.dirs.len(), sought.dirs.len());
+        // and the motion has settled on the layout
+        for (a, b) in played.dirs.iter().zip(&sought.dirs) {
+            assert!((a.pos[0] - b.pos[0]).abs() < 0.5 && (a.pos[1] - b.pos[1]).abs() < 0.5, "{:?} vs {:?}", a.pos, b.pos);
+        }
+    }
+
+    #[test]
+    fn quiet_stretches_are_skipped() {
+        let mut s = Sim::new();
+        s.add_commit(0.0, "ann", &[("a", Add)]);
+        s.add_commit(365.0 * 86400.0, "ann", &[("b", Add)]);
+        s.seconds_per_day = 1.0;
+        // a year apart at a day a second, yet both land within a few real seconds
+        for _ in 0..40 {
+            s.step(0.1);
+        }
+        assert!(s.at_end());
+        assert_eq!(s.live_files(), 2);
+    }
+
+    #[test]
+    fn layout_spreads_siblings_and_places_files_on_a_spiral() {
+        let mut s = Sim::new();
+        s.add_commit(1.0, "ann", &[("a/x", Add), ("b/y", Add)]);
+        s.seek(1.0);
+        let (a, b) = (&s.dirs[s.dir_ids["a"] as usize], &s.dirs[s.dir_ids["b"] as usize]);
+        // two equal children sit on opposite sides of the root
+        let d = ((a.pos[0] + b.pos[0]).powi(2) + (a.pos[1] + b.pos[1]).powi(2)).sqrt();
+        assert!(d < 1e-3, "{:?} {:?}", a.pos, b.pos);
+        assert!(a.pos[0].hypot(a.pos[1]) > 15.0);
+        // spiral slots never coincide
+        let pts: Vec<[f32; 2]> = (0..50).map(spiral).collect();
+        for i in 0..pts.len() {
+            for j in 0..i {
+                assert!((pts[i][0] - pts[j][0]).hypot(pts[i][1] - pts[j][1]) > 1.5);
+            }
+        }
+    }
+
+    #[test]
+    fn draw_lists_branches_files_beams_and_authors() {
+        let mut s = sample();
+        s.seconds_per_day = 0.001;
+        s.step(0.05);
+        let mut out = Vec::new();
+        s.draw(&mut out);
+        let lines = out.iter().filter(|i| i.shape == LINE).count();
+        let discs = out.iter().filter(|i| i.shape == DISC).count();
+        assert!(lines >= 1 && discs >= 3, "{lines} lines, {discs} discs");
+        assert!(!s.labels().is_empty());
+        // a deleted file fades out
+        s.seek(3000.0);
+        s.draw(&mut out);
+        let files = out.iter().filter(|i| i.shape == DISC && i.width < AUTHOR_SIZE).count();
+        assert_eq!(files, 3);
+    }
+
+    #[test]
+    fn out_of_order_commits_are_sorted_and_colours_follow_extensions() {
+        let mut s = Sim::new();
+        s.add_commit(50.0, "ann", &[("b.rs", Add)]);
+        s.add_commit(10.0, "bob", &[("a.rs", Add)]);
+        assert_eq!((s.start(), s.end()), (10.0, 50.0));
+        assert_eq!(file_color("x/y.rs"), file_color("z.RS"));
+        assert_ne!(file_color("a.rs"), file_color("a.md"));
+        assert_eq!(Action::from_code(2), Delete);
+    }
+}

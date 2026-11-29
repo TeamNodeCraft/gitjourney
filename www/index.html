@@ -168,6 +168,20 @@
     #punch .cell span { display: block; border-radius: 50%; background: var(--accent); }
     #punch .h { text-align: left; }
 
+    #play-panel .play-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    #play-panel select, #play-panel button { font: inherit; font-size: 13px; padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer; }
+    #play-panel button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    #play-panel button:disabled { opacity: .5; cursor: default; }
+    #play-intro p { margin: 0 0 10px; }
+    #play-stage { position: relative; height: min(62vh, 560px); min-height: 280px; border-radius: 8px; overflow: hidden; background: #090a0e; margin-bottom: 10px; }
+    #play-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    #play-labels { pointer-events: none; }
+    #play-date { position: absolute; left: 14px; top: 10px; color: #fff; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; text-shadow: 0 1px 3px #000; pointer-events: none; }
+    #play-loading { position: absolute; right: 12px; top: 12px; color: #cfd3dc; font-size: 12px; background: rgb(0 0 0 / .5); padding: 3px 8px; border-radius: 6px; pointer-events: none; }
+    #play-seek { flex: 1; min-width: 140px; accent-color: var(--accent); }
+    .play-foot { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
+    #play-msg { color: var(--del); }
+
     footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 24px; }
     [hidden] { display: none !important; }
     @media (max-width: 560px) {
@@ -207,6 +221,37 @@
   <div id="status">Loading wasm…</div>
 
   <section id="result" hidden>
+    <div class="panel" id="play-panel">
+      <div class="chart-head"><h3>History playback</h3><span class="muted small" id="play-backend"></span></div>
+      <div id="play-intro">
+        <p class="muted small">Watch the project grow: every file a commit touched, by who touched it, Gource-style, drawn on your GPU (wgpu: WebGPU, or WebGL2).
+          GitHub gives a commit’s files one request at a time, so it plays the latest commits.</p>
+        <div class="play-row">
+          <select id="play-n" aria-label="How many commits"></select>
+          <button type="button" id="play-load" class="primary">Load playback</button>
+          <span id="play-cost" class="muted small"></span>
+        </div>
+      </div>
+      <div id="play-stage" hidden>
+        <canvas id="play-canvas"></canvas><canvas id="play-labels"></canvas>
+        <div id="play-date"></div>
+        <div id="play-loading" hidden></div>
+      </div>
+      <div id="play-controls" class="play-row" hidden>
+        <button type="button" id="play-toggle" aria-pressed="true">Pause</button>
+        <button type="button" id="play-restart">Restart</button>
+        <input type="range" id="play-seek" step="1" aria-label="Playback position">
+        <select id="play-speed" aria-label="Speed">
+          <option value="auto">Speed: auto (~1 min)</option>
+          <option value="0.05">1 day = 0.05 s</option>
+          <option value="0.25">1 day = 0.25 s</option>
+          <option value="1">1 day = 1 s</option>
+          <option value="4">1 day = 4 s</option>
+        </select>
+      </div>
+      <div class="play-foot"><span id="play-stats" class="muted small"></span><span id="play-msg" class="small"></span></div>
+    </div>
+
     <div class="panel">
       <div class="repo-head">
         <h2><a id="r-name" target="_blank" rel="noopener"></a></h2>

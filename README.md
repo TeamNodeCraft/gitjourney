@@ -12,6 +12,14 @@ Static web pages whose processing is Rust compiled to WebAssembly, run in the br
   Below: the last 12 months by day (streaks: `activity::days`) and a weekday × hour heatmap
   (`activity::punch`), plus a language breakdown on the repo card. These detail panels load after
   the main view, so a slow GitHub stats endpoint never holds the page up.
+- **History playback** (top of the tracker): a Gource-style animation of the latest commits, with
+  directories as a radial tree, files as dots coloured by extension, and authors beaming to the
+  files they touch. It is simulated in `core/src/gource.rs` (plain Rust, tested, runs under relax)
+  and drawn by `viz/` with wgpu, on WebGPU or else WebGL2. Each frame is one instanced draw call:
+  3,000 files take about 0.1 ms of CPU a frame. The renderer (577 KB gzipped) loads only when
+  someone opens the playback. GitHub gives a commit's files one request per commit, so it plays
+  the latest N commits: 10-40 without a token, up to 2,000 with one. Playback starts with the
+  oldest of them while the rest load.
 - `www/filter.html`: image filter demo. Nothing is uploaded.
 
 ### How long it takes
@@ -36,10 +44,14 @@ The network is the only slow part. Unauthenticated, the API allows 60 requests a
 takes 6 (more while GitHub computes stats), so about 8-10 repos an hour.
 
 ```
-core/   the processing: plain Rust, no web deps. Develop it here, under relax.
+core/   the processing and the playback simulation: plain Rust, no deps. Develop it under relax.
 web/    thin wasm layer: extern "C" exports over core (no wasm-bindgen)
-www/    index.html + tracker.js, filter.html + filter.js (load webapp_web.wasm)
+viz/    the playback renderer: wgpu + wasm-bindgen over core::gource
+www/    index.html + tracker.js + playback.js, filter.html + filter.js
 ```
+
+`build.sh` also needs the wasm-bindgen CLI at the version `viz/Cargo.toml` pins:
+`cargo install wasm-bindgen-cli --version 0.2.100 --locked`.
 
 ## Develop the processing with relax
 

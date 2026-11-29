@@ -1,6 +1,8 @@
 // GitHub tracker: fetches a public repo's stats from the GitHub API, builds its timeline in wasm
 // (webapp_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
 
+import { initPlayback, resetPlayback, playbackTokenChanged } from './playback.js';
+
 const $ = (s) => document.querySelector(s);
 const API = 'https://api.github.com';
 const CACHE_MS = 10 * 60 * 1000;
@@ -81,6 +83,7 @@ function showTokenState() {
   }
   state.append(s);
   $('#token-toggle').textContent = token ? 'Change' : 'Add a token';
+  playbackTokenChanged();
   $('#token-clear').disabled = !token;
 }
 
@@ -127,9 +130,9 @@ function cacheSet(key, d) {
 }
 
 /** GET path; `stats` endpoints answer 202 while GitHub computes them: retried with backoff. */
-async function gh(path, { stats = false, onWait } = {}) {
+async function gh(path, { stats = false, onWait, cache = true } = {}) {
   const key = 'gh:' + path;
-  const hit = cacheGet(key);
+  const hit = cache ? cacheGet(key) : undefined;
   if (hit !== undefined) return { data: hit, cached: true, requests: 0 };
   let requests = 0;
   for (let attempt = 0; ; attempt++) {
@@ -158,7 +161,7 @@ async function gh(path, { stats = false, onWait } = {}) {
     }
     if (!r.ok) throw new Error(`GitHub API error ${r.status}.`);
     const data = await r.json();
-    cacheSet(key, data);
+    if (cache) cacheSet(key, data);
     return { data, cached: false, requests };
   }
 }
@@ -284,6 +287,7 @@ async function track(input) {
     board.month = Math.max(0, model.months.findIndex((m) => latest >= m.from && latest < m.to));
     board.showAll = false;
     leave();
+    resetPlayback(repo);
     showSummary();
     $('#result').hidden = false;
     document.body.classList.add('loaded');
@@ -1166,6 +1170,7 @@ $('#token-clear').addEventListener('click', () => {
   showTokenState();
   if (model) showTiming();
 });
+initPlayback({ gh, fmt, hasToken: () => !!token, getRate: () => rate });
 $('#token-remember').addEventListener('change', (e) => { if (token) storeToken(token, e.target.checked); });
 showTokenState();
 $('#board-more').addEventListener('click', () => { board.showAll = !board.showAll; renderBoard(); });
