@@ -221,15 +221,17 @@
     @media (prefers-reduced-motion: reduce) { .date-val.in, .date-val.out { animation: none; } .date-val.out { display: none; } }
     #play-loading { position: absolute; left: 14px; top: 40px; color: #cfd3dc; font-size: 12px; background: rgb(0 0 0 / .5); padding: 3px 8px; border-radius: 6px; pointer-events: none; }
     /* the commit log: a blurred visor over the picture's right side */
-    #play-panel #log-toggle { position: absolute; right: 10px; top: 10px; z-index: 2; display: flex; align-items: center; gap: 6px;
+    .stage-tools { position: absolute; right: 10px; top: 10px; left: 150px; z-index: 2; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; pointer-events: none; }
+    .stage-tools > * { pointer-events: auto; }
+    #play-panel #log-toggle { display: flex; align-items: center; gap: 6px;
       padding: 4px 10px 4px 8px; border: 1px solid rgb(255 255 255 / .12); border-radius: 8px; color: #e8eaf0; font-size: 12px; font-weight: 600;
       background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
     #log-toggle svg { width: 10px; height: 10px; fill: currentColor; transition: transform .2s ease; }
     /* the eye: contributor names over the picture, off unless asked for */
-    #play-panel #names-toggle { position: absolute; right: 108px; top: 10px; z-index: 2; width: 30px; height: 27px; padding: 0; display: grid; place-items: center;
+    #play-panel #names-toggle { width: 30px; height: 27px; padding: 0; display: grid; place-items: center;
       border: 1px solid rgb(255 255 255 / .12); border-radius: 8px; color: #e8eaf0;
       background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
-    #play-panel #fs-toggle { position: absolute; right: 146px; top: 10px; z-index: 2; width: 30px; height: 27px; padding: 0; display: grid; place-items: center;
+    #play-panel #fs-toggle { width: 30px; height: 27px; padding: 0; display: grid; place-items: center;
       border: 1px solid rgb(255 255 255 / .12); border-radius: 8px; color: #e8eaf0;
       background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
     #fs-toggle svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
@@ -263,6 +265,12 @@
     @media (prefers-reduced-motion: reduce) { #play-log li.in { animation: none; } #log-toggle svg { transition: none; } }
     /* thin views (phones, narrow windows): the log runs along the bottom instead, the tree above it */
     #play-stage { container-type: size; container-name: stage; }
+    /* (narrow: the toolbar gets its own row under the date, the full width) */
+    @container stage (max-width: 480px) {
+      .stage-tools { left: 10px; top: 44px; gap: 6px; }
+      #play-panel #play-dim button { padding: 0 8px; }
+      #play-panel #log-toggle { padding: 4px 8px 4px 6px; }
+    }
     @container stage (max-width: 640px) {
       #play-log { top: auto; left: 10px; right: 10px; bottom: 10px; width: auto; height: 36%; }
       #play-log .log-scroll { -webkit-mask-image: linear-gradient(#000 80%, transparent); mask-image: linear-gradient(#000 80%, transparent); }
@@ -302,9 +310,11 @@
     #play-tip b { font-variant-numeric: tabular-nums; }
     #play-tip .msg { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #play-controls .play-hint { margin-right: auto; }
-    #play-dim { margin-left: auto; }
-    #play-panel #play-dim button { border: 0; border-radius: 0; padding: 4px 12px; }
-    #play-panel #play-dim button + button { border-left: 1px solid var(--line); }
+    /* the view switch, on the picture: frosted like the other buttons there */
+    #play-panel #play-dim { display: flex; height: 27px; border: 1px solid rgb(255 255 255 / .12); border-radius: 8px; overflow: hidden;
+      background: rgb(16 18 26 / .5); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+    #play-panel #play-dim button { border: 0; border-radius: 0; padding: 0 10px; font-size: 12px; font-weight: 600; color: #c9cdd8; background: transparent; }
+    #play-panel #play-dim button + button { border-left: 1px solid rgb(255 255 255 / .12); }
     #play-panel #play-dim button[aria-selected="true"] { background: var(--accent); color: #fff; }
     #play-stage.three-d #play-canvas { cursor: grab; touch-action: none; }
     #play-stage.three-d #play-canvas.turning { cursor: grabbing; }
@@ -458,9 +468,17 @@
         <div id="play-date"></div>
         <div id="play-loading" hidden></div>
         <!-- the commit log: each commit as the playhead passes it, newest on top -->
-        <button type="button" id="fs-toggle" aria-pressed="false" aria-label="Full screen" title="Full screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="fs-open" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><path class="fs-close" d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>
-        <button type="button" id="names-toggle" aria-pressed="false" aria-label="Show contributor names" title="Show contributor names"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="eye" d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12Z"/><circle class="eye" cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg></button>
-        <button type="button" id="log-toggle" aria-expanded="false" aria-controls="play-log"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5 L7.5 5 L3 8.5 Z"/></svg>Commits</button>
+        <!-- the picture's toolbar: full screen, the view (2D/3D/4D), names, the commit log -->
+        <div class="stage-tools">
+          <button type="button" id="fs-toggle" aria-pressed="false" aria-label="Full screen" title="Full screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="fs-open" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><path class="fs-close" d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>
+          <div class="seg" id="play-dim" role="tablist" aria-label="View">
+            <button type="button" role="tab" data-dim="2" aria-selected="true">2D</button>
+            <button type="button" role="tab" data-dim="3" aria-selected="false">3D</button>
+            <button type="button" role="tab" data-dim="4" aria-selected="false" title="The 2D tree with its recent past trailing behind it into the distance">4D</button>
+          </div>
+          <button type="button" id="names-toggle" aria-pressed="false" aria-label="Show contributor names" title="Show contributor names"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="eye" d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12Z"/><circle class="eye" cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg></button>
+          <button type="button" id="log-toggle" aria-expanded="false" aria-controls="play-log"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5 L7.5 5 L3 8.5 Z"/></svg>Commits</button>
+        </div>
         <div id="play-log" hidden><div class="log-scroll"><ol></ol></div></div>
         <!-- the loader: until the first picture is drawn, then it fades out -->
         <div id="play-loader" class="play-loader" hidden role="status" aria-live="polite">
@@ -502,11 +520,6 @@
       <div id="play-controls" class="play-row" hidden>
         <button type="button" id="play-restart">Restart</button>
         <span class="muted small play-hint">Drag the timeline to scrub · drag the bar’s handles to zoom · ← → step · Space plays</span>
-        <div class="seg" id="play-dim" role="tablist" aria-label="View">
-          <button type="button" role="tab" data-dim="2" aria-selected="true">2D</button>
-          <button type="button" role="tab" data-dim="3" aria-selected="false">3D</button>
-          <button type="button" role="tab" data-dim="4" aria-selected="false" title="The 2D tree with its recent past trailing behind it into the distance">4D</button>
-        </div>
         <select id="play-speed" aria-label="Speed">
           <option value="auto">Speed: auto (~10 commits/s)</option>
           <option value="0.25">1 day = 0.25 s</option>
