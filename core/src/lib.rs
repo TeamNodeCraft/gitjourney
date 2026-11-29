@@ -4,4 +4,5 @@
 
 pub mod activity;
 pub mod gource;
+pub mod loc;
 pub mod timeline;

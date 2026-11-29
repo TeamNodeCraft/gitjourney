@@ -126,8 +126,10 @@
 
     .small { font-size: 12px; }
     .langs { margin-top: 14px; }
-    .lang-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--grid); }
+    .lang-bar { display: flex; height: 10px; border-radius: 4px; overflow: hidden; background: var(--grid); }
     .lang-bar span { display: block; height: 100%; }
+    .code-head { margin-bottom: 6px; font-size: 13px; }
+    .code-head b { font-size: 18px; font-variant-numeric: tabular-nums; margin-right: 4px; }
     .lang-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; font-size: 12px; color: var(--muted); }
     .lang-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
 
@@ -196,6 +198,23 @@
     .play-foot { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
     #play-msg { color: var(--del); }
 
+    html { scroll-padding-top: 72px; }
+    .topbar { position: fixed; top: 0; left: 0; right: 0; z-index: 50; transform: translateY(-110%); transition: transform .18s ease;
+      background: color-mix(in srgb, var(--bg) 86%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+    .topbar.show { transform: none; }
+    .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 8px 16px; display: flex; align-items: center; gap: 20px; }
+    .topbar-logo { display: block; flex: none; line-height: 0; }
+    .topbar-logo img { height: 34px; width: auto; display: block; }
+    form.repo.compact { flex: 1; width: auto; max-width: 620px; gap: 6px; }
+    form.repo.compact input { font-size: 15px; padding: 8px 12px; border-radius: 8px; }
+    form.repo.compact button { font-size: 14px; padding: 0 16px; border-radius: 8px; }
+    @media (max-width: 560px) {
+      .topbar-inner { gap: 10px; padding: 6px 12px; }
+      .topbar-logo img { height: 24px; }
+      form.repo.compact input { font-size: 14px; padding: 7px 10px; }
+      form.repo.compact button { padding: 0 12px; }
+    }
+
     footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 24px; }
     [hidden] { display: none !important; }
     @media (max-width: 560px) {
@@ -205,6 +224,19 @@
   </style>
 </head>
 <body>
+<!-- the top bar: once the page scrolls past the main repo box, the wordmark and the box stay here -->
+<div id="topbar" class="topbar" inert>
+  <div class="topbar-inner">
+    <a href="#" class="topbar-logo" id="topbar-logo" aria-label="gitStory: back to the top"><picture>
+      <source srcset="brand/gitstory-dark.svg" media="(prefers-color-scheme: dark)">
+      <img src="brand/gitstory.svg" alt="gitStory" width="1870" height="671">
+    </picture></a>
+    <form class="repo compact" id="form2" autocomplete="off">
+      <input id="repo2" type="text" spellcheck="false" placeholder="github.com/owner/repo" aria-label="GitHub project address">
+      <button id="go2" type="submit">Track</button>
+    </form>
+  </div>
+</div>
 <main>
   <header class="hero">
     <h1><picture>
@@ -280,7 +312,10 @@
         <p class="desc" id="r-desc"></p>
       </div>
       <div class="stats" id="r-stats"></div>
-      <div class="langs" id="r-langs" hidden><div class="lang-bar" id="lang-bar"></div><div class="lang-legend" id="lang-legend"></div></div>
+      <div class="langs" id="r-langs" hidden>
+        <div class="code-head"><b id="code-total"></b> <span id="code-note" class="muted small"></span></div>
+        <div class="lang-bar" id="lang-bar"></div><div class="lang-legend" id="lang-legend"></div>
+      </div>
     </div>
 
     <div class="panel">
@@ -290,6 +325,7 @@
           <span><i style="background:color-mix(in srgb, var(--accent) 45%, transparent)"></i><span id="lg-bars">commits / week</span></span>
           <span><i style="background:var(--accent);height:2px;vertical-align:3px"></i><span id="lg-avg">4-week average</span></span>
           <span id="lg-churn"><i style="background:var(--add)"></i>lines added <i style="background:var(--del);margin-left:6px"></i>removed</span>
+          <span id="lg-loc"><i style="background:#8a5cd6"></i>lines of code (net added)</span>
           <span><i style="background:var(--release);width:2px"></i>release</span>
         </div>
       </div>

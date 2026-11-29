@@ -9,6 +9,9 @@
 //!   `git log --reverse --no-renames --name-status`, one commit per block:
 //!   `C<TAB>sha<TAB>unix-time<TAB>author<TAB>subject`, then `A|M|D|T<TAB>path` lines.
 //!   (No rename detection: that would need file contents. A rename is a D and an A.)
+//! - `GET /loc?repo=owner/name`: lines of code by language in the latest commit, as JSON
+//!   (`{"commit":…,"languages":[{"language":"Rust","files":…,"lines":…,"blank":…}…]}`), counted
+//!   from a depth-1 snapshot clone (this one with file contents), cached per commit.
 //! - `GET /health`: `gitstory-history 1`, for the page to find the helper.
 //!
 //! It listens on 127.0.0.1 only (HISTORY_ADDR to change it) and keeps its clones in
@@ -102,6 +105,116 @@ fn ensure_clone(repo: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// A depth-1 clone of the default branch (with file contents), made or refreshed as needed; and
+/// its head commit.
+fn ensure_snapshot(repo: &str) -> Result<(PathBuf, String), String> {
+    let dir = cache_dir().join(repo.replace('/', "__").to_ascii_lowercase() + ".head.git");
+    let lock = repo_lock(&format!("{repo}#head"));
+    let mut fetched = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !dir.join("HEAD").exists() {
+        std::fs::create_dir_all(cache_dir()).map_err(|e| e.to_string())?;
+        let tmp = dir.with_extension("partial");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut c = git(None);
+        c.args(["clone", "--bare", "--quiet", "--depth", "1"]).arg(format!("https://github.com/{repo}.git")).arg(&tmp);
+        run(c).map_err(|e| if e.contains("not found") || e.contains("could not read Username") { "not found (or private)".to_string() } else { e })?;
+        std::fs::rename(&tmp, &dir).map_err(|e| e.to_string())?;
+        *fetched = Some(Instant::now());
+    } else if fetched.map_or(true, |t| t.elapsed() > REFRESH) {
+        let head = String::from_utf8_lossy(&run({
+            let mut c = git(Some(&dir));
+            c.args(["symbolic-ref", "HEAD"]);
+            c
+        })?)
+        .trim()
+        .to_string();
+        let mut c = git(Some(&dir));
+        c.args(["fetch", "--quiet", "--depth", "1", "origin"]).arg(format!("+{head}:{head}"));
+        if let Err(e) = run(c) {
+            eprintln!("history: fetch {repo} (snapshot) failed, counting it as it is: {e}");
+        }
+        *fetched = Some(Instant::now());
+    }
+    let sha = String::from_utf8_lossy(&run({
+        let mut c = git(Some(&dir));
+        c.args(["rev-parse", "HEAD"]);
+        c
+    })?)
+    .trim()
+    .to_string();
+    Ok((dir, sha))
+}
+
+/// Lines of code by language in the latest commit, as JSON (cached per commit).
+fn loc(repo: &str) -> Result<String, String> {
+    static DONE: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+    let (dir, sha) = ensure_snapshot(repo)?;
+    let key = repo.to_ascii_lowercase();
+    if let Some((s, json)) = DONE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if *s == sha {
+            return Ok(json.clone());
+        }
+    }
+    // every counted file of the tree: (oid, path)
+    let tree = run({
+        let mut c = git(Some(&dir));
+        c.args(["ls-tree", "-r", "-z", "HEAD"]);
+        c
+    })?;
+    let mut files = Vec::new();
+    for entry in tree.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((meta, path)) = entry.split_once('\t') else { continue };
+        let mut m = meta.split(' ');
+        let (mode, kind, oid) = (m.next().unwrap_or(""), m.next().unwrap_or(""), m.next().unwrap_or(""));
+        // (blobs only, no symlinks; and only the languages counted)
+        if kind == "blob" && mode != "120000" && gitstory_core::loc::language_of(path).is_some() {
+            files.push((oid.to_string(), path.to_string()));
+        }
+    }
+    // their contents, streamed through one `git cat-file --batch`
+    let mut c = git(Some(&dir));
+    c.args(["cat-file", "--batch"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+    let mut child = c.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let oids: Vec<String> = files.iter().map(|(o, _)| o.clone()).collect();
+    let writer = std::thread::spawn(move || {
+        for o in oids {
+            if writeln!(stdin, "{o}").is_err() {
+                break;
+            }
+        }
+    });
+    let mut out = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    let mut tally = gitstory_core::loc::Tally::default();
+    let mut header = String::new();
+    let mut buf = Vec::new();
+    for (_, path) in &files {
+        header.clear();
+        if out.read_line(&mut header).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        // "<oid> blob <size>", or "<oid> missing"
+        let size: usize = match header.trim_end().rsplit(' ').next().and_then(|n| n.parse().ok()) {
+            Some(n) if header.contains(" blob ") => n,
+            _ => continue,
+        };
+        buf.resize(size + 1, 0);
+        out.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        tally.add(path, &buf[..size]);
+    }
+    let _ = writer.join();
+    let _ = child.wait();
+    let langs: Vec<String> = tally
+        .counts()
+        .iter()
+        .map(|c| format!(r#"{{"language":"{}","files":{},"lines":{},"blank":{}}}"#, c.language, c.files, c.lines, c.blank))
+        .collect();
+    let json = format!(r#"{{"commit":"{sha}","languages":[{}]}}"#, langs.join(","));
+    DONE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(key, (sha, json.clone()));
+    Ok(json)
+}
+
 /// The whole default branch, oldest first, with each commit's files.
 fn history(repo: &str) -> Result<Vec<u8>, String> {
     let dir = ensure_clone(repo)?;
@@ -175,7 +288,24 @@ fn handle(mut s: TcpStream) {
                 }
             }
         }
-        _ => respond(&mut s, "404 Not Found", "text/plain", b"GET /history?repo=owner/name", &[]),
+        ("GET", "/loc") => {
+            let Some(repo) = query_param(query, "repo").filter(|r| valid_repo(r)) else {
+                return respond(&mut s, "400 Bad Request", "text/plain", b"repo=owner/name", &[]);
+            };
+            let t = Instant::now();
+            match loc(&repo) {
+                Ok(json) => {
+                    eprintln!("history: {repo}: lines of code counted in {} ms", t.elapsed().as_millis());
+                    respond(&mut s, "200 OK", "application/json", json.as_bytes(), &[]);
+                }
+                Err(e) => {
+                    eprintln!("history: {repo} (loc): {e}");
+                    let status = if e.contains("not found") { "404 Not Found" } else { "502 Bad Gateway" };
+                    respond(&mut s, status, "text/plain", e.as_bytes(), &[]);
+                }
+            }
+        }
+        _ => respond(&mut s, "404 Not Found", "text/plain", b"GET /history?repo=owner/name or /loc?repo=owner/name", &[]),
     }
 }
 

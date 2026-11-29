@@ -198,6 +198,9 @@ version = "0.1.0"
 [[package]]
 name = "gitstory-history"
 version = "0.1.0"
+dependencies = [
+ "gitstory-core",
+]
 
 [[package]]
 name = "gitstory-viz"

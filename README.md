@@ -18,7 +18,11 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   and the top authors' weekly lanes. Drag across it to zoom, double-click to zoom out.
 - **Leaderboard** by week, month or all time; click an author for their detail, or list a
   period's commits.
-- **Last 12 months by day** (streaks), **when commits happen** (weekday × hour), languages.
+- **Lines of code by language** (Rust, C, C++, headers, JS, Python, …) on the overview: counted
+  in the latest commit by the history helper (non-blank lines), or, without it, estimated from
+  GitHub's bytes per language (marked ≈). The timeline adds a **lines-of-code band**: the running
+  total of lines added minus removed, week by week (from GitHub's stats, so its top authors).
+- **Last 12 months by day** (streaks) and **when commits happen** (weekday × hour).
 
 ## Where the data comes from
 
@@ -43,7 +47,9 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
 A small server (standard library only) that keeps a history-only clone (`--filter=blob:none`:
 commits and trees, no file contents) per repository and answers
 `GET http://127.0.0.1:8787/history?repo=owner/name` with `git log --name-status` for the
-default branch. It listens on 127.0.0.1 only and clones public repositories only. Clones live in
+default branch, and `GET /loc?repo=owner/name` with lines of code by language in the latest
+commit (counted from a depth-1 snapshot clone, cached per commit; `core/src/loc.rs`). It listens
+on 127.0.0.1 only and clones public repositories only. Clones live in
 `~/.cache/gitstory-history` (`HISTORY_CACHE` to change it).
 
 ```sh

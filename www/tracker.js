@@ -1,14 +1,14 @@
 // GitHub tracker: fetches a public repo's stats from the GitHub API, builds its timeline in wasm
 // (gitstory_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
 
-import { initPlayback, resetPlayback, playbackTokenChanged } from './playback.js';
+import { initPlayback, resetPlayback, playbackTokenChanged, historyHelper } from './playback.js';
 
 const $ = (s) => document.querySelector(s);
 const API = 'https://api.github.com';
 const CACHE_MS = 10 * 60 * 1000;
 const LANES = 12; // contributor rows drawn
 // the wasm result's layout (Timeline::encode)
-const HEADER = 8, WEEK_FIELDS = 6, CONTRIB_FIELDS = 6;
+const HEADER = 8, WEEK_FIELDS = 7, CONTRIB_FIELDS = 6; // (Timeline::encode: keep in step with core/src/timeline.rs)
 const WEEK_S = 7 * 86400;
 const ENTRY_FIELDS = 5; // a leaderboard entry (timeline::encode_board)
 const BOARD_TOP = 25; // rows shown before "Show all"
@@ -202,7 +202,7 @@ function buildTimeline(p) {
   const weeks = [];
   for (let i = 0; i < p.W; i++) {
     const o = HEADER + i * WEEK_FIELDS;
-    weeks.push({ commits: out[o], additions: out[o + 1], deletions: out[o + 2], active: out[o + 3], smooth: out[o + 4], cumulative: out[o + 5] });
+    weeks.push({ commits: out[o], additions: out[o + 1], deletions: out[o + 2], active: out[o + 3], smooth: out[o + 4], cumulative: out[o + 5], netLines: out[o + 6] });
   }
   const contributors = [];
   for (let i = 0; i < p.C; i++) {
@@ -232,6 +232,7 @@ async function track(input) {
   loading = true;
   $('#go').disabled = true;
   $('#repo').value = repo;
+  $('#repo2').value = repo;
   history.replaceState(null, '', `?repo=${encodeURIComponent(repo)}`);
   setStatus(`Fetching ${repo}…`);
   const t0 = performance.now();
@@ -795,6 +796,16 @@ const EXTRAS = {
     path: (repo) => `/repos/${repo}/languages`, stats: false,
     process: (d) => (d && typeof d === 'object' && Object.keys(d).length ? d : null), render: () => renderLanguages(),
   },
+  // lines of code counted by the history helper, when it runs (no API request)
+  loc: {
+    fetch: async (repo) => {
+      const base = await historyHelper();
+      if (!base) return null;
+      const r = await fetch(`${base}/loc?repo=${encodeURIComponent(repo)}`, { cache: 'no-store' });
+      return r.ok ? r.json() : null;
+    },
+    process: (d) => (d && Array.isArray(d.languages) && d.languages.length ? d : null), render: () => renderLanguages(),
+  },
 };
 
 async function fetchExtra(m, name) {
@@ -803,7 +814,7 @@ async function fetchExtra(m, name) {
   m[name] = null;
   spec.render();
   try {
-    const r = await gh(spec.path(m.repo), { stats: spec.stats });
+    const r = spec.fetch ? { data: await spec.fetch(m.repo), requests: 0 } : await gh(spec.path(m.repo), { stats: spec.stats });
     if (model !== m) return;
     m.timing.extraRequests = (m.timing.extraRequests ?? 0) + r.requests;
     const t = performance.now();
@@ -839,33 +850,54 @@ function extraPlaceholder(el, name, empty) {
   return true;
 }
 
-const LANG_COLORS = ['#2f6fde', '#2e9e5b', '#c98a12', '#d0483f', '#8a5cd6', '#1b9aaa', '#9a9a93'];
+const LANG_COLORS = ['#2f6fde', '#2e9e5b', '#c98a12', '#d0483f', '#8a5cd6', '#1b9aaa', '#d96aa6', '#7a8a3a', '#9a9a93'];
+/** average bytes per line, for estimating lines from GitHub's byte counts (rough, by language) */
+const BYTES_PER_LINE = {
+  Rust: 40, C: 28, 'C++': 31, 'Objective-C': 35, 'Objective-C++': 35, 'C#': 33, Go: 26, Java: 34, Kotlin: 33,
+  Swift: 33, JavaScript: 31, TypeScript: 32, Python: 33, Ruby: 28, PHP: 33, Lua: 30, Shell: 30,
+  HTML: 45, CSS: 25, SCSS: 25, Vue: 35, Svelte: 35, Makefile: 30, CMake: 33, Dockerfile: 35, WGSL: 30,
+  GLSL: 30, HLSL: 30, Metal: 30, Assembly: 22, Zig: 30, Haskell: 30, Scala: 32, Dart: 32,
+};
 
+/** Lines of code by language: counted by the history helper, or estimated from GitHub's bytes. */
 function renderLanguages() {
   const box = $('#r-langs');
-  const langs = model.languages ? Object.entries(model.languages).filter(([, b]) => b > 0).sort((a, b) => b[1] - a[1]) : [];
-  box.hidden = !langs.length;
-  if (!langs.length) return;
-  const total = langs.reduce((s, [, b]) => s + b, 0);
-  const shown = langs.slice(0, 6);
-  const rest = langs.slice(6).reduce((s, [, b]) => s + b, 0);
-  if (rest) shown.push(['Other', rest]);
+  let rows = [], note = '';
+  if (model.loc) {
+    rows = model.loc.languages.map((l) => ({ name: l.language, lines: l.lines - l.blank, files: l.files }));
+    note = `lines of code, counted by the history helper (non-blank lines) at ${model.loc.commit.slice(0, 7)}`;
+  } else if (model.languages) {
+    rows = Object.entries(model.languages)
+      .filter(([, b]) => b > 0)
+      .map(([name, bytes]) => ({ name, lines: Math.round(bytes / (BYTES_PER_LINE[name] ?? 32)), est: true }));
+    note = 'lines of code, estimated from GitHub’s byte counts. Run the history helper for exact counts.';
+  }
+  rows = rows.filter((r) => r.lines > 0).sort((a, b) => b.lines - a.lines);
+  box.hidden = !rows.length;
+  if (!rows.length) return;
+  const total = rows.reduce((s, r) => s + r.lines, 0);
+  const shown = rows.slice(0, 8);
+  const rest = rows.slice(8).reduce((s, r) => s + r.lines, 0);
+  if (rest) shown.push({ name: 'Other', lines: rest });
+  $('#code-total').textContent = `${model.loc ? '' : '≈ '}${fmt.format(total)}`;
+  $('#code-note').textContent = note;
   const bar = $('#lang-bar'), legend = $('#lang-legend');
   bar.innerHTML = legend.innerHTML = '';
-  shown.forEach(([name, bytes], i) => {
-    const pct = (bytes / total) * 100;
+  shown.forEach((r, i) => {
+    const pct = (r.lines / total) * 100;
     const color = LANG_COLORS[Math.min(i, LANG_COLORS.length - 1)];
     const seg = document.createElement('span');
     seg.style.width = pct + '%';
     seg.style.background = color;
-    seg.title = `${name}: ${pct.toFixed(1)}%`;
+    seg.title = `${r.name}: ${model.loc ? '' : '≈ '}${fmt.format(r.lines)} lines${r.files ? ` in ${fmt.format(r.files)} files` : ''} (${pct.toFixed(1)}%)`;
     bar.append(seg);
     const l = document.createElement('span');
     l.innerHTML = '<i></i><b></b> <span></span>';
     l.querySelector('i').style.background = color;
-    l.querySelector('b').textContent = name;
+    l.querySelector('b').textContent = r.name;
     l.querySelector('b').style.fontWeight = '500';
-    l.querySelector('span').textContent = pct < 0.1 ? '<0.1%' : pct.toFixed(1) + '%';
+    l.querySelector('span').textContent = `${model.loc ? '' : '≈ '}${compact.format(r.lines)} · ${pct < 0.1 ? '<0.1' : pct.toFixed(1)}%`;
+    l.title = seg.title;
     legend.append(l);
   });
 }
@@ -1007,7 +1039,10 @@ function draw() {
   const L = narrow ? 86 : 132, R = 10;
   const lanes = tl.contributors.filter((x) => x.commits > 0).slice(0, LANES);
   const H_COM = narrow ? 170 : 220, H_CH = hasChurn ? (narrow ? 70 : 90) : 0, LANE = 16, AX = 24, GAP = 16;
-  const yCom = 8, yCh = yCom + H_COM + GAP, yLanes = yCh + H_CH + (hasChurn ? GAP : 0) + 6;
+  // (lines of code over time: from the weekly churn, so only where GitHub gives it)
+  const H_LOC = hasChurn ? (narrow ? 48 : 60) : 0;
+  const yCom = 8, yCh = yCom + H_COM + GAP, yLoc = yCh + H_CH + (hasChurn ? GAP : 0);
+  const yLanes = yLoc + H_LOC + (H_LOC ? GAP : 0) + 6;
   const yAx = yLanes + lanes.length * LANE + 4;
   const cssH = yAx + AX;
   canvas.width = Math.round(cssW * dpr);
@@ -1110,6 +1145,46 @@ function draw() {
     ctx.fillText(series.daily ? 'lines/wk √' : 'lines √', L - 6, mid);
   }
 
+  // lines of code over time: the running total of lines added minus removed, week by week
+  if (H_LOC) {
+    const vals = tl.weeks.map((w) => w.netLines);
+    const lo = Math.min(0, ...vals), hi = Math.max(1, ...vals);
+    const yL = (v) => yLoc + H_LOC - ((v - lo) / (hi - lo)) * H_LOC;
+    const LOC_COLOR = '#8a5cd6';
+    ctx.strokeStyle = c.grid;
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(L, Math.round(yL(0)) + 0.5); ctx.lineTo(cssW - R, Math.round(yL(0)) + 0.5); ctx.stroke();
+    clipPlot();
+    ctx.beginPath();
+    let started = false;
+    tl.weeks.forEach((w, i) => {
+      const a = xT(weeksTs[i]), b = xT(weeksTs[i] + WEEK_S), y = yL(w.netLines);
+      if (!started) { ctx.moveTo(a, yL(0)); started = true; }
+      ctx.lineTo(a, y);
+      ctx.lineTo(b, y);
+    });
+    if (started) {
+      ctx.lineTo(xT(weeksTs[weeksTs.length - 1] + WEEK_S), yL(0));
+      ctx.closePath();
+      ctx.fillStyle = withAlpha(LOC_COLOR, 0.35);
+      ctx.fill();
+    }
+    ctx.strokeStyle = withAlpha(LOC_COLOR, 0.9);
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    tl.weeks.forEach((w, i) => {
+      const a = xT(weeksTs[i]), b = xT(weeksTs[i] + WEEK_S), y = yL(w.netLines);
+      i ? ctx.lineTo(a, y) : ctx.moveTo(a, y);
+      ctx.lineTo(b, y);
+    });
+    ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = c.muted;
+    ctx.textAlign = 'right';
+    ctx.fillText(compact.format(hi), L - 6, yLoc + 6);
+    ctx.fillText('lines of code', L - 6, yLoc + H_LOC - 6);
+  }
+
   // contributor lanes (weekly): one row per top author, each week shaded by their commits
   const W0 = packed.W;
   lanes.forEach((ct, li) => {
@@ -1154,6 +1229,7 @@ function draw() {
   const zoomed = !!zoom;
   $('#zoom-reset').hidden = !zoomed;
   $('#lg-bars').textContent = `commits / ${unit}`;
+  $('#lg-loc').hidden = !hasChurn;
   $('#lg-avg').textContent = series.daily ? '7-day average' : '4-week average';
   $('#chart-res').textContent = `${series.daily ? 'Daily' : 'Weekly'} · ${zoomed ? 'double-click or Reset to zoom out' : 'drag across to zoom in'}`;
   model.timing.render = performance.now() - t0;
@@ -1211,7 +1287,10 @@ function hover(e) {
     rows.push(['Commits', fmt.format(w.commits)], ['4-week average', w.smooth.toFixed(1)]);
   }
   rows.push(['Active authors (week)', fmt.format(w.active)]);
-  if (model.hasChurn) rows.push(['Lines (week)', `+${fmt.format(w.additions)} / −${fmt.format(w.deletions)}`]);
+  if (model.hasChurn) {
+    rows.push(['Lines (week)', `+${fmt.format(w.additions)} / −${fmt.format(w.deletions)}`]);
+    rows.push(['Lines of code (net)', fmt.format(w.netLines)]);
+  }
   rows.push(['Total so far', fmt.format(w.cumulative)]);
   const li = Math.floor((my - yLanes) / LANE);
   let who = '';
@@ -1298,7 +1377,19 @@ function leave() {
 // ------------------------------------------------------------ wiring
 
 $('#form').addEventListener('submit', (e) => { e.preventDefault(); track($('#repo').value); });
-$('#repo').addEventListener('input', () => { $('#go').disabled = loading || !wasm || !$('#repo').value.trim(); });
+// the top bar: shown once the main repo box has scrolled away; its box and the main one stay in step
+$('#form2').addEventListener('submit', (e) => { e.preventDefault(); track($('#repo2').value); });
+$('#repo2').addEventListener('input', () => { $('#repo').value = $('#repo2').value; $('#go').disabled = loading || !wasm || !$('#repo').value.trim(); });
+$('#topbar-logo').addEventListener('click', (e) => { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); });
+new IntersectionObserver(([e]) => {
+  const show = !e.isIntersecting && e.boundingClientRect.top < 0;
+  const bar = $('#topbar');
+  bar.classList.toggle('show', show);
+  bar.inert = !show;
+  if (show) $('#repo2').value = $('#repo').value;
+}).observe($('#form'));
+$('#repo').addEventListener('input', () => {
+  $('#repo2').value = $('#repo').value; $('#go').disabled = loading || !wasm || !$('#repo').value.trim(); });
 for (const b of document.querySelectorAll('.examples button')) b.addEventListener('click', () => track(b.dataset.repo));
 $('#canvas').addEventListener('mousemove', hover);
 $('#canvas').addEventListener('mouseleave', leave);
@@ -1357,6 +1448,7 @@ initPlayback({
   gh, fmt, hasToken: () => !!token, getRate: () => rate,
   // (the tracker's weekly commit counts: the playback's density bars over all time, free)
   weekly: () => (model ? { weeksTs: model.weeksTs, commits: model.tl.weeks.map((w) => w.commits) } : null),
+  daily: () => (model && model.daily ? { startTs: model.daily.startTs, counts: model.daily.counts } : null),
 });
 $('#token-remember').addEventListener('change', (e) => { if (token) storeToken(token, e.target.checked); });
 showTokenState();

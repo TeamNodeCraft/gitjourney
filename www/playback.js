@@ -119,16 +119,21 @@ export function resetPlayback(newRepo) {
   findHelper();
 }
 
+/** The history helper's base URL, or null: the tracker asks it for lines of code too. */
+export async function historyHelper() {
+  return helper ?? (await findHelper());
+}
+
 /** Looks for the history helper (a quick local request); remembers the one that answers. */
 async function findHelper() {
   for (const base of HELPERS) {
     try {
       const r = await fetch(base + '/health', { signal: AbortSignal.timeout(500), cache: 'no-store' });
-      if (r.ok && (await r.text()).startsWith('gitstory-history')) { helper = base; showCost(); return base; }
+      if (r.ok && (await r.text()).startsWith('gitstory-history')) { helper = base; if (deps) showCost(); return base; }
     } catch {}
   }
   helper = null;
-  showCost();
+  if (deps) showCost();
   return null;
 }
 
@@ -940,10 +945,29 @@ function drawScrub() {
   const nb = Math.max(12, Math.floor((w - 2 * SCRUB_PAD) / 4));
   const bins = new Float64Array(nb);
   const binOf = (ts) => Math.min(nb - 1, Math.max(0, Math.floor(((ts - t0) / (t1 - t0)) * nb)));
-  const weekly = deps.weekly();
-  if (weekly && weekly.weeksTs.length) {
-    // (the tracker's weekly counts: the whole range without listing it)
-    weekly.weeksTs.forEach((ws, i) => { if (ws + 7 * 86400 >= t0 && ws <= t1) bins[binOf(ws + 3.5 * 86400)] += weekly.commits[i]; });
+  // Where the commits fall. Best: the commits themselves, when every one is known (the helper, or
+  // a finished listing). Else the tracker's counts, spread over the time they cover: by day where
+  // its daily data reaches (the last 12 months), by week before that.
+  const spread = (from, span, n) => {
+    if (!n || from + span <= t0 || from >= t1) return;
+    const a = Math.max(from, t0), b = Math.min(from + span, t1);
+    const i0 = binOf(a), i1 = binOf(b - 1e-6);
+    for (let i = i0; i <= i1; i++) {
+      const lo = Math.max(a, t0 + (i / nb) * (t1 - t0)), hi = Math.min(b, t0 + ((i + 1) / nb) * (t1 - t0));
+      bins[i] += (n * Math.max(0, hi - lo)) / span;
+    }
+  };
+  const weekly = deps.weekly(), daily = deps.daily();
+  if (plan.length && listing.nextPage < 1) {
+    for (const cm of plan) bins[binOf(cm.ts)]++;
+  } else if (weekly && weekly.weeksTs.length) {
+    const dailyFrom = daily ? daily.startTs : Infinity;
+    weekly.weeksTs.forEach((ws, i) => {
+      // (weeks the daily data covers are drawn from it instead)
+      const end = Math.min(ws + 7 * 86400, dailyFrom);
+      if (end > ws) spread(ws, end - ws, (weekly.commits[i] * (end - ws)) / (7 * 86400));
+    });
+    if (daily) daily.counts.forEach((n, i) => spread(daily.startTs + i * 86400, 86400, n));
   } else {
     for (const cm of plan) bins[binOf(cm.ts)]++;
   }

@@ -22,6 +22,9 @@ pub struct Week {
     pub smooth: f32,
     /// commits up to and including this week
     pub cumulative: u64,
+    /// lines added minus lines removed up to and including this week: the size of the code
+    /// (of the top authors GitHub's stats list) over time
+    pub net_lines: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,10 +79,12 @@ pub fn build(n_weeks: usize, n_contrib: usize, data: &[u32]) -> Option<Timeline>
     }
     contributors.sort_by(|a, b| b.commits.cmp(&a.commits).then(a.index.cmp(&b.index)));
 
-    let (mut running, mut window) = (0u64, 0u64);
+    let (mut running, mut window, mut net) = (0u64, 0u64, 0i64);
     for w in 0..n_weeks {
         let commits = weeks[w].commits as u64;
         running += commits;
+        net += weeks[w].additions as i64 - weeks[w].deletions as i64;
+        weeks[w].net_lines = net;
         window += commits;
         if w >= SMOOTH_WEEKS {
             window -= weeks[w - SMOOTH_WEEKS].commits as u64;
@@ -100,14 +105,14 @@ pub fn build(n_weeks: usize, n_contrib: usize, data: &[u32]) -> Option<Timeline>
 
 /// f64s in the encoded header, then per week, then per contributor.
 pub const HEADER: usize = 8;
-pub const WEEK_FIELDS: usize = 6;
+pub const WEEK_FIELDS: usize = 7;
 pub const CONTRIB_FIELDS: usize = 6;
 
 impl Timeline {
     /// The flat form the page reads (all f64; -1 for None):
     /// header `[busiest, first_active, last_active, max_commits, max_additions, max_deletions,
     /// max_active, total_commits]`, then per week `[commits, additions, deletions, active, smooth,
-    /// cumulative]`, then per ranked contributor `[index, commits, additions, deletions, first, last]`.
+    /// cumulative, net_lines]`, then per ranked contributor `[index, commits, additions, deletions, first, last]`.
     pub fn encode(&self, out: &mut Vec<f64>) {
         let opt = |o: Option<usize>| o.map_or(-1.0, |v| v as f64);
         let max = |f: fn(&Week) -> f64| self.weeks.iter().map(f).fold(0.0, f64::max);
@@ -124,7 +129,7 @@ impl Timeline {
             self.weeks.last().map_or(0.0, |w| w.cumulative as f64),
         ]);
         for w in &self.weeks {
-            out.extend([w.commits as f64, w.additions as f64, w.deletions as f64, w.active as f64, w.smooth as f64, w.cumulative as f64]);
+            out.extend([w.commits as f64, w.additions as f64, w.deletions as f64, w.active as f64, w.smooth as f64, w.cumulative as f64, w.net_lines as f64]);
         }
         for c in &self.contributors {
             let o = |v: Option<u32>| v.map_or(-1.0, |v| v as f64);
@@ -329,6 +334,9 @@ mod tests {
         assert_eq!((t.weeks[2].additions, t.weeks[2].deletions), (45, 7));
         let cum: Vec<u64> = t.weeks.iter().map(|w| w.cumulative).collect();
         assert_eq!(cum, [0, 2, 7, 10]);
+        // lines: +10 -1, then +45 -7, then +1 -9
+        let net: Vec<i64> = t.weeks.iter().map(|w| w.net_lines).collect();
+        assert_eq!(net, [0, 9, 47, 39]);
     }
 
     #[test]
@@ -382,7 +390,7 @@ mod tests {
         assert_eq!(out.len(), HEADER + 4 * WEEK_FIELDS + 2 * CONTRIB_FIELDS);
         assert_eq!(&out[..HEADER], &[2.0, 1.0, 3.0, 5.0, 45.0, 9.0, 2.0, 10.0]);
         let w2 = &out[HEADER + 2 * WEEK_FIELDS..HEADER + 3 * WEEK_FIELDS];
-        assert_eq!(w2, &[5.0, 45.0, 7.0, 2.0, (7.0f32 / 3.0) as f64, 7.0]);
+        assert_eq!(w2, &[5.0, 45.0, 7.0, 2.0, (7.0f32 / 3.0) as f64, 7.0, 47.0]);
         let c = &out[HEADER + 4 * WEEK_FIELDS..];
         assert_eq!(&c[..CONTRIB_FIELDS], &[1.0, 7.0, 41.0, 11.0, 2.0, 3.0]);
     }

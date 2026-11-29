@@ -7,6 +7,10 @@ edition = "2021"
 # commit touched) from a history-only git clone, so the page needs no GitHub API requests for it.
 # Standard library only; runs with `cargo run -p gitstory-history` or under relax.
 
+[dependencies]
+# (the line counting: no external dependencies there either)
+gitstory-core = { path = "../core" }
+
 [[bin]]
 name = "gitstory-history"
 path = "src/main.rs"
