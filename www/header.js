@@ -12,8 +12,9 @@ new IntersectionObserver(([e]) => {
   if (show) $('#repo2').value = $('#repo').value;
 }).observe($('#form'));
 
-// The Support note: opens as a dialog (Esc, Close, or a click outside it closes it).
+// The Support (and About: the logo) note: opens as a dialog (Esc, Close, or a click outside it closes it).
 const support = $('#support');
 $('#support-open')?.addEventListener('click', () => support?.showModal());
+$('#logo-about')?.addEventListener('click', () => support?.showModal());
 support?.addEventListener('click', (e) => { if (e.target === support) support.close(); });
 $('#support-close')?.addEventListener('click', () => support?.close());
