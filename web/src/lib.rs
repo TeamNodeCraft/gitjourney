@@ -87,6 +87,66 @@ pub extern "C" fn leaderboard_build(from: usize, to: usize) -> i32 {
     })
 }
 
+thread_local! {
+    /// days_summary / punch_summary / author_detail's result, read through result_ptr
+    static RESULT: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+fn put_result(values: impl IntoIterator<Item = f64>) -> i32 {
+    RESULT.with(|out| {
+        let mut out = out.borrow_mut();
+        out.clear();
+        out.extend(values);
+        out.len() as i32
+    })
+}
+
+/// Where the last days_summary / punch_summary / author_detail's f64s are.
+#[no_mangle]
+pub extern "C" fn result_ptr() -> *const f64 {
+    RESULT.with(|out| out.borrow().as_ptr())
+}
+
+/// Summarises `len` daily commit counts (oldest first): 7 f64s at result_ptr,
+/// `[total, active, longest_streak, longest_end, current_streak, busiest, max]` (-1 for None).
+///
+/// # Safety
+/// `ptr..ptr+len` must be a buffer from `alloc_u32`.
+#[no_mangle]
+pub unsafe extern "C" fn days_summary(ptr: *const u32, len: usize) -> i32 {
+    let counts = if len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
+    let d = webapp_core::activity::days(counts);
+    let o = |v: Option<usize>| v.map_or(-1.0, |v| v as f64);
+    put_result([d.total as f64, d.active as f64, d.longest_streak as f64, o(d.longest_end), d.current_streak as f64, o(d.busiest), d.max as f64])
+}
+
+/// Summarises a 168-cell punch card (day * 24 + hour): 36 f64s at result_ptr,
+/// `[total, peak_day, peak_hour, max, weekend, by_day x7, by_hour x24]`, or -1 for a bad length.
+///
+/// # Safety
+/// `ptr..ptr+len` must be a buffer from `alloc_u32`.
+#[no_mangle]
+pub unsafe extern "C" fn punch_summary(ptr: *const u32, len: usize) -> i32 {
+    let cells = if len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
+    let Some(p) = webapp_core::activity::punch(cells) else { return -1 };
+    let o = |v: Option<usize>| v.map_or(-1.0, |v| v as f64);
+    let head = [p.total as f64, o(p.peak_day), o(p.peak_hour), p.max as f64, p.weekend as f64];
+    put_result(head.into_iter().chain(p.by_day.map(|v| v as f64)).chain(p.by_hour.map(|v| v as f64)))
+}
+
+/// Contributor `index`'s detail over the stats the last timeline_build was given: 9 f64s at
+/// result_ptr (timeline::encode_author), or -1.
+#[no_mangle]
+pub extern "C" fn author_detail(index: usize) -> i32 {
+    STATS.with(|s| {
+        let s = s.borrow();
+        let Some(a) = timeline::author(s.weeks, s.contribs, &s.data, index) else { return -1 };
+        let mut v = Vec::new();
+        timeline::encode_author(&a, &mut v);
+        put_result(v)
+    })
+}
+
 /// Where the last leaderboard_build's f64s are.
 #[no_mangle]
 pub extern "C" fn leaderboard_ptr() -> *const f64 {

@@ -190,9 +190,92 @@ pub fn encode_board(board: &[Entry], out: &mut Vec<f64>) {
     }
 }
 
+/// One author's whole history, for the leaderboard's detail row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuthorDetail {
+    pub commits: u64,
+    pub additions: u64,
+    pub deletions: u64,
+    pub active_weeks: u32,
+    /// the most consecutive weeks with commits
+    pub longest_streak: u32,
+    pub first: Option<u32>,
+    pub last: Option<u32>,
+    /// their week with the most commits (the earliest of ties), and its commits
+    pub best_week: Option<u32>,
+    pub best: u32,
+}
+
+/// f64s per encoded AuthorDetail (`encode_author`).
+pub const AUTHOR_FIELDS: usize = 9;
+
+/// Contributor `index`'s detail; None for a bad length or index.
+pub fn author(n_weeks: usize, n_contrib: usize, data: &[u32], index: usize) -> Option<AuthorDetail> {
+    if Some(data.len()) != n_weeks.checked_mul(n_contrib).and_then(|n| n.checked_mul(FIELDS)) || index >= n_contrib {
+        return None;
+    }
+    let row = &data[index * n_weeks * FIELDS..(index + 1) * n_weeks * FIELDS];
+    let mut a = AuthorDetail::default();
+    let mut run = 0;
+    for (w, f) in row.chunks_exact(FIELDS).enumerate() {
+        a.commits += f[0] as u64;
+        a.additions += f[1] as u64;
+        a.deletions += f[2] as u64;
+        if f[0] > 0 {
+            a.active_weeks += 1;
+            a.first.get_or_insert(w as u32);
+            a.last = Some(w as u32);
+            run += 1;
+            a.longest_streak = a.longest_streak.max(run);
+            if f[0] > a.best {
+                a.best = f[0];
+                a.best_week = Some(w as u32);
+            }
+        } else {
+            run = 0;
+        }
+    }
+    Some(a)
+}
+
+/// `[commits, additions, deletions, active_weeks, longest_streak, first, last, best_week, best]`,
+/// -1 for None.
+pub fn encode_author(a: &AuthorDetail, out: &mut Vec<f64>) {
+    let o = |v: Option<u32>| v.map_or(-1.0, |v| v as f64);
+    out.clear();
+    out.extend([
+        a.commits as f64,
+        a.additions as f64,
+        a.deletions as f64,
+        a.active_weeks as f64,
+        a.longest_streak as f64,
+        o(a.first),
+        o(a.last),
+        o(a.best_week),
+        a.best as f64,
+    ]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn author_detail() {
+        // contributor 1: weeks 2 (4 commits) and 3 (3)
+        let a = author(4, 2, &sample(), 1).unwrap();
+        assert_eq!((a.commits, a.additions, a.deletions), (7, 41, 11));
+        assert_eq!((a.active_weeks, a.longest_streak, a.first, a.last), (2, 2, Some(2), Some(3)));
+        assert_eq!((a.best_week, a.best), (Some(2), 4));
+        // a gap breaks the streak
+        let data = [1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0];
+        let a = author(5, 1, &data, 0).unwrap();
+        assert_eq!((a.active_weeks, a.longest_streak), (4, 3));
+        assert!(author(4, 2, &sample(), 2).is_none());
+        let mut out = Vec::new();
+        encode_author(&author(4, 2, &sample(), 0).unwrap(), &mut out);
+        assert_eq!(out, [3.0, 15.0, 6.0, 2.0, 2.0, 1.0, 2.0, 1.0, 2.0]);
+    }
 
     #[test]
     fn leaderboard_ranks_a_period() {

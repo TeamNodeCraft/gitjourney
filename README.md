@@ -7,6 +7,11 @@ Static web pages whose processing is Rust compiled to WebAssembly, run in the br
   draws it: commits per week with a 4-week average, lines added and removed, releases, and the
   top authors' activity lanes. Underneath, a leaderboard ranks authors by commits for a week, a
   month or all time (ranked in wasm: `timeline::leaderboard`). Click the timeline to pick a week.
+  Click an author for their detail (all-time weekly sparkline, streaks, best week, lines per
+  commit: `timeline::author`), and list the actual commits of the period (1 request, on demand).
+  Below: the last 12 months by day (streaks: `activity::days`) and a weekday × hour heatmap
+  (`activity::punch`), plus a language breakdown on the repo card. These detail panels load after
+  the main view, so a slow GitHub stats endpoint never holds the page up.
 - `www/filter.html`: image filter demo. Nothing is uploaded.
 
 ### How long it takes
@@ -15,13 +20,13 @@ Measured on bevyengine/bevy (500 authors × 369 weeks = 184,500 contributor-week
 
 | step | time |
 | --- | --- |
-| fetch (GitHub API) | 3.5 s cold; 10-16 ms from the tab's cache (10 min). A repo GitHub hasn't computed stats for answers 202 first: 10-25 s of retries |
+| fetch (GitHub API) | main view: 3 requests, 3.5 s cold; detail panels: 3 more, loaded after it; 10-16 ms from the tab's cache (10 min). A repo GitHub hasn't computed stats for answers 202 first: 10-25 s of retries |
 | pack JSON → u32s (JS) | 6-10 ms |
 | timeline (wasm) | 0.2-0.7 ms |
 | draw (canvas) | ~1 ms |
 
-The network is the only slow part. Unauthenticated, the API allows 60 requests an hour, which is
-about 20 repos.
+The network is the only slow part. Unauthenticated, the API allows 60 requests an hour: a repo
+takes 6 (more while GitHub computes stats), so about 8-10 repos an hour.
 
 ```
 core/   the processing: plain Rust, no web deps. Develop it here, under relax.

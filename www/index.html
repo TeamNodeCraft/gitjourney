@@ -100,6 +100,56 @@
       .period .hint { display: none; }
     }
 
+    .small { font-size: 12px; }
+    .langs { margin-top: 14px; }
+    .lang-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--grid); }
+    .lang-bar span { display: block; height: 100%; }
+    .lang-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; font-size: 12px; color: var(--muted); }
+    .lang-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+
+    .commits { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 12px; }
+    .commits-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .commits h4 { margin: 0; font-size: 14px; }
+    .commits-head button, .detail button, button.retry { font: inherit; font-size: 13px; padding: 4px 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer; }
+    .commits-head button:hover, .detail button:hover, button.retry:hover { border-color: var(--accent); }
+    #commit-list { list-style: none; margin: 8px 0 0; padding: 0; max-height: 420px; overflow-y: auto; }
+    #commit-list li { display: grid; grid-template-columns: 7.5em 20px minmax(0, 9em) minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 5px 0; border-bottom: 1px solid var(--grid); font-size: 13px; }
+    #commit-list time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    #commit-list img { width: 20px; height: 20px; border-radius: 50%; }
+    #commit-list .login, #commit-list .msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #commit-list .msg { color: var(--fg); }
+    #commit-list code { font-size: 12px; color: var(--muted); }
+    #commits-note { font-size: 12.5px; margin-top: 6px; }
+
+    table.board tbody tr:not(.detail):not(.board-empty) { cursor: pointer; }
+    table.board tbody tr.open td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+    tr.detail td { padding: 10px 8px 14px; background: color-mix(in srgb, var(--accent) 4%, transparent); }
+    .detail canvas { display: block; width: 100%; height: 56px; }
+    .detail .facts { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 8px 0; font-size: 13px; }
+    .detail .facts b { font-variant-numeric: tabular-nums; }
+
+    /* (the calendar needs ~760px: side by side only when both fit) */
+    .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 800px), 1fr)); gap: 16px; }
+    .cal-wrap { overflow-x: auto; padding-bottom: 4px; }
+    #cal { display: grid; grid-template-columns: 26px auto; gap: 4px 6px; width: max-content; font-size: 10px; color: var(--muted); }
+    #cal .months { display: grid; gap: 3px; grid-template-columns: repeat(var(--cols), 11px); height: 13px; }
+    #cal .months span { white-space: nowrap; }
+    #cal .wd { display: grid; grid-template-rows: repeat(7, 11px); gap: 3px; }
+    #cal .days { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 11px); grid-auto-columns: 11px; gap: 3px; }
+    #cal .days i, .cal-legend i { display: block; width: 11px; height: 11px; border-radius: 2px; cursor: pointer; }
+    .cal-legend { display: flex; align-items: center; gap: 3px; justify-content: flex-end; margin-top: 6px; }
+    .cal-legend i { display: inline-block; cursor: default; }
+    .lv0 { background: var(--grid); }
+    .lv1 { background: color-mix(in srgb, var(--accent) 30%, var(--grid)); }
+    .lv2 { background: color-mix(in srgb, var(--accent) 55%, var(--grid)); }
+    .lv3 { background: color-mix(in srgb, var(--accent) 78%, var(--grid)); }
+    .lv4 { background: var(--accent); }
+    #cal .days i.future { visibility: hidden; }
+    #punch { display: grid; grid-template-columns: 30px repeat(24, 18px); grid-auto-rows: 18px; gap: 2px; width: max-content; font-size: 10px; color: var(--muted); align-items: center; }
+    #punch .cell { display: grid; place-items: center; width: 18px; height: 18px; }
+    #punch .cell span { display: block; border-radius: 50%; background: var(--accent); }
+    #punch .h { text-align: left; }
+
     footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 24px; }
     [hidden] { display: none !important; }
     @media (max-width: 560px) {
@@ -132,6 +182,7 @@
         <p class="desc" id="r-desc"></p>
       </div>
       <div class="stats" id="r-stats"></div>
+      <div class="langs" id="r-langs" hidden><div class="lang-bar" id="lang-bar"></div><div class="lang-legend" id="lang-legend"></div></div>
     </div>
 
     <div class="panel">
@@ -171,6 +222,25 @@
         <tbody id="board-body"></tbody>
       </table>
       <div class="board-foot"><button type="button" id="board-more" hidden></button><span id="board-timing"></span></div>
+      <div class="commits">
+        <div class="commits-head"><h4 id="commits-title"></h4><button type="button" id="load-commits"></button></div>
+        <ol id="commit-list"></ol>
+        <div id="commits-note" class="muted"></div>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="panel">
+        <div class="chart-head"><h3>Last 12 months, by day</h3><span class="muted small">Click a day to rank its week</span></div>
+        <div class="cal-wrap"><div id="cal"></div></div>
+        <div class="cal-legend muted small">Less <i class="lv0"></i><i class="lv1"></i><i class="lv2"></i><i class="lv3"></i><i class="lv4"></i> More</div>
+        <div class="stats" id="cal-stats"></div>
+      </div>
+      <div class="panel">
+        <div class="chart-head"><h3>When commits happen</h3><span class="muted small">Hours in each committer’s time zone</span></div>
+        <div class="cal-wrap"><div id="punch"></div></div>
+        <div class="stats" id="punch-stats"></div>
+      </div>
     </div>
   </section>
 

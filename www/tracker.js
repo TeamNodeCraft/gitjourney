@@ -11,7 +11,9 @@ const WEEK_S = 7 * 86400;
 const ENTRY_FIELDS = 5; // a leaderboard entry (timeline::encode_board)
 const BOARD_TOP = 25; // rows shown before "Show all"
 // the leaderboard's period: mode, and the week / month index per mode
-const board = { mode: 'week', week: 0, month: 0, showAll: false };
+const board = { mode: 'week', week: 0, month: 0, showAll: false, open: null };
+// the commit list under the leaderboard: which period (and author) it shows, and its rows
+const commits = { key: null, author: null, items: null, capped: false, loading: false };
 
 let wasm = null;
 let model = null; // the shown repo: { repo, weeksTs, tl, packed, contribs, releases, hasChurn, timing }
@@ -161,6 +163,7 @@ async function track(input) {
       }),
       gh(`/repos/${repo}/releases?per_page=100`),
     ]);
+    const fetched = [info, stats, releases];
     const tFetch = performance.now() - t0;
     const contribs = Array.isArray(stats.data) ? stats.data.filter((c) => c && Array.isArray(c.weeks)) : [];
 
@@ -190,12 +193,14 @@ async function track(input) {
       hasChurn: tl.maxAdditions + tl.maxDeletions > 0,
       timing: {
         fetch: tFetch, pack: tPack, wasm: tWasm, render: 0,
-        requests: info.requests + stats.requests + releases.requests,
-        cached: info.cached && stats.cached && releases.cached,
+        requests: fetched.reduce((n, f) => n + f.requests, 0),
+        cached: fetched.every((f) => f.cached),
         cells: packed.W * packed.C,
       },
     };
     model.months = monthsOf(weeksTs);
+    board.open = null;
+    Object.assign(commits, { key: null, author: null, items: null, capped: false });
     const latest = tl.lastActive ?? Math.max(weeksTs.length - 1, 0);
     board.week = latest;
     board.month = Math.max(0, model.months.findIndex((m) => latest >= m.from && latest < m.to));
@@ -206,6 +211,9 @@ async function track(input) {
     document.body.classList.add('loaded');
     renderBoard();
     draw();
+    // the detail panels load after the main view, each on its own
+    model.extras = {};
+    for (const name of Object.keys(EXTRAS)) fetchExtra(model, name);
     setStatus(contribs.length ? '' : 'No commit stats for this repo yet (empty, or GitHub has not computed them).');
   } catch (e) {
     setStatus(e.message || String(e), true);
@@ -323,7 +331,14 @@ function renderBoard() {
   for (const r of shown) {
     const author = model.contribs[r.index].author;
     const tr = document.createElement('tr');
-    if (r.rank <= 3) tr.className = 'top';
+    if (r.rank <= 3) tr.classList.add('top');
+    if (board.open === r.index) tr.classList.add('open');
+    tr.title = 'Show this author’s detail';
+    tr.addEventListener('click', (e) => {
+      if (e.target.closest('a')) return;
+      board.open = board.open === r.index ? null : r.index;
+      renderBoard();
+    });
     tr.innerHTML = `<td class="rank"></td><td><div class="who"><img alt="" loading="lazy"><a target="_blank" rel="noopener"></a></div></td>
       <td class="num"></td><td class="share"><div class="bar"><span></span><em></em></div></td>
       <td class="num churn"><span class="add"></span> <span class="del"></span></td><td class="num weeks"></td>`;
@@ -345,11 +360,429 @@ function renderBoard() {
     }
     td[5].textContent = periodWeeks > 1 ? `${fmt.format(r.weeks)} / ${fmt.format(periodWeeks)}` : r.weeks ? '✓' : '';
     body.append(tr);
+    if (board.open === r.index) {
+      const row = detailRow(r.index, p);
+      body.append(row);
+      // (drawn once the row is in the page and has a width)
+      const spark = row.querySelector('canvas');
+      if (spark) drawSpark(spark, r.index, p);
+    }
   }
   const more = $('#board-more');
   more.hidden = rows.length <= BOARD_TOP;
   more.textContent = board.showAll ? `Show top ${BOARD_TOP}` : `Show all ${fmt.format(rows.length)}`;
+  renderCommits();
   $('#board-timing').textContent = `${fmt.format(rows.length)} author${rows.length === 1 ? '' : 's'}, ${fmt.format(total)} commits · ranked in ${ms < 0.1 ? 'under 0.1' : ms < 10 ? ms.toFixed(1) : ms.toFixed(0)} ms (wasm)`;
+}
+
+// ------------------------------------------------------------ detail: author rows, commits
+
+/** The expanded row under an author: their weekly commits over all time and their numbers. */
+function detailRow(index, p) {
+  const t = performance.now();
+  const len = wasm.author_detail(index);
+  const ms = performance.now() - t;
+  const tr = document.createElement('tr');
+  tr.className = 'detail';
+  const td = document.createElement('td');
+  td.colSpan = 6;
+  tr.append(td);
+  if (len < 0) return tr;
+  const v = new Float64Array(wasm.memory.buffer, wasm.result_ptr(), len).slice();
+  const [commitsN, adds, dels, active, streak, first, last, bestWeek, best] = v;
+  const login = model.contribs[index].author?.login ?? 'unknown';
+  const ws = model.weeksTs;
+  const span = first >= 0 ? Math.round(last - first + 1) : 0;
+  const facts = [
+    ['Commits', fmt.format(commitsN)],
+    model.hasChurn ? ['Lines', `+${compact.format(adds)} / −${compact.format(dels)}`] : null,
+    model.hasChurn && commitsN ? ['Lines per commit', fmt.format(Math.round((adds + dels) / commitsN))] : null,
+    ['Active weeks', `${fmt.format(active)} of ${fmt.format(span)}`],
+    ['Per active week', (commitsN / Math.max(active, 1)).toFixed(1)],
+    ['Longest streak', `${fmt.format(streak)} week${streak === 1 ? '' : 's'}`],
+    bestWeek >= 0 ? ['Best week', `${fmt.format(best)} (${dateStr(ws[bestWeek])})`] : null,
+    first >= 0 ? ['First / last', `${dateStr(ws[first], { year: 'numeric', month: 'short' })} – ${dateStr(ws[last], { year: 'numeric', month: 'short' })}`] : null,
+  ].filter(Boolean);
+  td.innerHTML = '<canvas></canvas><div class="facts"></div><button type="button"></button> <span class="muted small"></span>';
+  const f = td.querySelector('.facts');
+  for (const [k, val] of facts) {
+    const s = document.createElement('span');
+    s.innerHTML = '<span class="muted"></span> <b></b>';
+    s.firstChild.textContent = k;
+    s.lastChild.textContent = val;
+    f.append(s);
+  }
+  const btn = td.querySelector('button');
+  btn.textContent = board.mode === 'all' ? `Show ${login}’s latest commits` : `Show ${login}’s commits in this ${board.mode}`;
+  btn.addEventListener('click', (e) => { e.stopPropagation(); loadCommits(login); });
+  td.querySelector('.small').textContent = `summarised in ${ms < 0.1 ? 'under 0.1' : ms.toFixed(1)} ms (wasm)`;
+  return tr;
+}
+
+/** An author's commits per week, all time, with the leaderboard's period shaded. */
+function drawSpark(canvas, index, p) {
+  const c = colors();
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w) return;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const W = model.packed.W, base = index * W * 3, d = model.packed.data;
+  let max = 1;
+  for (let i = 0; i < W; i++) max = Math.max(max, d[base + i * 3]);
+  const step = w / Math.max(W, 1), bw = Math.max(1, step > 3 ? step - 1 : step);
+  if (board.mode !== 'all') {
+    ctx.fillStyle = withAlpha(c.accent, 0.14);
+    ctx.fillRect(p.from * step, 0, Math.max((p.to - p.from) * step, 2), h);
+  }
+  ctx.fillStyle = withAlpha(c.accent, 0.8);
+  for (let i = 0; i < W; i++) {
+    const v = d[base + i * 3];
+    if (!v) continue;
+    const bh = Math.max(1.5, (v / max) * (h - 4));
+    ctx.fillRect(i * step, h - bh, bw, bh);
+  }
+  ctx.fillStyle = c.muted;
+  ctx.font = '10px system-ui, sans-serif';
+  ctx.textBaseline = 'top';
+  ctx.fillText(`${fmt.format(max)} / week`, 2, 1);
+}
+
+function commitsKey(p, author) {
+  return `${board.mode}:${p.from}:${p.to}:${author ?? ''}`;
+}
+
+/** The commit list's heading and button for the current period; a list for another period goes. */
+function renderCommits() {
+  const p = period();
+  if (commits.items && commits.key !== commitsKey(p, commits.author)) {
+    Object.assign(commits, { key: null, author: null, items: null, capped: false });
+  }
+  const what = board.mode === 'all' ? 'Latest commits' : `Commits · ${p.label}`;
+  $('#commits-title').textContent = commits.author ? `${what} · by ${commits.author}` : what;
+  const btn = $('#load-commits');
+  btn.hidden = !!commits.items;
+  btn.disabled = commits.loading;
+  btn.textContent = commits.loading ? 'Loading…' : board.mode === 'all' ? 'Show the latest 100 (1 API request)' : 'Show them (1 API request)';
+  const list = $('#commit-list');
+  list.innerHTML = '';
+  $('#commits-note').textContent = '';
+  if (!commits.items) return;
+  for (const cm of commits.items) {
+    const li = document.createElement('li');
+    li.innerHTML = '<time></time><img alt="" loading="lazy"><span class="login"></span><a class="msg" target="_blank" rel="noopener"></a><code></code>';
+    const when = Date.parse(cm.commit?.author?.date ?? cm.commit?.committer?.date ?? '');
+    li.querySelector('time').textContent = Number.isNaN(when) ? '' : new Date(when).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const av = cm.author?.avatar_url;
+    if (av) li.querySelector('img').src = av + (av.includes('?') ? '&' : '?') + 's=40';
+    else li.querySelector('img').style.visibility = 'hidden';
+    li.querySelector('.login').textContent = cm.author?.login ?? cm.commit?.author?.name ?? 'unknown';
+    const msg = li.querySelector('.msg');
+    msg.textContent = (cm.commit?.message ?? '').split('\n')[0];
+    msg.title = cm.commit?.message ?? '';
+    if (cm.html_url) msg.href = cm.html_url;
+    li.querySelector('code').textContent = (cm.sha ?? '').slice(0, 7);
+    list.append(li);
+  }
+  const n = commits.items.length;
+  $('#commits-note').textContent = n === 0
+    ? 'No commits on the default branch in this period.'
+    : commits.capped ? `Showing the newest ${n} (the API's page size).` : `${fmt.format(n)} commit${n === 1 ? '' : 's'} on ${model.info.default_branch}.`;
+}
+
+async function loadCommits(author = null) {
+  if (!model || commits.loading) return;
+  const p = period();
+  const q = new URLSearchParams({ per_page: '100' });
+  if (board.mode !== 'all') {
+    q.set('since', new Date(model.weeksTs[p.from] * 1000).toISOString());
+    q.set('until', new Date((model.weeksTs[p.to - 1] + WEEK_S) * 1000).toISOString());
+  }
+  if (author) q.set('author', author);
+  Object.assign(commits, { loading: true, author, items: null, key: commitsKey(p, author) });
+  renderCommits();
+  try {
+    const r = await gh(`/repos/${model.repo}/commits?${q}`);
+    if (commits.key !== commitsKey(period(), author)) return; // (the period changed meanwhile)
+    commits.items = Array.isArray(r.data) ? r.data : [];
+    commits.capped = commits.items.length === 100;
+  } catch (e) {
+    commits.key = null;
+    $('#commits-note').textContent = e.message || String(e);
+    commits.loading = false;
+    $('#load-commits').disabled = false;
+    $('#load-commits').textContent = 'Try again';
+    return;
+  } finally {
+    commits.loading = false;
+  }
+  renderCommits();
+  if (model.timing) showTiming();
+  $('#commit-list').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+// ------------------------------------------------------------ detail: days, hours, languages
+
+/** Copies u32s into wasm, runs `fn(ptr, len)`, and returns its f64s at result_ptr (or null). */
+function withU32(values, fn) {
+  const n = values.length;
+  const ptr = wasm.alloc_u32(n);
+  new Uint32Array(wasm.memory.buffer, ptr, n).set(values);
+  const len = fn(ptr, n);
+  wasm.dealloc_u32(ptr, n);
+  return len > 0 ? new Float64Array(wasm.memory.buffer, wasm.result_ptr(), len).slice() : null;
+}
+
+/** stats/commit_activity (52 weeks × 7 days) → daily counts up to today, summarised in wasm. */
+function processDaily(data) {
+  if (!Array.isArray(data) || !data.length || !Array.isArray(data[0].days)) return null;
+  const startTs = data[0].week;
+  const all = data.flatMap((w) => w.days);
+  const today = Math.floor(Date.now() / 86400000) - Math.floor(startTs / 86400);
+  const counts = Uint32Array.from(all.slice(0, Math.max(0, Math.min(all.length, today + 1))));
+  const v = withU32(counts, (p, n) => wasm.days_summary(p, n));
+  if (!v) return null;
+  const o = (x) => (x < 0 ? null : x);
+  return {
+    startTs, counts, cells: all.length,
+    total: v[0], active: v[1], longest: v[2], longestEnd: o(v[3]), current: v[4], busiest: o(v[5]), max: v[6],
+  };
+}
+
+/** stats/punch_card ([day, hour, commits] × 168) → summarised in wasm. */
+function processPunch(data) {
+  if (!Array.isArray(data) || data.length !== 168) return null;
+  const cells = new Uint32Array(168);
+  for (const [d, h, c] of data) if (d >= 0 && d < 7 && h >= 0 && h < 24) cells[d * 24 + h] = c;
+  const v = withU32(cells, (p, n) => wasm.punch_summary(p, n));
+  if (!v) return null;
+  return {
+    cells, total: v[0], peakDay: v[1] < 0 ? null : v[1], peakHour: v[2] < 0 ? null : v[2], max: v[3], weekend: v[4],
+    byDay: Array.from(v.subarray(5, 12)), byHour: Array.from(v.subarray(12, 36)),
+  };
+}
+
+function statsInto(el, items) {
+  el.innerHTML = '';
+  for (const [v, k] of items) {
+    const d = document.createElement('div');
+    d.className = 'stat';
+    d.innerHTML = '<div class="v"></div><div class="k"></div>';
+    d.firstChild.textContent = v;
+    d.lastChild.textContent = k;
+    el.append(d);
+  }
+}
+
+const dayTs = (i) => model.daily.startTs + i * 86400;
+const dayStr = (i, o = { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' }) =>
+  new Date(dayTs(i) * 1000).toLocaleDateString(undefined, o);
+
+function renderCalendar() {
+  const el = $('#cal');
+  el.innerHTML = '';
+  const d = model.daily;
+  if (extraPlaceholder(el, 'daily', 'GitHub gave no daily activity for this repo.') || !d) {
+    statsInto($('#cal-stats'), []);
+    return;
+  }
+  const cols = Math.ceil(d.cells / 7);
+  const months = document.createElement('div');
+  months.className = 'months';
+  months.style.setProperty('--cols', cols);
+  let lastMonth = -1;
+  for (let wk = 0; wk < cols; wk++) {
+    const m = new Date(dayTs(wk * 7) * 1000).getUTCMonth();
+    if (m !== lastMonth && wk < cols - 2) {
+      const s = document.createElement('span');
+      s.style.gridColumn = `${wk + 1} / span 3`;
+      s.textContent = new Date(dayTs(wk * 7) * 1000).toLocaleDateString(undefined, { month: 'short', timeZone: 'UTC' });
+      if (wk > 0 || new Date(dayTs(0) * 1000).getUTCDate() <= 7) months.append(s);
+      lastMonth = m;
+    }
+  }
+  const wd = document.createElement('div');
+  wd.className = 'wd';
+  ['', 'Mon', '', 'Wed', '', 'Fri', ''].forEach((t) => { const s = document.createElement('span'); s.textContent = t; wd.append(s); });
+  const days = document.createElement('div');
+  days.className = 'days';
+  for (let i = 0; i < d.cells; i++) {
+    const cell = document.createElement('i');
+    if (i >= d.counts.length) {
+      cell.className = 'future';
+    } else {
+      const c = d.counts[i];
+      cell.className = 'lv' + (c ? Math.min(4, Math.max(1, Math.ceil(4 * Math.sqrt(c / d.max)))) : 0);
+      cell.title = `${dayStr(i)}: ${fmt.format(c)} commit${c === 1 ? '' : 's'}`;
+      cell.dataset.i = i;
+    }
+    days.append(cell);
+  }
+  days.addEventListener('click', (e) => {
+    const i = e.target.dataset?.i;
+    if (i === undefined) return;
+    const ts = dayTs(+i);
+    let w = -1;
+    for (let k = 0; k < model.weeksTs.length && model.weeksTs[k] <= ts; k++) w = k;
+    if (w < 0) return;
+    const month = Math.max(0, model.months.findIndex((m) => w >= m.from && w < m.to));
+    setBoard({ mode: 'week', week: w, month, showAll: false });
+    $('#board-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  el.append(document.createElement('span'), months, wd, days);
+  statsInto($('#cal-stats'), [
+    [fmt.format(d.total), 'commits in 12 months'],
+    [`${fmt.format(d.active)} / ${fmt.format(d.counts.length)}`, 'active days'],
+    [`${fmt.format(d.longest)} day${d.longest === 1 ? '' : 's'}`, d.longestEnd != null ? `longest streak (to ${dayStr(d.longestEnd, { month: 'short', day: 'numeric', timeZone: 'UTC' })})` : 'longest streak'],
+    [`${fmt.format(d.current)} day${d.current === 1 ? '' : 's'}`, 'current streak'],
+    d.busiest != null ? [fmt.format(d.max), `busiest day (${dayStr(d.busiest, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' })})`] : ['–', 'busiest day'],
+  ]);
+}
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const hourStr = (h) => `${String(h).padStart(2, '0')}:00`;
+
+function renderPunch() {
+  const el = $('#punch');
+  el.innerHTML = '';
+  const p = model.punch;
+  if (extraPlaceholder(el, 'punch', 'GitHub gave no hourly activity for this repo.') || !p) {
+    statsInto($('#punch-stats'), []);
+    return;
+  }
+  el.append(document.createElement('span'));
+  for (let h = 0; h < 24; h++) {
+    const s = document.createElement('span');
+    s.className = 'h';
+    s.textContent = h % 3 === 0 ? String(h).padStart(2, '0') : '';
+    el.append(s);
+  }
+  // Monday first, Sunday last
+  for (const d of [1, 2, 3, 4, 5, 6, 0]) {
+    const lab = document.createElement('span');
+    lab.textContent = WEEKDAYS[d];
+    el.append(lab);
+    for (let h = 0; h < 24; h++) {
+      const c = p.cells[d * 24 + h];
+      const cell = document.createElement('div');
+      cell.className = 'cell';
+      cell.title = `${WEEKDAYS[d]} ${hourStr(h)}–${hourStr((h + 1) % 24)}: ${fmt.format(c)} commit${c === 1 ? '' : 's'}`;
+      if (c) {
+        const dot = document.createElement('span');
+        const size = Math.max(3, Math.round(16 * Math.sqrt(c / p.max)));
+        dot.style.width = dot.style.height = size + 'px';
+        dot.style.opacity = String(0.35 + 0.65 * Math.sqrt(c / p.max));
+        cell.append(dot);
+      }
+      el.append(cell);
+    }
+  }
+  const weekdayShare = p.total ? Math.round(((p.total - p.weekend) / p.total) * 100) : 0;
+  // the busiest 8-hour window, wrapping midnight
+  let bestStart = 0, best = -1;
+  for (let h = 0; h < 24; h++) {
+    let sum = 0;
+    for (let k = 0; k < 8; k++) sum += p.byHour[(h + k) % 24];
+    if (sum > best) { best = sum; bestStart = h; }
+  }
+  statsInto($('#punch-stats'), [
+    [p.peakDay != null ? WEEKDAYS[p.peakDay] : '–', 'busiest weekday'],
+    [p.peakHour != null ? hourStr(p.peakHour) : '–', 'busiest hour'],
+    [p.total ? `${hourStr(bestStart)}–${hourStr((bestStart + 8) % 24)}` : '–', `busiest 8 hours (${p.total ? Math.round((best / p.total) * 100) : 0}%)`],
+    [`${weekdayShare}%`, 'on weekdays'],
+  ]);
+}
+
+// The detail panels' data: fetched after the main view, each panel showing its own state
+// (loading / ok / empty / error with a retry).
+const EXTRAS = {
+  daily: {
+    path: (repo) => `/repos/${repo}/stats/commit_activity`, stats: true,
+    process: processDaily, render: () => renderCalendar(),
+  },
+  punch: {
+    path: (repo) => `/repos/${repo}/stats/punch_card`, stats: true,
+    process: processPunch, render: () => renderPunch(),
+  },
+  languages: {
+    path: (repo) => `/repos/${repo}/languages`, stats: false,
+    process: (d) => (d && typeof d === 'object' && Object.keys(d).length ? d : null), render: () => renderLanguages(),
+  },
+};
+
+async function fetchExtra(m, name) {
+  const spec = EXTRAS[name];
+  m.extras[name] = { state: 'loading' };
+  m[name] = null;
+  spec.render();
+  try {
+    const r = await gh(spec.path(m.repo), { stats: spec.stats });
+    if (model !== m) return;
+    m.timing.extraRequests = (m.timing.extraRequests ?? 0) + r.requests;
+    const t = performance.now();
+    m[name] = spec.process(r.data);
+    m.timing.detail = (m.timing.detail ?? 0) + performance.now() - t;
+    m.extras[name] = { state: m[name] ? 'ok' : 'empty' };
+  } catch (e) {
+    if (model !== m) return;
+    m.extras[name] = { state: 'error', error: e.message || String(e) };
+  }
+  spec.render();
+  showTiming();
+}
+
+/** A panel's placeholder for a state other than ok; false when the data is there. */
+function extraPlaceholder(el, name, empty) {
+  const st = model.extras?.[name]?.state;
+  if (st === 'ok') return false;
+  el.innerHTML = '';
+  const msg = document.createElement('div');
+  msg.className = 'muted small';
+  msg.style.padding = '8px 0';
+  msg.textContent = st === 'loading' ? 'Loading…' : st === 'error' ? model.extras[name].error : empty;
+  el.append(msg);
+  if (st === 'error') {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = 'Try again';
+    b.className = 'retry';
+    b.addEventListener('click', () => fetchExtra(model, name));
+    el.append(b);
+  }
+  return true;
+}
+
+const LANG_COLORS = ['#2f6fde', '#2e9e5b', '#c98a12', '#d0483f', '#8a5cd6', '#1b9aaa', '#9a9a93'];
+
+function renderLanguages() {
+  const box = $('#r-langs');
+  const langs = model.languages ? Object.entries(model.languages).filter(([, b]) => b > 0).sort((a, b) => b[1] - a[1]) : [];
+  box.hidden = !langs.length;
+  if (!langs.length) return;
+  const total = langs.reduce((s, [, b]) => s + b, 0);
+  const shown = langs.slice(0, 6);
+  const rest = langs.slice(6).reduce((s, [, b]) => s + b, 0);
+  if (rest) shown.push(['Other', rest]);
+  const bar = $('#lang-bar'), legend = $('#lang-legend');
+  bar.innerHTML = legend.innerHTML = '';
+  shown.forEach(([name, bytes], i) => {
+    const pct = (bytes / total) * 100;
+    const color = LANG_COLORS[Math.min(i, LANG_COLORS.length - 1)];
+    const seg = document.createElement('span');
+    seg.style.width = pct + '%';
+    seg.style.background = color;
+    seg.title = `${name}: ${pct.toFixed(1)}%`;
+    bar.append(seg);
+    const l = document.createElement('span');
+    l.innerHTML = '<i></i><b></b> <span></span>';
+    l.querySelector('i').style.background = color;
+    l.querySelector('b').textContent = name;
+    l.querySelector('b').style.fontWeight = '500';
+    l.querySelector('span').textContent = pct < 0.1 ? '<0.1%' : pct.toFixed(1) + '%';
+    legend.append(l);
+  });
 }
 
 function setBoard(change) {
@@ -533,14 +966,16 @@ function draw() {
 
 function showTiming() {
   const t = model.timing;
-  const f = (ms) => (ms < 10 ? ms.toFixed(2) : ms.toFixed(0)) + ' ms';
-  const fetchPart = t.cached ? 'from this tab’s cache' : `${t.requests} request${t.requests === 1 ? '' : 's'}`;
+  const f = (ms) => (ms < 0.1 ? 'under 0.1' : ms < 10 ? ms.toFixed(1) : ms.toFixed(0)) + ' ms';
+  const fetchPart = (t.cached ? 'from this tab’s cache' : `${t.requests} request${t.requests === 1 ? '' : 's'}`) +
+    (t.extraRequests ? `, then ${t.extraRequests} for the detail panels` : '');
   const parts = [
     `Fetch <b>${f(t.fetch)}</b> (${fetchPart})`,
     `pack <b>${f(t.pack)}</b>`,
     `wasm <b>${f(t.wasm)}</b> (${fmt.format(t.cells)} contributor-weeks)`,
     `draw <b>${f(t.render)}</b>`,
   ];
+  if (t.detail != null) parts.splice(3, 0, `days + hours <b>${f(t.detail)}</b>`);
   if (rate) parts.push(`API ${rate.rem}/${rate.limit} left this hour`);
   let note = '';
   if (!model.hasChurn && model.tl.total > 0) note = '<br>No line counts: GitHub omits them for repositories with 10,000 or more commits.';
@@ -634,9 +1069,17 @@ const stepPeriod = (d) => {
 };
 $('#prev').addEventListener('click', () => stepPeriod(-1));
 $('#next').addEventListener('click', () => stepPeriod(1));
+$('#load-commits').addEventListener('click', () => loadCommits(null));
 $('#board-more').addEventListener('click', () => { board.showAll = !board.showAll; renderBoard(); });
 let resizeFrame = 0;
-new ResizeObserver(() => { cancelAnimationFrame(resizeFrame); resizeFrame = requestAnimationFrame(draw); }).observe($('#chart'));
+new ResizeObserver(() => {
+  cancelAnimationFrame(resizeFrame);
+  resizeFrame = requestAnimationFrame(() => {
+    draw();
+    const spark = document.querySelector('tr.detail canvas');
+    if (spark && board.open != null) drawSpark(spark, board.open, period());
+  });
+}).observe($('#chart'));
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
 
 try {
