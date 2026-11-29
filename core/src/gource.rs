@@ -363,6 +363,21 @@ impl Sim {
         }
     }
 
+    /// Moves the clock forward to `ts`, applying the events on the way as playing would (beams and
+    /// all), without rebuilding the picture as `seek` does. The clock may pass the last event
+    /// added: it then waits there for the next ones. A `ts` behind the clock does nothing.
+    pub fn advance_to(&mut self, ts: f64) {
+        if ts <= self.time {
+            return;
+        }
+        while self.cursor < self.events.len() && self.events[self.cursor].ts <= ts {
+            let e = self.events[self.cursor];
+            self.apply(e, false);
+            self.cursor += 1;
+        }
+        self.time = ts;
+    }
+
     /// Jumps to `ts`: replays the history up to it at once, with everything in place.
     pub fn seek(&mut self, ts: f64) {
         self.dirs.truncate(1);
@@ -511,7 +526,9 @@ impl Sim {
                     next = e.ts - MAX_GAP_REAL * rate;
                 }
             }
-            self.time = next.min(self.end());
+            // (waits at the last event added, but never runs backwards: advance_to may have set
+            // the clock past it)
+            self.time = next.min(self.end().max(self.time));
             while self.cursor < self.events.len() && self.events[self.cursor].ts <= self.time {
                 let e = self.events[self.cursor];
                 self.apply(e, false);
@@ -651,6 +668,24 @@ mod tests {
         for (a, b) in played.dirs.iter().zip(&sought.dirs) {
             assert!((a.pos[0] - b.pos[0]).abs() < 0.5 && (a.pos[1] - b.pos[1]).abs() < 0.5, "{:?} vs {:?}", a.pos, b.pos);
         }
+    }
+
+    #[test]
+    fn advance_to_moves_the_clock_past_the_last_event_and_playing_keeps_it() {
+        let mut s = sample();
+        s.seek(1500.0);
+        assert_eq!(s.live_files(), 2);
+        s.advance_to(2500.0);
+        assert_eq!((s.live_files(), s.time()), (4, 2500.0));
+        // past the last event: the clock stays where it was put, also while playing
+        s.advance_to(5000.0);
+        s.seconds_per_day = 1.0;
+        s.playing = true;
+        s.step(0.1);
+        assert!(s.time() >= 5000.0, "{}", s.time());
+        // and backwards does nothing
+        s.advance_to(100.0);
+        assert!(s.time() >= 5000.0);
     }
 
     #[test]

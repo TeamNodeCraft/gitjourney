@@ -54,8 +54,11 @@ let goal = { ts: -Infinity, min: 0, max: Infinity };
 let failed = null; // a rate-limit (or token) error: loading stops until the next play or move
 let started = false;
 let fromCache = 0;
-// a playhead position past the loaded history: the player jumps there once it has loaded
+// a playhead position past the loaded history: while it loads the picture plays on toward it as
+// fast as the commits arrive (catch-up), then stops there (or plays on if it was playing)
 let pendingSeek = null, pendWasPlaying = false;
+/** real seconds the catch-up takes to reach what has loaded, whatever the distance */
+const CATCH_UP_S = 0.75;
 let userPaused = false;
 // the scrubber: pointer state, hover x, a seek waiting for the next frame, and (while dragging
 // past the loaded history) where the drag is
@@ -367,20 +370,11 @@ function flush() {
   if (!started && player.commit_count() > 0) {
     started = true;
     player.seek(range.t0 - 1);
-    player.set_playing(!userPaused && pendingSeek == null);
+    player.set_playing(pendingSeek != null || !userPaused);
     syncToggle();
     tick();
   }
-  if (pendingSeek != null && loadedThrough(pendingSeek)) {
-    const ts = pendingSeek;
-    pendingSeek = null;
-    if (started) {
-      player.seek(ts);
-      player.set_playing(pendWasPlaying && !userPaused);
-    }
-    syncToggle();
-    drawScrub();
-  }
+  settlePending();
   if (failed) {
     $('#play-msg').textContent = `Loading stopped at ${deps.fmt.format(fed)} commits: ${failed.message}`;
     if (pendingSeek != null) cancelPending();
@@ -400,8 +394,36 @@ function freeze() {
   goal = { ts: -Infinity, min: Math.max(fed, nextAsk), max: Infinity };
 }
 
+/** The catch-up has played everything up to the chosen point: stop there, or play on. */
+function settlePending() {
+  if (pendingSeek == null || !started || !loadedThrough(pendingSeek) || !player.at_end()) return;
+  const ts = pendingSeek;
+  pendingSeek = null;
+  applySpeed();
+  if (pendWasPlaying && !userPaused) {
+    player.set_playing(true);
+  } else {
+    player.set_playing(false);
+    player.advance_to(ts);
+  }
+  syncToggle();
+  showProgress();
+  drawScrub();
+}
+
+/** Each frame of a catch-up: fast enough to reach what has loaded in about CATCH_UP_S. */
+function catchUp() {
+  const remaining = loadedEnd() - player.time();
+  player.set_seconds_per_day(remaining > 0 ? Math.min(spd, (86400 * CATCH_UP_S) / remaining) : spd);
+  player.set_playing(true);
+}
+
 function cancelPending() {
   pendingSeek = null;
+  // (stops where the catch-up got to, paused)
+  userPaused = true;
+  applySpeed();
+  if (player) player.set_playing(false);
   freeze();
   syncToggle();
   showProgress();
@@ -551,7 +573,7 @@ const fmtDateTime = (ts) => new Date(ts * 1000).toLocaleString(undefined, { year
 const fmtPlayhead = (ts) => (planSpan() < 4 * 86400 ? fmtDateTime(ts) : fmtDate(ts));
 /** where the playhead is: before the first commits arrive the player has no clock, so the start */
 function playheadTs() {
-  if (pendingSeek != null) return pendingSeek;
+  if (scrub.down && scrub.ghost != null) return scrub.ghost;
   if (started) return Math.max(player.time(), range.t0);
   return range ? range.t0 : null;
 }
@@ -568,6 +590,7 @@ function tick() {
       player.seek(scrub.pending);
       scrub.pending = null;
     }
+    if (pendingSeek != null && started && !scrub.down) catchUp();
     // playing: keep the next few seconds loaded (the only loading that happens on its own)
     if (started && player.playing() && !userPaused && !scrub.down && pendingSeek == null && !failed) {
       const base = countUpTo(player.time());
@@ -583,6 +606,7 @@ function tick() {
       return;
     }
     frameMs = frameMs * 0.9 + (performance.now() - t0) * 0.1;
+    settlePending();
     drawLabels();
     drawScrub();
     showProgress();
@@ -666,7 +690,7 @@ function seekTo(ts, coalesce = false, wasPlaying = null) {
   ts = Math.min(Math.max(ts, range.t0 - 1), range.t1);
   if (loadedThrough(ts)) {
     scrub.ghost = null;
-    if (pendingSeek != null) { pendingSeek = null; syncToggle(); }
+    if (pendingSeek != null) { pendingSeek = null; applySpeed(); syncToggle(); }
     // (an earlier far move stops loading; playing asks for its few seconds ahead again)
     freeze();
     if (!started) return;
@@ -677,11 +701,14 @@ function seekTo(ts, coalesce = false, wasPlaying = null) {
     $('#play-date').textContent = fmtPlayhead(player.time());
     return;
   }
+  // (dragging: the playhead follows the pointer; the load starts when it is let go)
   if (coalesce) { scrub.ghost = ts; drawScrub(); return; }
   scrub.ghost = null;
   if (pendingSeek == null) pendWasPlaying = wasPlaying ?? (player.playing() && !userPaused);
   pendingSeek = ts;
-  player.set_playing(false);
+  // (a move further back than the picture: start from there, then catch up)
+  if (started && ts < player.time()) player.seek(ts);
+  if (started) catchUp();
   aim({ ts }, true);
   flush(); // (all of it may be on this device already)
   syncToggle();
@@ -888,29 +915,10 @@ function drawScrub() {
     ctx.fillRect(Math.round(scrub.hoverX), top, 1, barsH);
     ctx.globalAlpha = 1;
   }
-  // where the playhead is going (past the loaded history): a hollow marker
-  const ghost = scrub.ghost ?? pendingSeek;
-  if (ghost != null) {
-    const gx = Math.round(xOf(ghost, w)) + 0.5;
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 2;
-    ctx.setLineDash([3, 3]);
-    ctx.beginPath();
-    ctx.moveTo(gx, top + 6);
-    ctx.lineTo(gx, base + 4);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.beginPath();
-    ctx.arc(gx, top + 1, 6, 0, Math.PI * 2);
-    ctx.fillStyle = grid;
-    ctx.fill();
-    ctx.stroke();
-  }
-  // the playhead
-  if (player && started) {
-    const now = player.time();
+  // the playhead (one: where the picture is, or where a drag is)
+  if (player && (started || (scrub.down && scrub.ghost != null))) {
+    const now = playheadTs();
     const x = Math.round(xOf(now, w)) + 0.5;
-    ctx.globalAlpha = ghost != null ? 0.45 : 1;
     ctx.fillStyle = fg;
     ctx.fillRect(x - 1, top - 2, 2, barsH + 6);
     ctx.beginPath();

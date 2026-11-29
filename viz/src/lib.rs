@@ -283,6 +283,10 @@ impl Player {
     pub fn set_seconds_per_day(&mut self, s: f64) {
         self.sim.seconds_per_day = s;
     }
+    /// Moves the clock forward to `ts`, playing the events on the way (see Sim::advance_to).
+    pub fn advance_to(&mut self, ts: f64) {
+        self.sim.advance_to(ts);
+    }
     pub fn seek(&mut self, ts: f64) {
         self.sim.seek(ts);
     }

@@ -25,8 +25,9 @@ Static web pages whose processing is Rust compiled to WebAssembly, run in the br
   oldest commit:
   - **playing:** just ahead of the playhead (about 6 s of playback, at most 60 commits); the auto
     speed plays about 10 commits a second;
-  - **moving the playhead** (click, drag, keys) past what has loaded: up to that point, then it
-    jumps there ("Cancel loading" stops it);
+  - **moving the playhead** (click, drag, keys) past what has loaded: up to that point, with the
+    picture playing on toward it as fast as the commits arrive, then stopping there (or playing
+    on, if it was playing). "Cancel loading" stops where it got to;
   - **paused:** nothing.
   Each commit's files are kept on the device (IndexedDB, by repo and sha: commits never change),
   so going back and forth, or coming back later, costs no requests.
