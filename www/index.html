@@ -192,10 +192,13 @@
     #play-scrub:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .scrub-row { display: flex; gap: 10px; align-items: flex-start; }
     .scrub-col { position: relative; flex: 1; min-width: 0; }
-    .play-btn { flex: none; width: 44px; height: 44px; margin-top: 10px; border-radius: 50%; border: 0; background: var(--accent); color: #fff;
-      display: grid; place-items: center; cursor: pointer; }
-    .play-btn:hover { filter: brightness(1.1); }
-    .play-btn svg { width: 18px; height: 18px; display: block; }
+    /* round and flat, centred on the strip's bars (64 px strip: the bars take its top 46) */
+    #play-panel .play-btn { flex: none; width: 40px; height: 40px; margin-top: 3px; padding: 0; border-radius: 50%; border: 0;
+      background: var(--accent); color: #fff; display: grid; place-items: center; cursor: pointer; box-shadow: none; }
+    #play-panel .play-btn:hover { background: color-mix(in srgb, var(--accent) 88%, #fff); }
+    #play-panel .play-btn:focus { outline: none; }
+    #play-panel .play-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .play-btn svg { width: 16px; height: 16px; display: block; }
     .range { position: relative; height: 22px; margin: 6px 10px 0; touch-action: none; }
     #play-range-bg { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 5px; cursor: pointer; }
     .range-win { position: absolute; top: 0; bottom: 0; left: 0; width: 100%; border: 1.5px solid var(--accent); border-radius: 5px;
