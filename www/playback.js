@@ -996,6 +996,7 @@ function recordFrame() {
   g.drawImage(src, 0, 0);
   g.drawImage($('#play-labels'), 0, 0, c.width, c.height);
   const k = c.width / Math.max(1, $('#play-stage').clientWidth);
+  if (logOpen && !$('#play-log').hidden) drawLogInto(g, k);
   const at = playheadTs();
   g.save();
   g.scale(k, k);
@@ -1007,9 +1008,76 @@ function recordFrame() {
   if (at != null) g.fillText(fmtPlayhead(at), 14, 12);
   g.font = '600 12px system-ui, -apple-system, sans-serif';
   g.fillStyle = 'rgba(255,255,255,0.55)';
+  // (top right: the buttons there aren't recorded, and the commit log may take the bottom)
   g.textAlign = 'right';
-  g.textBaseline = 'bottom';
-  g.fillText(`gitJourney · ${repo}`, c.width / k - 12, c.height / k - 10);
+  g.textBaseline = 'top';
+  g.fillText(`gitJourney · ${repo}`, c.width / k - 14, 16);
+  g.restore();
+}
+
+/** The commit log, as the page shows it, into the recording: the panel (its blur over the
+ * picture, tint, border) and the entries in view, where and as faded as they are on screen.
+ * Just the panel: the buttons over the picture stay out of the video. */
+function drawLogInto(g, k) {
+  const stage = $('#play-stage').getBoundingClientRect();
+  const panel = $('#play-log'), box = panel.getBoundingClientRect();
+  const x = (box.left - stage.left) * k, y = (box.top - stage.top) * k, w = box.width * k, h = box.height * k, r = 10 * k;
+  const round = () => {
+    g.beginPath();
+    g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+    g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+  };
+  g.save();
+  round();
+  g.clip();
+  // (the blur: what's under the panel, copied back blurred; where a browser can't filter, the
+  // tint alone)
+  if ('filter' in g) {
+    g.filter = `blur(${Math.round(14 * k)}px) saturate(1.3)`;
+    g.drawImage(g.canvas, x, y, w, h, x, y, w, h);
+    g.filter = 'none';
+  }
+  g.fillStyle = 'rgba(14,16,24,0.62)';
+  g.fillRect(x, y, w, h);
+  // the entries in view, faded towards the bottom as on screen
+  const scroller = panel.querySelector('.log-scroll');
+  const fadeTop = box.top + box.height * (scroller.classList.contains('at-end') ? 1 : 0.84);
+  for (const li of panel.querySelectorAll('li')) {
+    const rb = li.getBoundingClientRect();
+    if (rb.bottom < box.top || rb.top > box.bottom) continue;
+    const a = li.querySelector('a');
+    if (!a) continue;
+    let alpha = +getComputedStyle(li).opacity;
+    if (rb.top > fadeTop) alpha *= Math.max(0, 1 - (rb.top - fadeTop) / (box.bottom - fadeTop));
+    if (alpha <= 0.01) continue;
+    g.globalAlpha = alpha;
+    const at = (el) => { const q = el.getBoundingClientRect(); return { x: (q.left - stage.left) * k, y: (q.top - stage.top) * k, w: q.width * k, h: q.height * k }; };
+    const dot = li.querySelector('.dot'), who = li.querySelector('.who'), when = li.querySelector('.when'), what = li.querySelector('.what');
+    const d = at(dot);
+    g.fillStyle = dot.style.background;
+    g.beginPath();
+    g.arc(d.x + d.w / 2, d.y + d.h / 2, d.w / 2, 0, Math.PI * 2);
+    g.fill();
+    const text = (el, font, colour, align = 'left') => {
+      const b = at(el);
+      g.font = font;
+      g.fillStyle = colour;
+      g.textAlign = align;
+      g.textBaseline = 'middle';
+      let t = el.textContent;
+      if (g.measureText(t).width > b.w) { while (t.length > 1 && g.measureText(t + '…').width > b.w) t = t.slice(0, -1); t += '…'; }
+      g.fillText(t, align === 'right' ? b.x + b.w : b.x, b.y + b.h / 2);
+    };
+    text(who, `600 ${12 * k}px system-ui, -apple-system, sans-serif`, who.style.color);
+    text(when, `400 ${11 * k}px system-ui, -apple-system, sans-serif`, '#8b90a0', 'right');
+    text(what, `400 ${12 * k}px system-ui, -apple-system, sans-serif`, '#b9bdc9');
+  }
+  g.restore();
+  g.save();
+  round();
+  g.strokeStyle = 'rgba(255,255,255,0.1)';
+  g.lineWidth = k;
+  g.stroke();
   g.restore();
 }
 
