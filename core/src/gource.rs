@@ -85,6 +85,9 @@ struct Dir {
     tz: f32,
     /// 3D: the direction it grew in from its parent: its sub-folders spread on a cone around it
     axis: [f32; 3],
+    /// 2D: how far it reaches with its band of sub-folders when crowded (else its radius): its
+    /// parent spaces it by this, so neighbouring bands don't run into each other
+    reach: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -174,7 +177,7 @@ impl Default for Sim {
 }
 
 fn root_dir() -> Dir {
-    Dir { parent: 0, children: Vec::new(), files: Vec::new(), pos: [0.0; 2], target: [0.0; 2], weight: 0, radius: 4.0, sector: (0.0, std::f32::consts::TAU), z: 0.0, tz: 0.0, axis: [0.0; 3] }
+    Dir { parent: 0, children: Vec::new(), files: Vec::new(), pos: [0.0; 2], target: [0.0; 2], weight: 0, radius: 4.0, sector: (0.0, std::f32::consts::TAU), z: 0.0, tz: 0.0, axis: [0.0; 3], reach: 4.0 }
 }
 
 fn hash(s: &str) -> u32 {
@@ -475,6 +478,27 @@ impl Sim {
         for d in &mut self.dirs {
             d.tz = 0.0;
         }
+        // (a crowded folder's band, estimated for a full wide fan: see below)
+        for d in 0..n {
+            let mut radii: Vec<f32> = self.dirs[d]
+                .children
+                .iter()
+                .map(|&c| &self.dirs[c as usize])
+                .filter(|x| x.weight > 0 && !x.children.iter().any(|&g| self.dirs[g as usize].weight > 0))
+                .map(|x| x.radius)
+                .collect();
+            let mut reach = self.dirs[d].radius;
+            if radii.len() > 24 {
+                radii.sort_by(f32::total_cmp);
+                let r = radii[radii.len() / 2];
+                let spacing = 2.0 * r + 2.0;
+                let inner = self.dirs[d].radius + r + 14.0;
+                let wide = CROWD_FAN;
+                let outer = (inner * inner + 2.0 * radii.len() as f32 * spacing * 0.85 * spacing / wide).sqrt();
+                reach = reach.max(outer + r);
+            }
+            self.dirs[d].reach = reach;
+        }
         self.dirs[0].target = [0.0, 0.0];
         self.dirs[0].sector = (0.0, std::f32::consts::TAU);
         for d in 0..n {
@@ -505,9 +529,9 @@ impl Sim {
             let cap = radii.get(radii.len() / 2).map_or(0.0, |m| m * 1.5 + 2.0);
             let small_r = radii.iter().copied().filter(|&r| r <= cap).fold(0.0f32, f32::max);
             let smalls = radii.iter().filter(|&&r| r <= cap).count();
-            let spacing = 2.0 * small_r + 4.0;
-            let row_gap = 0.87 * spacing;
-            let inner = parent_radius + small_r + 18.0;
+            let spacing = 2.0 * small_r + 2.0;
+            let row_gap = 0.85 * spacing;
+            let inner = parent_radius + small_r + 14.0;
             let holds = |j: usize| ((width * (inner + j as f32 * row_gap) / spacing) as usize).max(1);
             let canopy = smalls > 1 && smalls > holds(0);
             let mut row_sizes: Vec<usize> = Vec::new();
@@ -555,13 +579,12 @@ impl Sim {
                 // (bigger subtrees sit a little further out, but capped: a huge folder far away
                 // leaves the rest of the view empty)
                 let gap = if passthrough { 6.0 } else { 18.0 + (3.0 * (w as f32).sqrt()).min(30.0) };
-                let dist = if canopy { band + self.dirs[c].radius + 10.0 } else { parent_radius + self.dirs[c].radius + gap };
+                let dist = if canopy { band + self.dirs[c].reach + 10.0 } else { parent_radius + self.dirs[c].reach + gap };
                 self.dirs[c].target = [parent_target[0] + dist * angle.cos(), parent_target[1] + dist * angle.sin()];
                 // (a narrow sector would stack a deep subtree on a line: widen it, up to a half turn)
-                // (and a folder with a crowd of its own opens wider, up to most of a turn)
+                // (and a folder with a crowd of its own opens most of a turn: its band wraps round it)
                 let crowd = self.dirs[c].children.iter().filter(|&&g| self.dirs[g as usize].weight > 0).count();
-                let most = if crowd > 24 { 1.6 * std::f32::consts::PI } else { std::f32::consts::PI };
-                let child_width = sw.max(std::f32::consts::PI / 2.0).min(most);
+                let child_width = if crowd > 24 { CROWD_FAN } else { sw.max(std::f32::consts::PI / 2.0).min(std::f32::consts::PI) };
                 self.dirs[c].sector = (angle - child_width / 2.0, child_width);
             }
         }
@@ -619,7 +642,7 @@ impl Sim {
     }
 
     /// Stretches the layout (the folders' places, not the files' spirals around them) so its
-    /// shape matches the view's: wider on a wide view, taller on a tall one, up to 3x.
+    /// shape matches the view's: wider on a wide view, taller on a tall one, up to 2x (more pulls fans out of shape).
     fn fit_aspect(&mut self) {
         let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
         for d in &self.dirs {
@@ -633,7 +656,7 @@ impl Sim {
         }
         let (bw, bh) = ((hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0));
         let shape = bw / bh;
-        let (sx, sy) = if shape < self.aspect { ((self.aspect / shape).min(3.0), 1.0) } else { (1.0, (shape / self.aspect).min(3.0)) };
+        let (sx, sy) = if shape < self.aspect { ((self.aspect / shape).min(2.0), 1.0) } else { (1.0, (shape / self.aspect).min(2.0)) };
         for d in &mut self.dirs {
             d.target = [d.target[0] * sx, d.target[1] * sy];
         }
@@ -1014,6 +1037,8 @@ impl Sim {
 const FOV3: f32 = 0.87; // ~50 degrees
 const SCREEN3: f32 = 100.0;
 /// 3D: the spacing of a folder's ball of files
+/// How wide a crowded folder's fan opens (2D), most of a turn.
+const CROWD_FAN: f32 = 1.6 * std::f32::consts::PI;
 const SPACING3: f32 = 5.0;
 
 /// The 3D view's camera, for projecting points to the screen.
@@ -1161,7 +1186,7 @@ mod tests {
             hi = [hi[0].max(d.pos[0]), hi[1].max(d.pos[1])];
         }
         let shape = (hi[0] - lo[0]) / (hi[1] - lo[1]);
-        assert!(shape > 1.8, "{shape}");
+        assert!(shape > 1.6, "{shape}");
         // a path of folders with one sub-folder each: short steps
         let mut s = Sim::new();
         s.add_commit(1.0, "ann", &[("a/b/c/d/f.rs", Add), ("x.rs", Add)]);
