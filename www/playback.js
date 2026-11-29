@@ -1515,6 +1515,7 @@ function initLog() {
   const t = $('#log-toggle');
   const show = () => {
     t.setAttribute('aria-expanded', String(logOpen));
+    t.title = logOpen ? 'Hide the commit log' : 'Show the commit log: each commit as the playhead passes it';
     $('#play-log').hidden = !logOpen;
     if (logOpen) { logAt = -Infinity; syncLog(); }
   };

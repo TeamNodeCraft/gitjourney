@@ -474,7 +474,7 @@
     </picture></a>
     <form class="repo compact" id="form2" autocomplete="off">
       <input id="repo2" type="text" spellcheck="false" placeholder="github.com/owner/repo" aria-label="GitHub project address">
-      <button id="go2" type="submit">Track</button>
+      <button id="go2" type="submit" title="Show this repository">Track</button>
     </form>
   </div>
 </div>
@@ -498,7 +498,7 @@
       <a class="support-link" href="https://www.mycause.com.au/page/406793/one-half-marathon-3-months-of-treatment" target="_blank" rel="noopener">Visit ↗</a>
     </div>
     <p class="support-end">If gitJourney has given you something and you would like to give a little back, it would mean a great deal. If not, that is completely fine: gitJourney is free, and always will be. Use it, share it, and enjoy watching things grow. Thank you for being here, and I hope you have a fantastic day.</p>
-    <div class="support-close"><button type="button" id="support-close">Close</button></div>
+    <div class="support-close"><button type="button" id="support-close" title="Close (Esc)">Close</button></div>
   </div>
 </dialog>
 <main>
@@ -509,15 +509,15 @@
     </picture></button></h1>
     <form class="repo" id="form" autocomplete="off">
       <input id="repo" name="repo" type="text" spellcheck="false" placeholder="github.com/owner/repo" aria-label="GitHub project address" autofocus>
-      <button id="go" type="submit" disabled>Track</button>
+      <button id="go" type="submit" disabled title="Show this repository">Track</button>
     </form>
     <div class="examples">Try:
-      <button type="button" data-repo="makepad/relax">makepad/relax</button>
-      <button type="button" data-repo="makepad/makepad">makepad/makepad</button>
-      <button type="button" data-repo="bevyengine/bevy">bevyengine/bevy</button>
+      <button type="button" data-repo="makepad/relax" title="Try makepad/relax">makepad/relax</button>
+      <button type="button" data-repo="makepad/makepad" title="Try makepad/makepad">makepad/makepad</button>
+      <button type="button" data-repo="bevyengine/bevy" title="Try bevyengine/bevy">bevyengine/bevy</button>
     </div>
     <p class="examples-note">Not affiliated with gitJourney: open-source projects used while building and testing this page.</p>
-    <div class="token-line"><span id="token-state"></span> <button type="button" id="token-toggle" class="linkish" aria-expanded="false" aria-controls="token-panel"></button></div>
+    <div class="token-line"><span id="token-state"></span> <button type="button" id="token-toggle" class="linkish" title="A GitHub token raises the limit from 60 to 5,000 requests an hour" aria-expanded="false" aria-controls="token-panel"></button></div>
     <form id="token-panel" class="token-panel" hidden autocomplete="off">
       <p>A GitHub token raises GitHub’s limit from <b>60</b> to <b>5,000</b> requests an hour, for you only.
         Create one at <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com/settings/personal-access-tokens</a>:
@@ -525,8 +525,8 @@
       <p class="muted">Your browser sends it only to api.github.com. It is not sent anywhere else and stays in this tab unless you tick “Remember”.</p>
       <div class="token-row">
         <input id="token-input" type="password" spellcheck="false" autocomplete="off" placeholder="github_pat_… or ghp_…" aria-label="GitHub token">
-        <button type="submit" id="token-save">Save</button>
-        <button type="button" id="token-clear">Remove</button>
+        <button type="submit" id="token-save" title="Use this token (checked with GitHub first)">Save</button>
+        <button type="button" id="token-clear" title="Forget the token">Remove</button>
       </div>
       <label class="remember"><input type="checkbox" id="token-remember"> Remember on this device</label>
       <div id="token-msg" class="small" role="status"></div>
@@ -547,7 +547,7 @@
         <p class="muted small">Watch the project grow: every file a commit touched, by who touched it, Gource-style, drawn on your GPU (wgpu: WebGPU, or WebGL2).
           It covers the whole history; each commit’s files load as the playhead reaches them.</p>
         <div class="play-row">
-          <button type="button" id="play-load" class="primary">Load playback</button>
+          <button type="button" id="play-load" class="primary" title="Load the history and start the playback">Load playback</button>
           <span id="play-cost" class="muted small"></span>
         </div>
       </div>
@@ -561,14 +561,14 @@
           <button type="button" id="rec-toggle" aria-pressed="false" title="Record a video of the playback"><span class="rec-dot"></span><span class="rec-time">Record</span></button>
           <button type="button" id="fs-toggle" aria-pressed="false" aria-label="Full screen" title="Full screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="fs-open" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><path class="fs-close" d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>
           <div class="seg" id="play-dim" role="tablist" aria-label="View">
-            <button type="button" role="tab" data-dim="2" aria-selected="true">2D</button>
-            <button type="button" role="tab" data-dim="3" aria-selected="false">3D</button>
+            <button type="button" role="tab" data-dim="2" aria-selected="true" title="2D: the tree flat, folders around their parent">2D</button>
+            <button type="button" role="tab" data-dim="3" aria-selected="false" title="3D: the tree grows in depth; drag to turn it, pinch to zoom">3D</button>
             <button type="button" role="tab" data-dim="4" aria-selected="false" title="The 2D tree with its recent past trailing behind it into the distance">4D</button>
           </div>
           <button type="button" id="names-toggle" aria-pressed="false" aria-label="Show contributor names" title="Show contributor names"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="eye" d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12Z"/><circle class="eye" cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg></button>
-          <button type="button" id="log-toggle" aria-expanded="false" aria-controls="play-log"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5 L7.5 5 L3 8.5 Z"/></svg>Commits</button>
+          <button type="button" id="log-toggle" aria-expanded="false" aria-controls="play-log" title="Show the commit log"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5 L7.5 5 L3 8.5 Z"/></svg>Commits</button>
         </div>
-        <div id="play-log" hidden><div class="log-grip" role="separator" aria-label="Resize the commit log" tabindex="0"></div><div class="log-scroll"><ol></ol></div></div>
+        <div id="play-log" hidden><div class="log-grip" role="separator" aria-label="Resize the commit log" tabindex="0" title="Drag to make the commit log larger or smaller"></div><div class="log-scroll"><ol></ol></div></div>
         <!-- the loader: until the first picture is drawn, then it fades out -->
         <div id="play-loader" class="play-loader" hidden role="status" aria-live="polite">
           <div class="pl-inner">
@@ -607,9 +607,9 @@
         </div>
       </div>
       <div id="play-controls" class="play-row" hidden>
-        <button type="button" id="play-restart">Restart</button>
+        <button type="button" id="play-restart" title="Play again from the first commit">Restart</button>
         <span class="muted small play-hint">Drag the timeline to scrub · drag the bar’s handles to zoom · ← → step · Space plays</span>
-        <select id="play-speed" aria-label="Speed">
+        <select id="play-speed" aria-label="Speed" title="Playback speed: how long a day of history takes">
           <option value="auto">Speed: auto (~10 commits/s)</option>
           <option value="0.25">1 day = 0.25 s</option>
           <option value="1">1 day = 1 s</option>
@@ -643,24 +643,24 @@
           <span><i style="background:var(--release);width:2px"></i>release</span>
         </div>
       </div>
-      <div class="chart-sub"><span id="chart-res" class="muted small"></span><button type="button" id="zoom-reset" class="linkish small" hidden>Reset zoom</button></div>
+      <div class="chart-sub"><span id="chart-res" class="muted small"></span><button type="button" id="zoom-reset" class="linkish small" title="Show the whole timeline again (or double-click it)" hidden>Reset zoom</button></div>
       <div id="chart"><canvas id="canvas"></canvas><div id="cursor"></div><div id="zoom-sel" hidden></div><div id="tip"></div></div>
       <div id="timing"></div>
       <div id="lines-box" class="lines-box" hidden>
         <div class="lines-head"><b>Lines added and removed per commit</b> <span id="lines-state" class="muted small"></span></div>
         <div class="lines-options">
           <div class="lines-opt">
-            <button type="button" id="lines-gql">Count with GitHub (GraphQL)</button>
+            <button type="button" id="lines-gql" title="Lines added and removed per commit, from GitHub (needs a token, about 1 request per 100 commits)">Count with GitHub (GraphQL)</button>
             <span class="muted small" id="lines-gql-note"></span>
           </div>
           <div class="lines-opt">
-            <button type="button" id="lines-local">Load repo locally (full clone)</button>
+            <button type="button" id="lines-local" title="The history helper downloads the repository, counts its lines and deletes the download (no tokens)">Load repo locally (full clone)</button>
             <span class="muted small" id="lines-local-note"></span>
           </div>
         </div>
         <div class="lines-progress" id="lines-progress" hidden>
           <div class="lines-bar"><span id="lines-bar"></span></div><span id="lines-status" class="small"></span>
-          <button type="button" id="lines-cancel" class="linkish small">Cancel</button>
+          <button type="button" id="lines-cancel" class="linkish small" title="Stop counting">Cancel</button>
         </div>
       </div>
     </div>
@@ -670,25 +670,25 @@
         <h3>Leaderboard</h3>
         <span id="board-export-status" class="muted small" role="status"></span>
         <details class="export" id="board-export">
-          <summary>Export</summary>
+          <summary title="Save the leaderboard: text, CSV or images">Export</summary>
           <div class="export-menu" role="menu">
-            <button type="button" role="menuitem" data-kind="text">Plain text <small>report, copied and saved</small></button>
-            <button type="button" role="menuitem" data-kind="csv">CSV <small>every author</small></button>
-            <button type="button" role="menuitem" data-kind="image">Image <small>top 10, PNG</small></button>
-            <button type="button" role="menuitem" data-kind="arcade">Arcade card <small>top 8, retro PNG</small></button>
+            <button type="button" role="menuitem" data-kind="text" title="The period as a post: totals and top 10s (copied and saved as .txt)">Plain text <small>report, copied and saved</small></button>
+            <button type="button" role="menuitem" data-kind="csv" title="Every author in the period, as a spreadsheet file">CSV <small>every author</small></button>
+            <button type="button" role="menuitem" data-kind="image" title="The top 10 with avatars, as a PNG">Image <small>top 10, PNG</small></button>
+            <button type="button" role="menuitem" data-kind="arcade" title="The top 8 as a retro arcade card, as a PNG">Arcade card <small>top 8, retro PNG</small></button>
             <label class="export-skip">Leave out labels <input id="export-skip" type="text" spellcheck="false" placeholder="e.g. wontfix, paused"></label>
           </div>
         </details>
         <div class="seg" id="board-period" role="tablist" aria-label="Leaderboard period">
-          <button type="button" role="tab" data-mode="week">Week</button>
-          <button type="button" role="tab" data-mode="month">Month</button>
-          <button type="button" role="tab" data-mode="all">All time</button>
+          <button type="button" role="tab" data-mode="week" title="Rank one week at a time">Week</button>
+          <button type="button" role="tab" data-mode="month" title="Rank one month at a time">Month</button>
+          <button type="button" role="tab" data-mode="all" title="Rank the whole history">All time</button>
         </div>
       </div>
       <div class="period">
-        <button type="button" id="prev" aria-label="Previous period">‹</button>
+        <button type="button" id="prev" aria-label="Previous period" title="Previous period">‹</button>
         <span id="period-label"></span>
-        <button type="button" id="next" aria-label="Next period">›</button>
+        <button type="button" id="next" aria-label="Next period" title="Next period">›</button>
         <span class="muted hint">Click the timeline to pick a week</span>
       </div>
       <table class="board">
@@ -698,9 +698,9 @@
         </tr></thead>
         <tbody id="board-body"></tbody>
       </table>
-      <div class="board-foot"><button type="button" id="board-more" hidden></button><span id="board-timing"></span></div>
+      <div class="board-foot"><button type="button" id="board-more" hidden title="Show more or fewer authors"></button><span id="board-timing"></span></div>
       <div class="commits">
-        <div class="commits-head"><h4 id="commits-title"></h4><button type="button" id="load-commits"></button></div>
+        <div class="commits-head"><h4 id="commits-title"></h4><button type="button" id="load-commits" title="List the commits of this period"></button></div>
         <ol id="commit-list"></ol>
         <div id="commits-note" class="muted"></div>
       </div>
