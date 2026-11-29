@@ -84,6 +84,68 @@ fn fs(v: V) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// 4D: the feedback pass. The last frame (a texture) drawn again over the whole view, shrunk toward
+/// a vanishing point and faded, under the new frame; and the copy of the result to the screen.
+const FEEDBACK: &str = r#"
+struct F {
+    vp: vec2<f32>,  // the vanishing point (0..1, y down)
+    scale: f32,     // this frame's shrink toward it (just under 1)
+    fade: f32,      // how much of the last frame stays
+};
+@group(0) @binding(0) var<uniform> f: F;
+@group(0) @binding(1) var last: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+
+struct V {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> V {
+    // one triangle over the whole view
+    let p = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u)) * 2.0 - 1.0;
+    var out: V;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_recede(v: V) -> @location(0) vec4<f32> {
+    // (what was at q last frame is now at vp + (q - vp) * scale)
+    let q = f.vp + (v.uv - f.vp) / f.scale;
+    let c = textureSample(last, smp, clamp(q, vec2<f32>(0.0), vec2<f32>(1.0)));
+    let inside = select(0.0, 1.0, all(q >= vec2<f32>(0.0)) && all(q <= vec2<f32>(1.0)));
+    return vec4<f32>(c.rgb, f.fade * inside);
+}
+
+@fragment
+fn fs_copy(v: V) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(last, smp, v.uv).rgb, 1.0);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FeedbackUniforms {
+    vp: [f32; 2],
+    scale: f32,
+    fade: f32,
+}
+
+/// 4D: two textures the size of the view, taking turns as last frame and this one.
+struct Feedback {
+    size: (u32, u32),
+    views: [wgpu::TextureView; 2],
+    /// bind group i reads texture i
+    groups: [wgpu::BindGroup; 2],
+    /// which texture holds the last frame
+    last: usize,
+    /// the last frame holds nothing yet (cleared on a resize or on entering 4D)
+    empty: bool,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Uniforms {
@@ -110,6 +172,13 @@ struct Gpu {
     instances: wgpu::Buffer,
     capacity: usize,
     backend: &'static str,
+    // 4D feedback: its pipelines, uniforms, sampler, layout, and the textures (made when first needed)
+    recede: wgpu::RenderPipeline,
+    copy: wgpu::RenderPipeline,
+    fb_uniforms: wgpu::Buffer,
+    fb_sampler: wgpu::Sampler,
+    fb_layout: wgpu::BindGroupLayout,
+    feedback: Option<Feedback>,
     /// a lost device or a GPU error, reported in the background (WebGPU doesn't throw): the
     /// page rebuilds the player when it sees one, instead of drawing nothing from then on
     problem: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -135,6 +204,45 @@ pub struct Player {
     gpu: Gpu,
     scratch: Vec<Instance>,
     dpr: f32,
+    /// 4D: where the past recedes to (0..1 of the view, y down); dragging moves it
+    vp: [f32; 2],
+}
+
+impl Gpu {
+    /// The 4D textures, made (or remade at a new size) when needed.
+    fn feedback(&mut self) -> &mut Feedback {
+        let size = (self.config.width, self.config.height);
+        if self.feedback.as_ref().is_none_or(|f| f.size != size) {
+            let make = |i: usize| {
+                let t = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(if i == 0 { "feedback 0" } else { "feedback 1" }),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                t.create_view(&wgpu::TextureViewDescriptor::default())
+            };
+            let views = [make(0), make(1)];
+            let group = |v: &wgpu::TextureView| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("feedback"),
+                    layout: &self.fb_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: self.fb_uniforms.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(v) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.fb_sampler) },
+                    ],
+                })
+            };
+            let groups = [group(&views[0]), group(&views[1])];
+            self.feedback = Some(Feedback { size, views, groups, last: 0, empty: true });
+        }
+        self.feedback.as_mut().unwrap()
+    }
 }
 
 /// Sets up wgpu on `canvas` (WebGPU, else WebGL2) and returns a Player.
@@ -253,8 +361,66 @@ pub async fn create_player(canvas: web_sys::HtmlCanvasElement) -> Result<Player,
     });
     let capacity = 4096;
     let instances = instance_buffer(&device, capacity);
-    let gpu = Gpu { surface, device, queue, config, pipeline, uniforms, bind_group, instances, capacity, backend, problem };
-    Ok(Player { sim: Sim::new(), gpu, scratch: Vec::new(), dpr: 1.0 })
+
+    // 4D feedback
+    let fb_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("feedback"), source: wgpu::ShaderSource::Wgsl(FEEDBACK.into()) });
+    let fb_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("feedback uniforms"),
+        size: std::mem::size_of::<FeedbackUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let fb_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("feedback"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let fb_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("feedback"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+        ],
+    });
+    let fb_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("feedback"), bind_group_layouts: &[&fb_layout], push_constant_ranges: &[] });
+    let fullscreen = |entry: &str, blend: Option<wgpu::BlendState>| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&fb_pipeline_layout),
+            vertex: wgpu::VertexState { module: &fb_module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fb_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview: None,
+            cache: None,
+        })
+    };
+    let recede = fullscreen("fs_recede", Some(wgpu::BlendState::ALPHA_BLENDING));
+    let copy = fullscreen("fs_copy", None);
+
+    let gpu = Gpu {
+        surface, device, queue, config, pipeline, uniforms, bind_group, instances, capacity, backend, problem,
+        recede, copy, fb_uniforms, fb_sampler, fb_layout, feedback: None,
+    };
+    Ok(Player { sim: Sim::new(), gpu, scratch: Vec::new(), dpr: 1.0, vp: [0.5, 0.18] })
 }
 
 #[wasm_bindgen]
@@ -325,6 +491,11 @@ impl Player {
     }
     /// 4D mode on or off: the 2D tree with its recent past trailing behind it into the distance.
     pub fn set_mode4d(&mut self, on: bool) {
+        if on && !self.sim.mode4d() {
+            if let Some(f) = self.gpu.feedback.as_mut() {
+                f.empty = true;
+            }
+        }
         self.sim.set_mode4d(on);
     }
     pub fn mode4d(&self) -> bool {
@@ -332,6 +503,12 @@ impl Player {
     }
     /// Turns the 3D view by a drag of (dx, dy) CSS pixels.
     pub fn orbit(&mut self, dx: f32, dy: f32) {
+        if self.sim.mode4d() {
+            // (4D: the drag moves where the past recedes to)
+            let (w, h) = (self.gpu.config.width as f32 / self.dpr, self.gpu.config.height as f32 / self.dpr);
+            self.vp = [(self.vp[0] + dx / w.max(1.0)).clamp(-0.5, 1.5), (self.vp[1] + dy / h.max(1.0)).clamp(-0.5, 1.5)];
+            return;
+        }
         self.sim.orbit(dx, dy);
     }
     /// Zooms the 3D view in (f > 1) or out.
@@ -402,7 +579,7 @@ impl Player {
     /// Advances `dt` real seconds and draws.
     pub fn frame(&mut self, dt: f32) -> Result<(), JsValue> {
         self.sim.step(dt);
-        self.sim.draw(&mut self.scratch);
+        let tree = self.sim.draw(&mut self.scratch) as u32;
         let cam = self.sim.camera();
         let u = Uniforms {
             center: [cam[0], cam[1]],
@@ -438,6 +615,72 @@ impl Player {
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        if self.sim.mode4d() {
+            // 4D: this frame = the last one receding (shrunk toward vp, faded) + the tree now, drawn
+            // into the spare texture; then that copied to the screen and kept as the last frame,
+            // and the beams and authors drawn over it on the screen only (they'd smear).
+            // (shrink and fade per real second: the flow runs at the same speed at any frame rate)
+            let dt = dt.clamp(0.0, 0.1);
+            let fu = FeedbackUniforms { vp: self.vp, scale: (-dt * 0.4).exp(), fade: (-dt * 1.4).exp() };
+            gpu.queue.write_buffer(&gpu.fb_uniforms, 0, bytes_of(&[fu]));
+            let n = self.scratch.len() as u32;
+            // (the textures, made at the view's size on first use; then the fields borrowed apart)
+            gpu.feedback();
+            let Gpu { pipeline, bind_group, instances, recede, copy, feedback, .. } = &mut *gpu;
+            let fb = feedback.as_mut().expect("made above");
+            let (last, next) = (fb.last, 1 - fb.last);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("4d"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &fb.views[next],
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.035, g: 0.04, b: 0.055, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                if !fb.empty {
+                    pass.set_pipeline(recede);
+                    pass.set_bind_group(0, &fb.groups[last], &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                if tree > 0 {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &*bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..6, 0..tree.min(n));
+                }
+            }
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("4d to screen"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(copy);
+                pass.set_bind_group(0, &fb.groups[next], &[]);
+                pass.draw(0..3, 0..1);
+                if n > tree {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &*bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..6, tree..n);
+                }
+            }
+            fb.last = next;
+            fb.empty = false;
+            gpu.queue.submit(Some(encoder.finish()));
+            frame.present();
+            return Ok(());
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame"),

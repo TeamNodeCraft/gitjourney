@@ -168,27 +168,11 @@ pub struct Sim {
     /// 3D: the centre and radius the camera keeps in view
     cam3: [f32; 4],
     heals: u32,
-    /// 4D mode: the 2D tree in perspective, with its recent past trailing behind it into the
-    /// distance (time is the depth)
+    /// 4D mode: the 2D tree, whose past the renderer trails into the distance (a feedback
+    /// effect: each frame the last one, shrunk toward a vanishing point and dimmed, under the new)
     mode4d: bool,
-    /// 4D: snapshots of the tree at fixed points in history, newest first
-    trail: Vec<Snap>,
-    /// 4D: real seconds the view has run (for its gentle sway)
-    clock: f32,
 }
 
-/// 4D: the tree at one moment in history: its files (place and colour) and its branches.
-struct Snap {
-    at: f64,
-    files: Vec<([f32; 2], [f32; 3])>,
-    lines: Vec<([f32; 2], [f32; 2])>,
-}
-
-/// 4D: how many snapshots trail behind, how many make up the whole history (so each is 1/80th of
-/// it apart, at least a day), and at most how many files one keeps (a big tree keeps a sample)
-const TRAIL_N: usize = 10;
-const TRAIL_PARTS: f64 = 80.0;
-const TRAIL_FILES: usize = 6000;
 
 impl Default for Sim {
     fn default() -> Self {
@@ -296,8 +280,6 @@ impl Sim {
             user_idle: 10.0,
             cam3: [0.0, 0.0, 0.0, 60.0],
             mode4d: false,
-            trail: Vec::new(),
-            clock: 0.0,
             heals: 0,
         }
     }
@@ -455,38 +437,6 @@ impl Sim {
 
     /// Jumps to `ts`: replays the history up to it at once, with everything in place.
     pub fn seek(&mut self, ts: f64) {
-        self.seek_now(ts);
-        if self.mode4d {
-            self.rebuild_trail();
-        }
-    }
-
-    /// 4D: the trail at once, for the current time: the tree as it was at each of the last few
-    /// trail points, replayed one by one, then back to now.
-    fn rebuild_trail(&mut self) {
-        self.trail.clear();
-        if self.events.is_empty() {
-            return;
-        }
-        let now = self.time;
-        let step = self.trail_step();
-        let newest = (now / step).floor() * step;
-        let points: Vec<f64> = (0..TRAIL_N).map(|k| newest - k as f64 * step).filter(|&t| t >= self.start() - step).collect();
-        for &t in points.iter().rev() {
-            self.seek_now(t);
-            let mut snap = self.snapshot();
-            snap.at = t;
-            self.trail.insert(0, snap);
-        }
-        self.seek_now(now);
-    }
-
-    /// 4D: the history time between snapshots
-    fn trail_step(&self) -> f64 {
-        ((self.end() - self.start()) / TRAIL_PARTS).max(86400.0)
-    }
-
-    fn seek_now(&mut self, ts: f64) {
         self.dirs.truncate(1);
         self.dirs[0] = root_dir();
         self.dir_ids.clear();
@@ -833,42 +783,16 @@ impl Sim {
             self.layout_dirty = true;
         }
     }
-    /// 4D mode on or off: the 2D tree seen in perspective, its recent past trailing behind it
-    /// into the distance. (Turns 3D off.)
+    /// 4D mode on or off: the 2D tree, its past trailed into the distance by the renderer.
+    /// (Turns 3D off.)
     pub fn set_mode4d(&mut self, on: bool) {
         if on {
             self.set_mode3d(false);
         }
-        if on != self.mode4d {
-            self.mode4d = on;
-            self.trail.clear();
-            if on {
-                // (seen from a little above and to the side, so the trail shows)
-                self.yaw = 0.5;
-                self.pitch = 0.35;
-                self.rebuild_trail();
-            }
-        }
+        self.mode4d = on;
     }
     pub fn mode4d(&self) -> bool {
         self.mode4d
-    }
-    /// Whether the picture comes projected (3D or 4D).
-    fn perspective(&self) -> bool {
-        self.mode3d || self.mode4d
-    }
-    /// 4D: the depth between snapshots, in proportion to the tree
-    fn trail_gap(&self) -> f32 {
-        self.cam3[3].max(40.0) * 0.065
-    }
-    fn snapshot(&self) -> Snap {
-        let live: Vec<&File> = self.files.iter().filter(|f| f.alive).collect();
-        let every = live.len().div_ceil(TRAIL_FILES).max(1);
-        Snap {
-            at: self.time,
-            files: live.iter().step_by(every).map(|f| (f.pos, f.color)).collect(),
-            lines: self.dirs.iter().skip(1).filter(|d| d.weight > 0).map(|d| (self.dirs[d.parent as usize].pos, d.pos)).collect(),
-        }
     }
     pub fn mode3d(&self) -> bool {
         self.mode3d
@@ -888,14 +812,8 @@ impl Sim {
 
     /// The 3D view's projection, from the camera's state now.
     fn proj(&self) -> Proj {
-        let mut c = [self.cam3[0], self.cam3[1], self.cam3[2]];
-        let mut r = self.cam3[3].max(20.0);
-        if self.mode4d {
-            // (the trail runs back from the tree: keep both in view, the tree nearest)
-            let half = self.trail_gap() * TRAIL_N as f32 / 2.0;
-            c[2] += half * 0.6;
-            r = r.hypot(half * 0.8);
-        }
+        let c = [self.cam3[0], self.cam3[1], self.cam3[2]];
+        let r = self.cam3[3].max(20.0);
         let f = 1.0 / (FOV3 / 2.0).tan();
         // (far enough that the tree's sphere fits the view, both ways; then the zoom)
         let dist = r * f / self.aspect.min(1.0).max(0.3) * 0.82 / self.zoom + r * 0.1;
@@ -921,7 +839,7 @@ impl Sim {
     /// The camera: centre and half extents (world units) that the view should show. (In 3D the
     /// picture comes already projected, in screen units: S tall, S * aspect wide.)
     pub fn camera(&self) -> [f32; 4] {
-        if self.perspective() {
+        if self.mode3d {
             [0.0, 0.0, SCREEN3 * self.aspect, SCREEN3]
         } else {
             self.cam
@@ -971,26 +889,6 @@ impl Sim {
         if self.mode3d && self.user_idle > 3.0 {
             self.yaw += dt * 0.12;
         }
-        self.clock += dt;
-        if self.mode4d {
-            // (4D sways gently from side to side instead of turning round: the trail stays behind)
-            if self.user_idle > 3.0 {
-                let want = 0.5 * (self.clock * 0.12).sin();
-                self.yaw += (want - self.yaw) * (1.0 - (-dt * 0.5).exp());
-            }
-            // (a snapshot each time the playhead passes the next trail point: the trail stays put
-            // while paused and moves on in steps of history, not of real time)
-            if !self.events.is_empty() {
-                let step = self.trail_step();
-                let point = (self.time / step).floor() * step;
-                if self.trail.first().is_none_or(|s| s.at < point) {
-                    let mut snap = self.snapshot();
-                    snap.at = point;
-                    self.trail.insert(0, snap);
-                    self.trail.truncate(TRAIL_N);
-                }
-            }
-        }
         for f in &mut self.files {
             f.flash = (f.flash - dt * 1.4).max(0.0);
             if !f.alive {
@@ -1030,13 +928,13 @@ impl Sim {
 
     // ------------------------------------------------------------ drawing
 
-    /// The picture as instances, back to front: branches, files, beams, authors.
-    pub fn draw(&self, out: &mut Vec<Instance>) {
-        if self.mode4d {
-            return self.draw4d(out);
-        }
+    /// The picture as instances, back to front: branches, files, beams, authors. Returns how many
+    /// of them are the tree (branches and files; the rest are beams and authors): 4D trails only
+    /// the tree into the distance.
+    pub fn draw(&self, out: &mut Vec<Instance>) -> usize {
         if self.mode3d {
-            return self.draw3d(out);
+            self.draw3d(out);
+            return out.len();
         }
         out.clear();
         for (i, d) in self.dirs.iter().enumerate().skip(1) {
@@ -1066,6 +964,7 @@ impl Sim {
             let c = [f.color[0] + (tint[0] - f.color[0]) * t, f.color[1] + (tint[1] - f.color[1]) * t, f.color[2] + (tint[2] - f.color[2]) * t];
             out.push(Instance { a: f.pos, b: f.pos, width: FILE_SIZE * (1.0 + 0.6 * t), shape: DISC, color: [c[0], c[1], c[2], 0.95 * f.fade] });
         }
+        let tree = out.len();
         for b in &self.beams {
             let a = &self.actors[b.author as usize];
             let f = &self.files[b.file as usize];
@@ -1079,6 +978,7 @@ impl Sim {
             }
             out.push(Instance { a: a.pos, b: a.pos, width: AUTHOR_SIZE, shape: DISC, color: [a.color[0], a.color[1], a.color[2], alpha] });
         }
+        tree
     }
 
     /// The picture in 3D: everything projected to the screen, sized by its distance, the far side
@@ -1145,34 +1045,6 @@ impl Sim {
         out.extend(items.into_iter().map(|(_, i)| i));
     }
 
-    /// The picture in 4D: the trail of snapshots from the oldest (furthest back, darkest) to the
-    /// newest, then the tree now in front, all in perspective.
-    fn draw4d(&self, out: &mut Vec<Instance>) {
-        const BACK: [f32; 3] = [0.035, 0.04, 0.055];
-        let pr = self.proj();
-        let gap = self.trail_gap();
-        let mut back: Vec<Instance> = Vec::new();
-        for (k, snap) in self.trail.iter().enumerate().rev() {
-            let z = (k + 1) as f32 * gap;
-            // (newer is brighter; the oldest has almost faded into the background)
-            let bright = 0.75 * (1.0 - (k + 1) as f32 / (TRAIL_N + 1) as f32).powf(1.3);
-            for &(a, b) in &snap.lines {
-                if let (Some((pa, _, sa)), Some((pb, _, sb))) = (pr.project([a[0], a[1], z]), pr.project([b[0], b[1], z])) {
-                    back.push(Instance { a: pa, b: pb, width: 1.0 * (sa + sb) / 2.0, shape: LINE, color: [0.55, 0.62, 0.75, 0.22 * bright] });
-                }
-            }
-            for &(p, c) in &snap.files {
-                if let Some((sp, _, s)) = pr.project([p[0], p[1], z]) {
-                    let c = [BACK[0] + (c[0] - BACK[0]) * bright, BACK[1] + (c[1] - BACK[1]) * bright, BACK[2] + (c[2] - BACK[2]) * bright];
-                    back.push(Instance { a: sp, b: sp, width: 0.8 * FILE_SIZE * s, shape: DISC, color: [c[0], c[1], c[2], 1.0] });
-                }
-            }
-        }
-        self.draw3d(out);
-        back.append(out);
-        *out = back;
-    }
-
     fn actor_alpha(&self, a: &Actor) -> f32 {
         if !a.seen {
             return 0.0;
@@ -1190,7 +1062,7 @@ impl Sim {
                 if alpha <= 0.0 {
                     return None;
                 }
-                if self.perspective() {
+                if self.mode3d {
                     let (p, _, _) = self.proj().project([a.pos[0], a.pos[1], a.z])?;
                     return Some((i as u32, p, alpha));
                 }
@@ -1526,51 +1398,23 @@ mod tests {
     }
 
     #[test]
-    fn four_d_trails_the_past_behind_the_tree() {
+    fn four_d_is_the_flat_tree_and_excludes_3d() {
         let mut s = Sim::new();
-        for i in 0..40 {
-            let p = format!("src/m{}/f{i}.rs", i % 5);
-            s.add_commit(i as f64 * 86400.0, "ann", &[(p.as_str(), Add)]);
-        }
-        s.set_aspect(1.6);
+        s.add_commit(1.0, "ann", &[("src/a.rs", Add), ("src/b/c.rs", Add)]);
         s.set_mode4d(true);
-        assert!(!s.mode3d());
-        // a jump builds the whole trail at once, at whole trail points, without playing
-        s.seek(30.0 * 86400.0);
-        assert_eq!(s.trail.len(), TRAIL_N);
-        assert!(s.trail.iter().all(|t| (t.at / 86400.0).fract() == 0.0 && t.at <= s.time()));
-        assert_eq!(s.time(), 30.0 * 86400.0);
-        // paused, it stays put
-        s.playing = false;
-        let ats: Vec<f64> = s.trail.iter().map(|t| t.at).collect();
-        for _ in 0..60 {
-            s.step(1.0 / 30.0);
-        }
-        assert_eq!(s.trail.iter().map(|t| t.at).collect::<Vec<_>>(), ats);
-        // playing on adds snapshots as the playhead passes trail points
-        s.seconds_per_day = 0.2;
-        s.playing = true;
-        for _ in 0..60 {
-            s.step(1.0 / 30.0);
-        }
-        assert!(s.trail[0].at > ats[0]);
-        assert_eq!(s.trail.len(), TRAIL_N);
-        // the newest snapshot has more files than the oldest: it grew
-        assert!(s.trail[0].files.len() > s.trail[TRAIL_N - 1].files.len());
+        s.seek(1.0);
+        assert!(s.mode4d() && !s.mode3d());
+        // drawn like 2D: world positions, the 2D camera
         let mut out = Vec::new();
         s.draw(&mut out);
-        let snap_items: usize = s.trail.iter().map(|t| t.files.len() + t.lines.len()).sum();
-        assert!(out.len() > snap_items, "{} items", out.len());
-        assert!(out.iter().all(|i| i.a.iter().chain(i.b.iter()).all(|v| v.is_finite())));
-        // the oldest is drawn first and darkest; the tree now comes after the trail
-        let first = out.iter().find(|i| i.shape == DISC).unwrap();
-        assert!(first.color[0] + first.color[1] + first.color[2] < 0.9, "{:?}", first.color);
-        // 3D turns 4D off (and drops the trail); back in 4D it's there at once
+        let mut flat = Vec::new();
+        s.set_mode4d(false);
+        s.draw(&mut flat);
+        assert_eq!(out.len(), flat.len());
+        assert_eq!(out[0].a, flat[0].a);
+        s.set_mode4d(true);
         s.set_mode3d(true);
         assert!(!s.mode4d());
-        assert!(s.trail.is_empty());
-        s.set_mode4d(true);
-        assert!(!s.trail.is_empty());
     }
 
     #[test]
