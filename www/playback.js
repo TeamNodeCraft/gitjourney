@@ -734,7 +734,7 @@ const fmtPlayhead = (ts) => (planSpan() < 4 * 86400 ? fmtDateTime(ts) : fmtDate(
 // above, fading in, as the old one drops out below, fading out: 20 to 21 moves only the 1. Updated
 // every frame, but the page is only touched when something changes.
 // (the date and time, as the commit log shows a commit's: every part drops as it changes)
-const dateFmt = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+const dateFmt = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 let dateShape = '', dateParts = [], dateAt = null;
 
 /** The widest each part of a date gets, in the label's own font (px): every day, every month's
@@ -771,8 +771,20 @@ function dateVal(text, animate, down) {
   v.textContent = text;
   return v;
 }
+/** A slot's new value: dropped in, the old one dropping out; only one at a time (anything still
+ * on its way out goes at once). Changing again within a quarter second (fast playback), it just
+ * switches: a stack of overlapping drops reads as a smear. */
+const DROP_GAP_MS = 250;
 function dropInto(slot, text, down) {
-  for (const old of slot.querySelectorAll('.date-val:not(.out)')) {
+  const now = performance.now();
+  const quick = now - (slot._changed ?? -Infinity) < DROP_GAP_MS;
+  slot._changed = now;
+  for (const gone of slot.querySelectorAll('.date-val.out')) gone.remove();
+  if (quick) {
+    slot.replaceChildren(dateVal(text, false, down));
+    return;
+  }
+  for (const old of slot.querySelectorAll('.date-val')) {
     old.className = `date-val out ${down ? 'down' : 'up'}`;
     old.addEventListener('animationend', () => old.remove(), { once: true });
     setTimeout(() => old.remove(), 600);
@@ -1142,6 +1154,11 @@ function drawDateInto(g, k) {
   if (!slots.length) {
     const r = el.getBoundingClientRect();
     g.fillText(el.textContent, px(r.left - stage.left), px(r.top - stage.top + r.height / 2));
+  }
+  // (the separators: the comma, the colon, the spaces)
+  for (const lit of el.querySelectorAll('.date-lit')) {
+    const r = lit.getBoundingClientRect();
+    if (lit.textContent.trim()) g.fillText(lit.textContent, px(r.left - stage.left), px(r.top - stage.top + r.height / 2));
   }
   for (const slot of slots) {
     const sr = slot.getBoundingClientRect();
