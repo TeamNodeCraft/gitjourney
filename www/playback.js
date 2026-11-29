@@ -108,6 +108,7 @@ function clearHistory() {
 /** A new repository is shown: drop the old playback and offer this one's. */
 export function resetPlayback(newRepo) {
   clearHistory();
+  hideLoader(false);
   repo = newRepo;
   $('#play-stage').hidden = true;
   $('#play-controls').hidden = true;
@@ -495,21 +496,21 @@ async function load() {
   const msg = $('#play-msg');
   msg.textContent = '';
   $('#play-load').disabled = true;
+  // (the stage and its loader first: the renderer starts on a canvas that has its size)
+  $('#play-intro').hidden = true;
+  $('#play-stage').hidden = false;
+  $('#play-controls').hidden = false;
+  $('#play-scrub-wrap').hidden = false;
+  showLoader('Starting the GPU renderer…');
   try {
-    msg.textContent = 'Starting the GPU renderer…';
     await ensurePlayer();
   } catch (e) {
-    msg.textContent = `The playback needs WebGPU or WebGL2, which this browser could not give: ${e?.message ?? e}`;
-    $('#play-load').disabled = false;
+    stopWith(new Error(`The playback needs WebGPU or WebGL2, which this browser could not give: ${e?.message ?? e}`));
     return;
   }
   if (my !== gen) return;
   msg.textContent = '';
   player.reset();
-  $('#play-intro').hidden = true;
-  $('#play-stage').hidden = false;
-  $('#play-controls').hidden = false;
-  $('#play-scrub-wrap').hidden = false;
   resize();
   source = 'api';
   // the history helper, when it runs: everything from git, no API requests
@@ -581,6 +582,7 @@ async function load() {
 }
 
 function stopWith(e) {
+  hideLoader(false);
   $('#play-msg').textContent = e.message || String(e);
   showLoading('');
   $('#play-load').disabled = false;
@@ -593,8 +595,35 @@ function stopWith(e) {
 }
 
 function showLoading(text) {
+  // (while the loader is up it says what is happening; the corner label waits behind it)
+  if (loaderUp) {
+    if (text) $('#play-loader-msg').textContent = text;
+    $('#play-loading').hidden = true;
+    return;
+  }
   $('#play-loading').textContent = text;
   $('#play-loading').hidden = !text;
+}
+
+// The loader over the stage: up from "Load playback" until the first picture is drawn, then it
+// fades out.
+let loaderUp = false;
+function showLoader(text) {
+  const el = $('#play-loader');
+  loaderUp = true;
+  el.hidden = false;
+  el.classList.remove('done');
+  $('#play-loader-msg').textContent = text;
+}
+function hideLoader(fade = true) {
+  if (!loaderUp) return;
+  loaderUp = false;
+  const el = $('#play-loader');
+  if (!fade) { el.hidden = true; el.classList.remove('done'); return; }
+  el.classList.add('done');
+  const gone = () => { if (!loaderUp) el.hidden = true; };
+  el.addEventListener('transitionend', gone, { once: true });
+  setTimeout(gone, 900); // (no transition when motion is reduced, or the tab is hidden)
 }
 
 function showProgress() {
@@ -694,6 +723,7 @@ function tick() {
       return;
     }
     frameMs = frameMs * 0.9 + (performance.now() - t0) * 0.1;
+    if (loaderUp && started && player.instance_count() > 0) hideLoader();
     settlePending();
     drawLabels();
     drawScrub();
