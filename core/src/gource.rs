@@ -682,7 +682,10 @@ impl Sim {
         let (bw, bh) = ((hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0));
         let shape = bw / bh;
         let (sx, sy) = if shape < self.aspect { ((self.aspect / shape).min(2.0), 1.0) } else { (1.0, (shape / self.aspect).min(2.0)) };
-        for d in &mut self.dirs {
+        // (only the live folders, just laid out: an emptied folder keeps its last place, which
+        // the layout doesn't recompute, so stretching it again each time sent it, its fading
+        // files and the authors visiting them off by billions)
+        for d in self.dirs.iter_mut().filter(|d| d.weight > 0) {
             d.target = [d.target[0] * sx, d.target[1] * sy];
         }
     }
@@ -1438,6 +1441,32 @@ mod tests {
         assert_eq!((s.start(), s.end()), (10.0, 30.0));
         s.seek(20.0);
         assert_eq!(s.live_files(), 3);
+    }
+
+    #[test]
+    fn an_emptied_folder_stays_put_through_many_layouts() {
+        // a wide view (the layout stretches sideways), a folder emptied, then many more commits
+        let mut s = Sim::new();
+        s.add_commit(1.0, "ann", &[("gone/a.rs", Add), ("src/x.rs", Add), ("docs/a.md", Add), ("web/a.js", Add), ("ci/a.yml", Add)]);
+        s.add_commit(2.0, "ann", &[("gone/a.rs", Delete)]);
+        for i in 0..400 {
+            let p = format!("src/m{}/f{i}.rs", i % 9);
+            s.add_commit(3.0 + i as f64 * 86400.0, "bob", &[(p.as_str(), Add)]);
+        }
+        s.set_aspect(3.0);
+        // (starting while it's live, so it has a real place away from the centre)
+        s.seek(1.5);
+        assert!(s.dirs[s.dir_ids["gone"] as usize].target[0].abs() > 1.0);
+        s.playing = true;
+        s.seconds_per_day = 0.02; // (about one commit a frame: a layout each time)
+        for _ in 0..600 {
+            s.step(1.0 / 60.0);
+        }
+        let gone = &s.dirs[s.dir_ids["gone"] as usize];
+        assert!(gone.target[0].abs() < 1e4 && gone.pos[0].abs() < 1e4, "{:?} {:?}", gone.target, gone.pos);
+        // and the camera frames the tree, not something far away
+        let cam = s.camera();
+        assert!(cam[2] < 1e4, "{cam:?}");
     }
 
     #[test]
