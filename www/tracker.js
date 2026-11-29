@@ -170,7 +170,11 @@ async function gh(path, { stats = false, onWait, cache = true, accept = null, te
     }
     if (r.status === 204) return { data: [], cached: false, requests };
     if (r.status === 401 && token) throw new Error('GitHub rejected your saved token (expired or revoked). Remove it or add a new one.');
-    if (r.status === 404) throw new Error('Repository not found (it may be private).');
+    if (r.status === 404) {
+      const err = new Error(/\/compare\//.test(path) ? 'GitHub found no common ancestor for that comparison.' : 'Repository not found (it may be private).');
+      err.status = 404;
+      throw err;
+    }
     if (r.status === 403 || r.status === 429) {
       throw new Error(rate && rate.rem === 0
         ? (token

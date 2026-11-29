@@ -15,9 +15,6 @@
 // stats, so the whole range shows without listing it.
 
 const $ = (s) => document.querySelector(s);
-/** requests in flight at once: at GitHub's ~350 ms a commit, 16 load ~45 commits a second (6
- * managed ~17, under what playback needs). GitHub allows far more concurrent requests. */
-const CONCURRENCY = 16;
 /** real seconds of playback to have loaded ahead of the playhead: at least MIN_AHEAD commits,
  * at most MAX_AHEAD (a buffer, so a slow request never stalls the picture) */
 const LOOKAHEAD_S = 10;
@@ -38,7 +35,7 @@ let frameMs = 0, spd = 1, autoSpeed = true;
 
 // the listing: the head commit it is pinned to, the next page to list (pages count from the
 // newest; 0: all listed), the newest page kept from the first request, and the commit total
-const listing = { head: null, nextPage: 0, firstPage: null, total: 0, busy: false, patchedTo: null };
+const listing = { head: null, nextPage: 0, total: 0, busy: false };
 // the whole range (oldest and newest commit times), known after the first 2 requests
 let range = null;
 // the listed commits, oldest first: { sha, ts, k, author, msg } (k: ts, kept non-decreasing, for
@@ -97,9 +94,9 @@ export function initPlayback(d) {
 
 function clearHistory() {
   gen++;
-  Object.assign(listing, { head: null, nextPage: 0, firstPage: null, total: 0, busy: false, patchedTo: null });
-  patchMode = true;
-  span = SPAN;
+  Object.assign(listing, { head: null, nextPage: 0, total: 0, busy: false });
+  segs = [];
+  segAt = 0;
   planIndex.clear();
   range = null;
   plan = [];
@@ -300,51 +297,28 @@ function lastPageOf(link) {
   return m ? +m[1] : 1;
 }
 
-/** Lists the next page (one request), then goes on loading. */
-async function listNextPage() {
-  if (listing.busy || listing.nextPage < 1) return;
-  const my = gen;
-  listing.busy = true;
-  try {
-    let items;
-    if (listing.nextPage === 1 && listing.firstPage) {
-      items = listing.firstPage;
-    } else {
-      const r = await deps.gh(`/repos/${repo}/commits?sha=${listing.head}&per_page=100&page=${listing.nextPage}`, { cache: false });
-      items = Array.isArray(r.data) ? r.data : [];
-    }
-    if (my !== gen) return;
-    appendPage(items);
-    listing.nextPage--;
-  } catch (e) {
-    if (my === gen) failed = e;
-  } finally {
-    if (my === gen) {
-      listing.busy = false;
-      pump();
-      flush();
-      showProgress();
-    }
-  }
-}
-
 // ------------------------------------------------------------ the patch loader
 //
-// The files come from GitHub's compare in `format-patch` form: one request
-// gives ~300 commits, each with the files it touched (the page reads the file headers and skips
-// the code). Its chunks go oldest first: the listing's oldest page (the whole range, as before),
-// then, `span` pages at a time, the newest commit of the page that far up is the next chunk's end.
-// So a chunk costs 2 requests (that page and the patch), against 1 per commit before. Commits a
-// chunk doesn't give (the oldest, which has nothing to compare from; any outside base...head in
-// an unusual history) are asked one by one, as before; merges have no files of their own (as in
-// git log). A compare GitHub can't make in time (422) is asked again with fewer pages; anything
-// else unexpected turns the patches off for this load and the per-commit asks carry on.
+// The files come from GitHub's compare in `format-patch` form: one request gives ~300 commits,
+// each with the files it touched (the page reads the file headers and skips the code).
+//
+// First the history is mapped, from the newest commit back: each boundary is the commit 300 down
+// the previous boundary's own listing, so it is that boundary's ancestor, and the oldest is the
+// last commit of the last listing. Consecutive boundaries then cut the history into chunks with
+// nothing missed and nothing twice: a chunk is everything the newer boundary has that the older
+// one hasn't (a two-dot range, as the compare of an ancestor gives). Merge-heavy histories, and
+// several roots, are fine that way; date order, which the listing uses, would not be.
+//
+// The chunks then load oldest first, a little ahead of the playhead. A chunk GitHub can't make
+// in time (422) is split at the commit ~250 in, by date (the compare's own listing), each part
+// loaded the same way; a part whose ends share no ancestor (404) loads from its own root instead.
+// Merges have no files of their own, as in git log, and don't join the plan.
 
 const PATCH = 'application/vnd.github.patch';
 const PREFETCH = 200;
-const SPAN = 3; // pages (100 commits each) per patch, when GitHub manages it
-let span = SPAN;
-let patchMode = true;
+const STEP = 3; // listing pages (100 commits) between boundaries
+let segs = []; // [older, newer] boundary pairs, oldest first
+let segAt = 0; // the next to load
 const planIndex = new Map(); // sha → index in plan
 
 /** A git path as a diff header writes it: bare, or "quoted" with C escapes (octal bytes). */
@@ -471,59 +445,130 @@ function addPatched(commits) {
   }
 }
 
-/** The next chunk: its end (a listing page, unless it's the first page, in hand), the patch up
- *  to it, then whatever it left out one by one. */
+/** Walks back from the head, a boundary every STEP pages: [head, …, the oldest boundary], and
+ *  the oldest commit (the last of the last listing). */
+async function mapHistory(my, onStep = () => {}, head = listing.head) {
+  const chain = [head];
+  let tail = null;
+  for (;;) {
+    const b = chain[chain.length - 1];
+    const r = await deps.gh(`/repos/${repo}/commits?sha=${b}&per_page=100&page=${STEP}`, { cache: false });
+    if (my !== gen) return null;
+    const items = Array.isArray(r.data) ? r.data : [];
+    if (items.length === 100) { chain.push(items[99].sha); onStep(chain.length); continue; }
+    if (items.length) { tail = items[items.length - 1]; break; }
+    // (fewer than 200 behind it: the last of its last page)
+    for (let p = STEP - 1; p >= 1 && !tail; p--) {
+      const q = await deps.gh(`/repos/${repo}/commits?sha=${b}&per_page=100&page=${p}`, { cache: false });
+      if (my !== gen) return null;
+      const it = Array.isArray(q.data) ? q.data : [];
+      if (it.length) tail = it[it.length - 1];
+    }
+    break;
+  }
+  return tail ? { chain, tail } : null;
+}
+
+/** Where to split older...newer when it has no merge to split at: the commit ~250 in by date
+ *  (the compare lists them oldest first). */
+async function splitPoint(older, newer, my) {
+  for (const page of [3, 2, 1]) {
+    const r = await deps.gh(`/repos/${repo}/compare/${older}...${newer}?per_page=100&page=${page}`, { cache: false });
+    if (my !== gen) return null;
+    const cs = r.data?.commits ?? [];
+    if (cs.length) return (page === 1 ? cs[cs.length >> 1] : cs[0]).sha;
+  }
+  return null;
+}
+
+/** A commit listed on its own (an extra root): into the plan, with its files by its own request. */
+async function addOne(item, my) {
+  if (seen.has(item.sha)) return;
+  appendPage([item]);
+  const i = planIndex.get(item.sha);
+  if (i !== undefined) await askOne(i, my);
+}
+
+/** Everything `newer` has that the merge base of the two hasn't: one patch, or in parts. */
+async function loadRange(older, newer, my, depth = 0) {
+  if (older === newer) return;
+  if (depth > 12) throw new Error('This history is too tangled to load in parts.');
+  let text;
+  try {
+    text = (await deps.gh(`/repos/${repo}/compare/${older}...${newer}`, { cache: false, accept: PATCH, text: true })).data;
+  } catch (e) {
+    if (my !== gen) return;
+    if (e.status === 404) return loadHistory(newer, my, depth + 1); // (no common ancestor: its own history)
+    if (e.status === 422 || e.status === 406) return splitRange(older, newer, my, depth + 1);
+    throw e;
+  }
+  if (my !== gen) return;
+  addPatched(parsePatch(text));
+  flush();
+}
+
+/** A whole history of its own (a branch from another root, merged in): mapped and loaded like
+ *  the main one. */
+async function loadHistory(head, my, depth) {
+  const map = await mapHistory(my, undefined, head);
+  if (my !== gen || !map) return;
+  await addOne(map.tail, my);
+  const bounds = [map.tail.sha, ...map.chain.slice().reverse()];
+  for (let i = 0; i + 1 < bounds.length && my === gen; i++) await loadRange(bounds[i], bounds[i + 1], my, depth);
+}
+
+/** A part too big for one patch. Big parts come from merges of long-lived or separate branches:
+ *  along the newer end's first-parent line, the main line goes up to each merge, the branch it
+ *  brings in loads against the line it joined (or as a history of its own), and the main line
+ *  carries on from the merge. With no merge in sight, the commit ~250 in, by date. */
+async function splitRange(older, newer, my, depth) {
+  const items = [];
+  for (let page = 1; page <= STEP; page++) {
+    const r = await deps.gh(`/repos/${repo}/commits?sha=${newer}&per_page=100&page=${page}`, { cache: false });
+    if (my !== gen) return;
+    const it = Array.isArray(r.data) ? r.data : [];
+    items.push(...it);
+    if (it.length < 100) break;
+  }
+  // (the merges on its first-parent line, as far as these 300 go, oldest first: each brings in a
+  // branch, and between them the main line is short)
+  const byId = new Map(items.map((c) => [c.sha, c]));
+  const line = [];
+  for (let c = byId.get(newer); c; c = byId.get(c.parents?.[0]?.sha)) line.push(c);
+  const merges = line.filter((c) => (c.parents?.length ?? 0) > 1).reverse();
+  if (!merges.length) {
+    const mid = await splitPoint(older, newer, my);
+    if (my !== gen || !mid || mid === older || mid === newer) throw new Error('GitHub could not make a patch for part of this history.');
+    await loadRange(older, mid, my, depth);
+    if (my === gen) await loadRange(mid, newer, my, depth);
+    return;
+  }
+  // (at the middle one: the main line up to it, then what it brought in, against the line it
+  // joined (or, sharing nothing with it, as a history of its own), then on from it; a part still
+  // too big splits again, so a single big merge costs a few steps, not one per merge)
+  const x = merges[merges.length >> 1];
+  await loadRange(older, x.parents[0].sha, my, depth);
+  for (const p of x.parents.slice(1)) if (my === gen) await loadRange(x.parents[0].sha, p.sha, my, depth);
+  if (my === gen) await loadRange(x.sha, newer, my, depth);
+}
+
+/** The next chunk, oldest first (the oldest commit itself first: nothing older to compare from). */
 async function patchNext() {
   if (listing.busy) return;
   const my = gen;
   listing.busy = true;
   try {
-    // (the oldest commit: nothing older to compare from)
     if (got[0] === undefined) await askOne(0, my);
     if (my !== gen) return;
-    listing.patchedTo ??= plan[0].sha;
-    const done = listing.nextPage < 1 && listing.patchedTo === listing.head;
-    if (!done) {
-      // the chunk's end: the newest commit `span` pages up (or the head, on the last chunk)
-      const page = listing.nextPage >= 1 ? Math.max(1, listing.nextPage - (span - 1)) : 0;
-      let items = null, end = listing.head;
-      if (page === 1) items = listing.firstPage;
-      else if (page > 1) {
-        const r = await deps.gh(`/repos/${repo}/commits?sha=${listing.head}&per_page=100&page=${page}`, { cache: false });
-        if (my !== gen) return;
-        items = Array.isArray(r.data) ? r.data : [];
-      }
-      if (items?.length) end = items[0].sha;
-      if (end !== listing.patchedTo) {
-        let text;
-        try {
-          text = (await deps.gh(`/repos/${repo}/compare/${listing.patchedTo}...${end}`, { cache: false, accept: PATCH, text: true })).data;
-        } catch (e) {
-          if (my !== gen) return;
-          if (/rate limit|refused|token|limit/i.test(e.message)) throw e;
-          if ((e.status === 422 || e.status === 406) && span > 1) { span--; return; } // (fewer pages next time: the finally goes on)
-          // (no patch for this one: list its pages as before and ask their commits one by one)
-          console.warn('gitJourney: patches off for this load:', e);
-          patchMode = false;
-          return;
-        }
-        if (my !== gen) return;
-        addPatched(parsePatch(text));
-      }
-      if (items) appendPage(items); // (its merges, and anything the patch didn't reach)
-      listing.patchedTo = end;
-      listing.nextPage = page >= 1 ? page - 1 : 0;
-    }
-    // what the patches left: merges have no files; the rest one by one (rarely any)
-    for (let i = 0; i < plan.length; i++) {
-      if (got[i] !== undefined) continue;
-      if (plan[i].merge) { got[i] = false; continue; }
-      await askOne(i, my);
+    if (segAt < segs.length) {
+      const [older, newer] = segs[segAt];
+      await loadRange(older, newer, my);
       if (my !== gen) return;
+      segAt++;
+      listing.nextPage = segs.length - segAt;
     }
     nextAsk = plan.length;
-    if (listing.nextPage < 1) listing.total = plan.length;
-    else listing.total = Math.max(listing.total, plan.length);
+    listing.total = listing.nextPage < 1 ? plan.length : Math.max(listing.total, plan.length);
   } catch (e) {
     if (my === gen) failed = e;
   } finally {
@@ -563,45 +608,10 @@ function loadedThrough(ts) {
 /** Asks for the next commits toward the goal, a few at a time, listing more as it goes. */
 function pump() {
   if (failed || !range) return;
-  if (patchMode) {
-    // (the next chunk while the playhead is still ~200 commits short of the last: a patch takes
-    // a few seconds)
-    const done = listing.nextPage < 1 && listing.patchedTo === listing.head && nextAsk >= plan.length;
-    if (!done && (goalPastListing() || goalCount() > nextAsk - PREFETCH)) patchNext();
-    return;
-  }
-  const my = gen;
-  // (keep a page listed ahead of the asks while loading, so they never wait on the listing: a
-  // page takes ~0.8 s, and waiting for it at each page's end stalled every 100 commits)
-  const loading = goalPastListing() || goalCount() > nextAsk;
-  if (loading && listing.nextPage >= 1 && plan.length - nextAsk < 100 + CONCURRENCY) listNextPage();
-  const n = goalCount();
-  while (!failed && inflight < CONCURRENCY && nextAsk < n) {
-    const i = nextAsk++;
-    if (got[i] !== undefined) continue; // (a patch gave it already)
-    got[i] = PENDING;
-    inflight++;
-    commitFiles(plan[i].sha).then(
-      (d) => { if (my === gen) got[i] = d; },
-      (e) => {
-        if (my !== gen) return;
-        if (/rate limit|refused|token|limit/i.test(e.message)) {
-          // (asked again later: the next play or move retries from here)
-          failed = e;
-          got[i] = undefined;
-          nextAsk = Math.min(nextAsk, i);
-        } else {
-          got[i] = false; // (skipped)
-        }
-      },
-    ).finally(() => {
-      if (my !== gen) return;
-      inflight--;
-      flush();
-      pump();
-      showProgress();
-    });
-  }
+  // (the next chunk while the playhead is still ~200 commits short of the last: a patch takes
+  // a few seconds)
+  const done = segAt >= segs.length && got[0] !== undefined;
+  if (!done && (goalPastListing() || goalCount() > nextAsk - PREFETCH)) patchNext();
 }
 
 /** Feeds the player the commits that have arrived, in order. */
@@ -680,6 +690,7 @@ function cancelPending() {
 }
 
 async function load() {
+  if (!repo) return;
   clearHistory();
   seen.clear();
   const my = gen;
@@ -704,30 +715,28 @@ async function load() {
   resize();
   showLoading('Finding the start of the history…');
 
-  // the newest page (with how many pages there are), then the oldest: the whole range
+  // the newest page (the head, and about how many commits there are), then the map
   try {
     const first = await deps.gh(`/repos/${repo}/commits?per_page=100`, { cache: false });
     if (my !== gen) return;
     const items = Array.isArray(first.data) ? first.data : [];
     if (!items.length) { stopWith(new Error('This repository has no commits.')); return; }
     listing.head = items[0].sha;
-    listing.firstPage = items;
     const lastPage = lastPageOf(first.link);
+    const about = lastPage > 1 ? (lastPage - 1) * 100 + 50 : items.length;
     const newest = Math.max(...items.map((c) => entryOf(c).ts).filter((t) => !Number.isNaN(t)));
-    if (lastPage > 1) {
-      const r = await deps.gh(`/repos/${repo}/commits?sha=${listing.head}&per_page=100&page=${lastPage}`, { cache: false });
-      if (my !== gen) return;
-      const oldest = Array.isArray(r.data) ? r.data : [];
-      appendPage(oldest);
-      listing.total = (lastPage - 1) * 100 + oldest.length;
-      listing.nextPage = lastPage - 1;
-    } else {
-      appendPage(items);
-      listing.total = items.length;
-      listing.nextPage = 0;
-    }
+    const map = await mapHistory(my, (n) => showLoading(`Mapping the history… ${deps.fmt.format(Math.min(n * STEP * 100, about))} of about ${deps.fmt.format(about)} commits`));
+    if (my !== gen) return;
+    if (!map) { stopWith(new Error('This repository has no commits.')); return; }
+    appendPage([map.tail]);
     if (!plan.length) { stopWith(new Error('This repository has no dated commits.')); return; }
-    range = { t0: plan[0].ts, t1: Math.max(newest, plan[plan.length - 1].ts, plan[0].ts + 60) };
+    const bounds = [map.tail.sha, ...map.chain.slice().reverse()];
+    segs = [];
+    for (let i = 0; i + 1 < bounds.length; i++) if (bounds[i] !== bounds[i + 1]) segs.push([bounds[i], bounds[i + 1]]);
+    segAt = 0;
+    listing.nextPage = segs.length;
+    listing.total = about;
+    range = { t0: plan[0].ts, t1: Math.max(newest, plan[0].ts + 60) };
   } catch (e) {
     if (my === gen) stopWith(e);
     return;

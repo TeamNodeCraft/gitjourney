@@ -56,16 +56,26 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
 - **The playback's history.** A browser can't clone from github.com (its git endpoint sends no
   CORS header, and codeload's archives allow only GitHub's own origin), but the API's compare
   can answer as `git format-patch`: every commit in the range with the files it touched. So:
-  The page loads it in chunks, oldest first, a little ahead of the playhead: one listing page
-  marks the end of the next 200–300 commits, and one compare (as a patch) gives all their files;
-  the page reads the file headers and skips the code. About 2 requests per chunk instead of 1 per
-  commit: makepad/relax's 6,607 commits in ~70 requests rather than ~6,700, the same picture as
-  git's own history at the end. The cost is download size (the patch carries the code: ~4.7 MB
-  per 300 of relax's commits, uncompressed) and a few seconds per chunk. A compare GitHub can't
-  make in time (422) is asked again with fewer pages; the oldest commit, and any a chunk doesn't
-  cover, are asked one by one; merges have no files of their own, as in git log. Each commit's
-  files are kept in IndexedDB (live mode and any one-by-one asks use them), but a new visit asks
-  for the patches again: their boundaries move as commits arrive.
+  First it maps the history from the newest commit back: each boundary is the commit 300 down
+  the previous boundary's own commit list (1 request), so it is that boundary's ancestor. A chunk
+  is everything the newer boundary has that the older one hasn't, which in git terms is
+  `older..newer`, and the compare of an ancestor gives exactly that: one patch, ~300 commits with
+  all their files. The page reads the file headers and skips the code. Consecutive boundaries cut
+  the history with nothing missed, even when it is merge-heavy or has several roots, where
+  boundaries by date order alone would leave commits out.
+
+  The chunks load oldest first, a little ahead of the playhead. A chunk GitHub can't make in one
+  patch (422: a merge that brings in a long-lived or separate branch) splits at the merges on its
+  newer end's first-parent line: the main line up to the middle one, the branch it brought in
+  against the line it joined (or, sharing no history with it, mapped and loaded as a history of
+  its own), then on from the merge. Merges have no files of their own, as in git log.
+
+  Requests for every commit (checked against each repository's own git history): makepad/relax
+  (5,188 commits) 43; bevyengine/bevy (12,625) 89; tangency-labs/solidcraft (16,441, two roots and
+  thousands of merges) ~150. The free 60 requests an hour cover small and medium projects; a
+  token covers the rest. The download is the patches' code as well: ~4.7 MB per 300 of relax's
+  commits, uncompressed. Each commit's files are kept in IndexedDB, but a new visit asks for the
+  patches again.
 
 ## Layout
 
