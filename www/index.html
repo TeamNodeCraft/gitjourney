@@ -286,10 +286,10 @@
     /* thin views (phones, narrow windows): the log runs along the bottom instead, the tree above it */
     #play-stage { container-type: size; container-name: stage; }
     /* (narrow: the toolbar gets its own row under the date, the full width) */
-    /* (narrow, portrait: under the date (and time), the text controls across the right (2D/3D/4D,
-       Commits), the icon buttons in a column below, down the right edge) */
+    /* (narrow, portrait: the text controls across the top right (2D/3D/4D, Commits), beside the date
+       when there's room, else under it; the icon buttons in a column below, down the right edge) */
     @container stage (max-width: 480px) {
-      .stage-tools { left: auto; top: 40px; display: grid; grid-template-columns: auto auto; justify-items: end; gap: 6px;
+      .stage-tools { left: auto; top: 10px; display: grid; grid-template-columns: auto auto; justify-items: end; gap: 6px;
         grid-template-areas: "dim log" ". rec" ". fs" ". eye"; }
       #play-panel .stage-tools #play-dim { grid-area: dim; }
       #play-panel .stage-tools #log-toggle { grid-area: log; padding: 4px 8px 4px 6px; }
@@ -302,6 +302,8 @@
       #play-panel .stage-tools #log-toggle { padding: 4px 7px 4px 6px; gap: 4px; }
       #play-date { font-size: 16px; }
     }
+    /* (no room beside the date: the toolbar starts just under it; set by the script, which measures) */
+    #play-stage.tools-below .stage-tools { top: 40px; }
     @container stage (max-width: 640px) {
       #play-log { top: auto; left: 10px; right: 10px; bottom: 10px; width: auto; min-width: 0; max-width: none; height: var(--log-h, 36%); max-height: 50%; min-height: 90px; }
       #play-log .log-grip { left: 0; right: 0; top: 0; bottom: auto; width: auto; height: 10px; cursor: ns-resize; }

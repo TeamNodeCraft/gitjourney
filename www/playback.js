@@ -91,6 +91,9 @@ export function initPlayback(d) {
   initNames();
   initFullscreen();
   initRecord();
+  // (a resize may change the date's size (smaller on narrow pictures): it's measured afresh, then
+  // the toolbar's fit)
+  new ResizeObserver(() => { dateShape = ''; fitTools(); }).observe($('#play-stage'));
   syncToggle();
   $('#play-speed').addEventListener('change', applySpeed);
   new ResizeObserver(resize).observe($('#play-stage'));
@@ -740,21 +743,23 @@ let dateShape = '', dateParts = [], dateAt = null;
 /** The widest each part of a date gets, in the label's own font (px): every day, every month's
  * name in this locale, any year and time digits. */
 function datePartWidths(el, fmt) {
-  const cs = getComputedStyle(el);
-  const ctx = (datePartWidths.ctx ??= document.createElement('canvas').getContext('2d'));
-  ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-  // (the label shows fixed-width digits; canvas can't, so the widest digit stands in for each)
-  const digit = Math.max(...'0123456789'.split('').map((d) => ctx.measureText(d).width));
+  // (measured with the label's own text: its font, its fixed-width digits)
+  const probe = document.createElement('span');
+  probe.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:inherit;font-variant-numeric:tabular-nums';
+  el.append(probe);
+  const width = (t) => { probe.textContent = t; return probe.getBoundingClientRect().width; };
+  const digits = (n) => width('0'.repeat(n));
   const widest = {};
   for (let m = 0; m < 12; m++) {
     for (const d of [1, 28]) {
       for (const p of fmt.formatToParts(new Date(2000, m, d, 23, 59))) {
         if (p.type === 'literal') continue;
-        const w = /^\d+$/.test(p.value) ? Math.max(p.value.length, p.type === 'year' ? 4 : 2) * digit : ctx.measureText(p.value).width;
+        const w = /^\d+$/.test(p.value) ? digits(Math.max(p.value.length, p.type === 'year' ? 4 : 2)) : width(p.value);
         widest[p.type] = Math.max(widest[p.type] ?? 0, w);
       }
     }
   }
+  probe.remove();
   return widest;
 }
 
@@ -818,12 +823,13 @@ function showDate(ts) {
       }
       const box = document.createElement('span');
       box.className = /^\d+$/.test(p.value) ? 'date-part num' : 'date-part';
-      if (widths[p.type]) box.style.width = `${Math.ceil(widths[p.type]) + 1}px`;
+      if (widths[p.type]) box.style.width = `${Math.ceil(widths[p.type] + 1)}px`;
       el.append(box);
       const part = { box, value: '', slots: [] };
       setPart(part, p.value, false, down);
       return part;
     });
+    fitTools();
     return;
   }
   parts.forEach((p, i) => {
@@ -1262,6 +1268,22 @@ function syncRecordButton() {
     b.querySelector('.rec-time').textContent = 'Record';
     b.title = 'Record a video of the playback';
   }
+}
+
+/** On a narrow picture the text controls (2D/3D/4D, Commits) share the top line with the date
+ * when there's room, and go just under it when there isn't. */
+function fitTools() {
+  const stage = $('#play-stage'), tools = $('.stage-tools');
+  if (!stage || !tools) return;
+  const narrow = getComputedStyle(tools).display === 'grid';
+  let below = false;
+  if (narrow) {
+    const s = stage.getBoundingClientRect();
+    const date = [...$('#play-date').children].reduce((r, c) => Math.max(r, c.getBoundingClientRect().right), s.left);
+    const row = $('#play-dim').getBoundingClientRect().width + 6 + $('#log-toggle').getBoundingClientRect().width;
+    below = date + 10 > s.right - 10 - row;
+  }
+  stage.classList.toggle('tools-below', below);
 }
 
 /** Full screen: just the picture (date, eye, log and this button stay on it); Esc or the button
