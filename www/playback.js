@@ -113,7 +113,7 @@ function clearHistory() {
   scrub.ghost = scrub.pending = null;
   view = null;
   fedLog = [];
-  stopRecording();
+  stopRecording(true);
   setLive(false);
   knownShas = null;
   labelNames = [];
@@ -887,7 +887,7 @@ function tick() {
     settlePending();
     // (the range bar's window stays where it was put: playing never moves it)
     drawLabels();
-    if (rec) {
+    if (rec && !rec.outro) {
       recordFrame();
       syncRecordButton();
     }
@@ -941,7 +941,8 @@ function initRecord() {
   const b = $('#rec-toggle');
   const can = !!recordingType() && !!HTMLCanvasElement.prototype.captureStream;
   b.hidden = !can;
-  if (can) b.addEventListener('click', () => (rec ? stopRecording() : startRecording()));
+  // (during the outro the button waits: the video is being finished)
+  if (can) b.addEventListener('click', () => (rec ? (rec.outro ? null : stopRecording()) : startRecording()));
 }
 
 function startRecording() {
@@ -979,12 +980,118 @@ function startRecording() {
   syncRecordButton();
 }
 
-function stopRecording() {
+/** Stops a recording: first the outro (the last frame fades to the end card), then the file. With
+ * `now`, at once (another repository was chosen). */
+function stopRecording(now = false) {
   if (!rec) return;
+  if (!now && !rec.outro) {
+    rec.outro = { t0: performance.now(), snap: snapshotOf(rec.canvas) };
+    syncRecordButton();
+    requestAnimationFrame(outroFrame);
+    return;
+  }
   const r = rec;
   rec = null;
   try { r.recorder.stop(); } catch {}
   syncRecordButton();
+}
+
+// The outro: the last frame fades out (0.8 s), the end card fades in (0.6 s) and holds: the
+// gitJourney wordmark, the git-pipes throbber running as on the page, and a line of text.
+const OUTRO = { fade: 0.8, cardIn: 0.6, total: 4.4 };
+const wordmark = new Image();
+wordmark.src = 'brand/gitjourney-dark.svg';
+
+function snapshotOf(c) {
+  const s = document.createElement('canvas');
+  s.width = c.width;
+  s.height = c.height;
+  s.getContext('2d').drawImage(c, 0, 0);
+  return s;
+}
+
+function outroFrame() {
+  if (!rec?.outro) return;
+  const { t0, snap } = rec.outro;
+  const t = (performance.now() - t0) / 1000;
+  const c = rec.canvas, g = rec.ctx, W = c.width, H = c.height;
+  const k = W / Math.max(1, $('#play-stage').clientWidth);
+  g.save();
+  g.globalAlpha = 1;
+  g.drawImage(snap, 0, 0);
+  g.fillStyle = `rgba(9,10,14,${Math.min(1, t / OUTRO.fade)})`;
+  g.fillRect(0, 0, W, H);
+  const a = Math.min(1, Math.max(0, (t - OUTRO.fade) / OUTRO.cardIn));
+  if (a > 0) {
+    g.globalAlpha = a;
+    // the wordmark, centred a little above the middle
+    const ww = Math.min(W * 0.62, 560 * k), wh = ww * (619 / 2012);
+    const cy = H * 0.44;
+    if (wordmark.complete && wordmark.naturalWidth) g.drawImage(wordmark, (W - ww) / 2, cy - wh / 2, ww, wh);
+    // the throbber under it, timed from when the card appears
+    drawThrobber(g, W / 2, cy + wh / 2 + 34 * k, 180 * k, t - OUTRO.fade);
+    g.font = `500 ${14 * k}px system-ui, -apple-system, sans-serif`;
+    g.fillStyle = 'rgba(232,234,240,0.75)';
+    g.textAlign = 'center';
+    g.textBaseline = 'top';
+    g.fillText(`${repo} · Made with gitJourney`, W / 2, cy + wh / 2 + 80 * k);
+  }
+  g.restore();
+  if (t >= OUTRO.total) { stopRecording(true); return; }
+  requestAnimationFrame(outroFrame);
+}
+
+/** The git-pipes throbber (the page's loader: line and branch drawn and wiped, commit dots
+ * popping in turn), `w` wide, centred at (cx, cy), `t` seconds into its 2.4 s cycle. */
+function drawThrobber(g, cx, cy, w, t) {
+  const s = w / 160, CYCLE = 2.4;
+  const accent = colours().accent || '#6d9cf0';
+  const mix = (hex, p) => {
+    const n = parseInt(hex.replace('#', ''), 16), b = [9, 10, 14];
+    const c = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v, i) => Math.round(v * p + b[i] * (1 - p)));
+    return `rgb(${c.join(',')})`;
+  };
+  const ease = (x) => (x < 0.5 ? 2 * x * x : 1 - (-2 * x + 2) ** 2 / 2);
+  // (the stroke's dash offset over the cycle: drawn in, held, wiped out)
+  const offset = (ph) => {
+    ph = ((ph % 1) + 1) % 1;
+    if (ph < 0.45) return 150 * (1 - ease(ph / 0.45));
+    if (ph < 0.8) return 0;
+    return -150 * ease((ph - 0.8) / 0.2);
+  };
+  g.save();
+  g.translate(cx - 80 * s, cy - 17 * s);
+  g.scale(s, s);
+  g.lineWidth = 2.5;
+  g.lineCap = 'round';
+  const stroke = (path, dash, colour, delay) => {
+    g.setLineDash([dash, 400]);
+    g.lineDashOffset = offset((t - delay) / CYCLE);
+    g.strokeStyle = colour;
+    g.stroke(new Path2D(path));
+  };
+  stroke('M8 24 H152', 150, mix(accent, 0.55), 0);
+  stroke('M44 24 C56 24 56 8 68 8 H104 C116 8 116 24 128 24', 110, mix('#E75D4A', 0.7), 0.35);
+  g.setLineDash([]);
+  const dots = [[0, 8, 24, 0], [1, 26, 24, 0], [2, 44, 24, 0], [3, 68, 8, 1], [3.5, 86, 24, 0], [4.5, 104, 8, 1], [5.5, 128, 24, 0], [6.5, 152, 24, 0]];
+  const base = g.globalAlpha;
+  for (const [i, x, y, side] of dots) {
+    if (t < i * 0.16) continue;
+    const ph = ((((t - i * 0.16) / CYCLE) % 1) + 1) % 1;
+    // (pop: grow past full by 12%, settle by 22%, hold to 78%, then shrink away)
+    let o, sc;
+    if (ph < 0.12) { o = ph / 0.12; sc = 0.2 + 1.05 * (ph / 0.12); }
+    else if (ph < 0.22) { o = 1; sc = 1.25 - 0.25 * ((ph - 0.12) / 0.1); }
+    else if (ph < 0.78) { o = 1; sc = 1; }
+    else { o = 1 - (ph - 0.78) / 0.22; sc = 1 - 0.4 * ((ph - 0.78) / 0.22); }
+    g.globalAlpha = base * o;
+    g.fillStyle = side ? '#E75D4A' : accent;
+    g.beginPath();
+    g.arc(x, y, 4 * sc, 0, Math.PI * 2);
+    g.fill();
+  }
+  g.globalAlpha = base;
+  g.restore();
 }
 
 /** This frame into the recording: the picture, the names over it, the date, a small mark. */
@@ -1118,7 +1225,11 @@ function syncRecordButton() {
   const b = $('#rec-toggle');
   if (!b) return;
   b.setAttribute('aria-pressed', String(!!rec));
-  if (rec) {
+  if (rec?.outro) {
+    const t = b.querySelector('.rec-time');
+    if (t.textContent !== 'Saving…') t.textContent = 'Saving…';
+    b.title = 'Finishing the video';
+  } else if (rec) {
     const s = Math.floor((performance.now() - rec.t0) / 1000);
     const text = `REC ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
     const t = b.querySelector('.rec-time');
