@@ -166,39 +166,60 @@ export async function exportImage(data, top = 10) {
 
 // ------------------------------------------------------------ the arcade card
 
-// Pixel text for any script: drawn small, its edges hardened (alpha 0 or 1), then scaled up with
-// no smoothing, so every letter is made of square pixels.
-function pixelText(g, text, x, y, { px = 8, scale = 4, color = '#fff', shadow = null, align = 'left', weight = 700, maxW = Infinity }) {
-  const probe = canvasOf(1, 1).getContext('2d');
-  const f = `${weight} ${px}px ui-monospace, Menlo, Consolas, monospace`;
-  probe.font = f;
-  let t = String(text);
-  while (t.length > 1 && probe.measureText(t).width * scale > maxW) t = t.slice(0, -1);
-  if (t !== String(text)) t = t.slice(0, -1) + '…';
-  const w = Math.ceil(probe.measureText(t).width) + 2, h = Math.ceil(px * 1.4) + 2;
-  const small = canvasOf(w, h);
-  const s = small.getContext('2d');
-  s.font = f;
-  s.textBaseline = 'top';
-  s.fillStyle = '#fff';
-  s.fillText(t, 1, 1);
-  const img = s.getImageData(0, 0, w, h);
-  for (let i = 3; i < img.data.length; i += 4) img.data[i] = img.data[i] > 110 ? 255 : 0;
-  s.putImageData(img, 0, 0);
-  // (coloured copies: the hardened shape filled with a colour)
-  const tint = (col) => {
-    const k = canvasOf(w, h), kc = k.getContext('2d');
-    kc.drawImage(small, 0, 0);
-    kc.globalCompositeOperation = 'source-in';
-    kc.fillStyle = col;
-    kc.fillRect(0, 0, w, h);
-    return k;
-  };
-  const left = align === 'center' ? x - (w * scale) / 2 : align === 'right' ? x - w * scale : x;
-  g.imageSmoothingEnabled = false;
-  if (shadow) g.drawImage(tint(shadow), left + scale, y + scale, w * scale, h * scale);
-  g.drawImage(tint(color), left, y, w * scale, h * scale);
-  return w * scale;
+// Clean 3D lettering: the text drawn again and again a pixel further down-right in a dark side
+// colour (the extrusion), then an outline, the face in a vertical gradient, and a thin highlight
+// along the top. Vector all the way, at whatever size; any script the system font has.
+const DISPLAY = '"Arial Black", "Helvetica Neue", system-ui, -apple-system, "Segoe UI", sans-serif';
+
+function text3D(g, text, x, y, o) {
+  const { size = 40, depth = 6, face = ['#fff3b0', '#ffb400'], side = '#7a1f2b', outline = '#14081f',
+    align = 'left', italic = true, weight = 900, maxW = Infinity, glow = null } = o;
+  let px = size;
+  const fontOf = (p) => `${italic ? 'italic ' : ''}${weight} ${p}px ${DISPLAY}`;
+  g.font = fontOf(px);
+  while (px > 10 && g.measureText(text).width > maxW) g.font = fontOf(--px);
+  g.textAlign = align;
+  g.textBaseline = 'alphabetic';
+  g.lineJoin = 'round';
+  const w = g.measureText(text).width;
+  if (glow) { g.save(); g.shadowColor = glow; g.shadowBlur = px * 0.6; g.fillStyle = glow; g.fillText(text, x, y); g.restore(); }
+  // the extrusion: dark layers stepping down-right
+  for (let d = depth; d >= 1; d--) {
+    g.fillStyle = side;
+    g.strokeStyle = side;
+    g.lineWidth = Math.max(2, px * 0.08);
+    g.strokeText(text, x + d, y + d);
+    g.fillText(text, x + d, y + d);
+  }
+  // the outline, then the face
+  g.strokeStyle = outline;
+  g.lineWidth = Math.max(2, px * 0.1);
+  g.strokeText(text, x, y);
+  const grad = g.createLinearGradient(0, y - px * 0.8, 0, y + px * 0.1);
+  grad.addColorStop(0, face[0]);
+  grad.addColorStop(1, face[1]);
+  g.fillStyle = grad;
+  g.fillText(text, x, y);
+  // a thin highlight across the upper part of the letters
+  g.save();
+  const left = align === 'center' ? x - w / 2 : align === 'right' ? x - w : x;
+  g.beginPath();
+  g.rect(left - 4, y - px * 0.78, w + 8, px * 0.16);
+  g.clip();
+  g.fillStyle = 'rgba(255,255,255,0.45)';
+  g.fillText(text, x, y);
+  g.restore();
+  return w;
+}
+
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
 }
 
 const ordinal = (n) => {
@@ -208,83 +229,112 @@ const ordinal = (n) => {
 
 export async function exportArcade(data, top = 8) {
   const rows = data.rows.slice(0, top);
-  const W = 960, headH = 210, rowH = 92, footH = 120;
+  const S = 2; // drawn at 2x: crisp anywhere
+  const W = 960, headH = 220, rowH = 96, footH = 130;
   const H = headH + rows.length * rowH + footH;
-  const c = canvasOf(W, H);
+  const c = canvasOf(W * S, H * S);
   const g = c.getContext('2d');
-  g.imageSmoothingEnabled = false;
+  g.scale(S, S);
 
   // night sky, stars, and a grid floor running to the horizon
   const sky = g.createLinearGradient(0, 0, 0, H);
-  sky.addColorStop(0, '#120a2e');
-  sky.addColorStop(0.65, '#2a0f4a');
-  sky.addColorStop(1, '#4a1240');
+  sky.addColorStop(0, '#0f0a2a');
+  sky.addColorStop(0.6, '#2a1050');
+  sky.addColorStop(1, '#5a1450');
   g.fillStyle = sky;
   g.fillRect(0, 0, W, H);
   let seed = 7;
   const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-  for (let i = 0; i < 140; i++) {
-    g.fillStyle = rnd() > 0.85 ? '#ffe9a8' : 'rgba(255,255,255,0.7)';
-    const s = rnd() > 0.9 ? 4 : 2;
-    g.fillRect(Math.floor(rnd() * W / 2) * 2, Math.floor(rnd() * (H - 140) / 2) * 2, s, s);
+  for (let i = 0; i < 160; i++) {
+    g.fillStyle = rnd() > 0.85 ? 'rgba(255,233,168,0.9)' : 'rgba(255,255,255,0.65)';
+    g.beginPath();
+    g.arc(rnd() * W, rnd() * (H - 150), rnd() > 0.9 ? 1.6 : 0.9, 0, Math.PI * 2);
+    g.fill();
   }
-  const horizon = H - 110;
-  g.strokeStyle = 'rgba(255, 70, 190, 0.55)';
-  g.lineWidth = 2;
-  for (let i = 0; i <= 8; i++) {
-    const yy = horizon + Math.pow(i / 8, 2) * (H - horizon);
+  const horizon = H - 115;
+  const sun = g.createRadialGradient(W / 2, horizon, 10, W / 2, horizon, 260);
+  sun.addColorStop(0, 'rgba(255,120,80,0.45)');
+  sun.addColorStop(1, 'rgba(255,120,80,0)');
+  g.fillStyle = sun;
+  g.fillRect(0, horizon - 260, W, 260);
+  g.strokeStyle = 'rgba(255, 80, 200, 0.55)';
+  g.lineWidth = 1.5;
+  for (let i = 0; i <= 9; i++) {
+    const yy = horizon + Math.pow(i / 9, 2) * (H - horizon);
     g.beginPath(); g.moveTo(0, yy); g.lineTo(W, yy); g.stroke();
   }
-  for (let i = -12; i <= 12; i++) {
-    g.beginPath(); g.moveTo(W / 2 + i * 14, horizon); g.lineTo(W / 2 + i * 130, H); g.stroke();
+  for (let i = -14; i <= 14; i++) {
+    g.beginPath(); g.moveTo(W / 2 + i * 14, horizon); g.lineTo(W / 2 + i * 120, H); g.stroke();
   }
 
   // title
-  pixelText(g, 'TOP CONTRIBUTORS', W / 2, 34, { px: 10, scale: 6, color: '#ffd23f', shadow: '#d7263d', align: 'center' });
-  pixelText(g, data.repo.toUpperCase(), W / 2, 122, { px: 8, scale: 3, color: '#5ef2ff', align: 'center', maxW: W - 80 });
-  pixelText(g, data.period.toUpperCase(), W / 2, 160, { px: 8, scale: 2, color: '#c9b8ff', align: 'center', maxW: W - 80 });
+  text3D(g, 'TOP CONTRIBUTORS', W / 2, 100, { size: 72, depth: 8, align: 'center', maxW: W - 70, glow: 'rgba(255,90,60,0.35)' });
+  text3D(g, data.repo.toUpperCase(), W / 2, 152, { size: 28, depth: 3, align: 'center', maxW: W - 100, face: ['#c8fbff', '#3ad6f0'], side: '#123a66', italic: false, weight: 800 });
+  g.font = `600 16px ${DISPLAY}`;
+  g.fillStyle = '#c9b8ff';
+  g.textAlign = 'center';
+  g.fillText(data.period.toUpperCase(), W / 2, 186);
 
-  const avatars = await Promise.all(rows.map((r) => loadAvatar(r.avatar, 64)));
+  const avatars = await Promise.all(rows.map((r) => loadAvatar(r.avatar, 160)));
   const topCommits = rows[0]?.commits || 1;
-  const frame = ['#ffd23f', '#d9e2ef', '#ff9b54'];
+  const medal = [['#fff3b0', '#ffb400'], ['#ffffff', '#aeb8c8'], ['#ffd7b0', '#d9772f']];
+  const frame = ['#ffc53d', '#d9e2ef', '#e8894a'];
   rows.forEach((r, i) => {
     const y = headH + i * rowH;
-    const col = r.rank <= 3 ? frame[r.rank - 1] : '#7cf29c';
-    pixelText(g, ordinal(r.rank), 46, y + 20, { px: 8, scale: 4, color: col, shadow: '#000' });
-    // portrait: the avatar at 16 px, scaled up square by square, in a thick frame
-    const px = 150, py = y + 6, ps = 72;
-    g.fillStyle = '#000';
-    g.fillRect(px - 6, py - 6, ps + 12, ps + 12);
+    const col = r.rank <= 3 ? frame[r.rank - 1] : '#6fe39a';
+    const rankFace = r.rank <= 3 ? medal[r.rank - 1] : ['#d9ffe6', '#3ddc84'];
+    text3D(g, ordinal(r.rank), 44, y + 52, { size: 34, depth: 4, face: rankFace, side: '#1d0f3d', maxW: 90 });
+    // portrait: the avatar at full resolution, in a rounded frame
+    const px = 150, py = y + 8, ps = 72;
+    g.save();
+    g.shadowColor = 'rgba(0,0,0,0.5)';
+    g.shadowBlur = 10;
+    g.shadowOffsetY = 3;
+    roundRect(g, px - 4, py - 4, ps + 8, ps + 8, 14);
     g.fillStyle = col;
-    g.fillRect(px - 4, py - 4, ps + 8, ps + 8);
-    if (avatars[i]) {
-      const tiny = canvasOf(16, 16);
-      tiny.getContext('2d').drawImage(avatars[i], 0, 0, 16, 16);
-      g.drawImage(tiny, px, py, ps, ps);
-    } else {
+    g.fill();
+    g.restore();
+    g.save();
+    roundRect(g, px, py, ps, ps, 10);
+    g.clip();
+    if (avatars[i]) g.drawImage(avatars[i], px, py, ps, ps);
+    else {
       g.fillStyle = '#1b1035';
       g.fillRect(px, py, ps, ps);
-      pixelText(g, initials(r.login), px + ps / 2, py + 22, { px: 8, scale: 3, color: col, align: 'center' });
+      g.fillStyle = col;
+      g.font = `800 26px ${DISPLAY}`;
+      g.textAlign = 'center';
+      g.fillText(initials(r.login), px + ps / 2, py + ps / 2 + 9);
     }
+    g.restore();
     // name, and a segmented power bar
-    pixelText(g, r.login.toUpperCase(), 250, y + 6, { px: 8, scale: 3, color: '#ffffff', shadow: '#000', maxW: 420 });
-    const segs = 20, segW = 18, gap = 4, bx = 250, by = y + 50;
+    text3D(g, r.login, 250, y + 36, { size: 26, depth: 3, face: ['#ffffff', '#d7d0ff'], side: '#1d0f3d', italic: false, weight: 800, maxW: 400 });
+    const segs = 20, segW = 17, gap = 4, bx = 250, by = y + 54;
     const lit = Math.max(1, Math.round((r.commits / topCommits) * segs));
     for (let s = 0; s < segs; s++) {
       const t = s / (segs - 1);
-      g.fillStyle = s < lit ? (t < 0.5 ? '#3ddc84' : t < 0.8 ? '#ffd23f' : '#ff4f5e') : 'rgba(255,255,255,0.12)';
-      g.fillRect(bx + s * (segW + gap), by, segW, 16);
+      roundRect(g, bx + s * (segW + gap), by, segW, 16, 4);
+      if (s < lit) {
+        const sg = g.createLinearGradient(0, by, 0, by + 16);
+        const base = t < 0.5 ? ['#8ff5b8', '#22b866'] : t < 0.8 ? ['#ffe98a', '#f0a800'] : ['#ff9aa2', '#e0283c'];
+        sg.addColorStop(0, base[0]);
+        sg.addColorStop(1, base[1]);
+        g.fillStyle = sg;
+      } else g.fillStyle = 'rgba(255,255,255,0.1)';
+      g.fill();
     }
-    pixelText(g, `${whole.format(r.commits)}`, W - 46, y + 6, { px: 8, scale: 4, color: '#ffd23f', shadow: '#000', align: 'right' });
-    pixelText(g, data.churn ? `+${compact.format(r.additions)} -${compact.format(r.deletions)}` : 'COMMITS', W - 46, y + 52, { px: 8, scale: 2, color: '#c9b8ff', align: 'right' });
+    text3D(g, whole.format(r.commits), W - 46, y + 46, { size: 34, depth: 4, align: 'right', maxW: 180 });
+    g.font = `600 15px ${DISPLAY}`;
+    g.fillStyle = '#c9b8ff';
+    g.textAlign = 'right';
+    g.fillText(data.churn ? `+${compact.format(r.additions)}  −${compact.format(r.deletions)}` : 'COMMITS', W - 46, y + 70);
   });
 
   // footer
-  pixelText(g, 'PRESS START', W / 2, H - 92, { px: 8, scale: 3, color: '#ffffff', shadow: '#d7263d', align: 'center' });
-  pixelText(g, 'GITJOURNEY', W / 2, H - 46, { px: 8, scale: 2, color: '#5ef2ff', align: 'center' });
-
-  // scanlines over everything
-  g.fillStyle = 'rgba(0,0,0,0.18)';
-  for (let yy = 0; yy < H; yy += 3) g.fillRect(0, yy, W, 1);
+  text3D(g, 'PRESS START', W / 2, H - 62, { size: 30, depth: 4, align: 'center', face: ['#ffffff', '#ffd1f0'], side: '#7a1f5b' });
+  g.font = `700 14px ${DISPLAY}`;
+  g.fillStyle = '#7fe8ff';
+  g.textAlign = 'center';
+  g.fillText('gitJourney', W / 2, H - 28);
   await savePng(c, `${fileBase(data)}-arcade.png`);
 }
