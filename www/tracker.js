@@ -317,61 +317,9 @@ async function track(input) {
     const fetched = [info, stats, releases];
     const tFetch = performance.now() - t0;
     const contribs = Array.isArray(stats.data) ? stats.data.filter((c) => c && Array.isArray(c.weeks)) : [];
-
-    const tp = performance.now();
-    const packed = pack(contribs);
-    const tPack = performance.now() - tp;
-    const { tl, ms: tWasm } = buildTimeline(packed);
-
-    const weeksTs = packed.weeksTs;
-    const weekOf = (ts) => {
-      // the last week starting at or before ts
-      let lo = 0, hi = weeksTs.length - 1, ans = -1;
-      while (lo <= hi) { const mid = (lo + hi) >> 1; if (weeksTs[mid] <= ts) { ans = mid; lo = mid + 1; } else hi = mid - 1; }
-      return ans;
-    };
-    const rel = (Array.isArray(releases.data) ? releases.data : [])
-      .filter((r) => !r.draft && r.published_at)
-      .map((r) => {
-        const ts = Date.parse(r.published_at) / 1000;
-        return { name: r.name || r.tag_name, tag: r.tag_name, ts, week: weekOf(ts), pre: r.prerelease, url: r.html_url };
-      })
-      .filter((r) => r.week >= 0);
-
-    model = {
-      repo, info: info.data, weeksTs, tl, packed, contribs, releases: rel,
-      releasesCapped: Array.isArray(releases.data) && releases.data.length === 100,
-      hasChurn: tl.maxAdditions + tl.maxDeletions > 0,
-      // (per-author lines come only from GitHub's stats; counted lines are per commit)
-      authorChurn: tl.maxAdditions + tl.maxDeletions > 0,
-      timing: {
-        fetch: tFetch, pack: tPack, wasm: tWasm, render: 0,
-        requests: fetched.reduce((n, f) => n + f.requests, 0),
-        cached: fetched.every((f) => f.cached),
-        cells: packed.W * packed.C,
-      },
-    };
-    model.months = monthsOf(weeksTs);
-    board.open = null;
-    Object.assign(commits, { key: null, author: null, items: null, capped: false });
-    const latest = tl.lastActive ?? Math.max(weeksTs.length - 1, 0);
-    board.week = latest;
-    board.month = Math.max(0, model.months.findIndex((m) => latest >= m.from && latest < m.to));
-    board.showAll = false;
-    leave();
-    zoom = null;
-    resetPlayback(repo);
-    showSummary();
-    $('#result').hidden = false;
-    document.body.classList.add('loaded');
-    renderBoard();
-    draw();
-    // the detail panels load after the main view, each on its own
-    model.extras = {};
-    for (const name of Object.keys(EXTRAS)) fetchExtra(model, name);
-    // line counts per commit: a saved count shows at once; otherwise the two ways to count
-    restoreLines(model);
-    renderLinesBox();
+    present(repo, info.data, contribs, releases.data, {
+      fetch: tFetch, requests: fetched.reduce((n, f) => n + f.requests, 0), cached: fetched.every((f) => f.cached),
+    });
     setStatus(contribs.length ? '' : 'No commit stats for this repo yet (empty, or GitHub has not computed them).');
   } catch (e) {
     setStatus(e.message || String(e), true);
@@ -381,11 +329,113 @@ async function track(input) {
   }
 }
 
+// ------------------------------------------------------------ a local repository's overview
+
+/** The Sunday (00:00 UTC) a time falls in the week of, as GitHub's stats count weeks. */
+const sundayOf = (ts) => { const d = Math.floor(ts / DAY_S); return (d - ((d + 4) % 7)) * DAY_S; };
+
+/** A local history (localgit.js) as GitHub would give it: the repository, its contributors'
+ *  weeks, its tags as releases, the last year by day, and weekday × hour (in each author's own
+ *  time, which git keeps). Lines added and removed, and languages, need the files: not read. */
+function localOverview(name, hist) {
+  const cs = hist.commits;
+  const iso = (ts) => new Date(ts * 1000).toISOString();
+  const w0 = sundayOf(cs[0].ts), nW = (sundayOf(cs[cs.length - 1].ts) - w0) / WEEK_S + 1;
+  const by = new Map();
+  for (const c of cs) {
+    let a = by.get(c.author);
+    if (!a) by.set(c.author, (a = new Uint32Array(nW)));
+    a[(sundayOf(c.ts) - w0) / WEEK_S]++;
+  }
+  const contribs = [...by].map(([login, counts]) => ({
+    author: { login, avatar_url: null, html_url: null },
+    total: counts.reduce((n, c) => n + c, 0),
+    weeks: Array.from(counts, (c, i) => ({ w: w0 + i * WEEK_S, a: 0, d: 0, c })),
+  })).sort((a, b) => a.total - b.total);
+  // (the last 52 weeks by day, to this week, as GitHub's commit_activity)
+  const start = sundayOf(Date.now() / 1000) - 51 * WEEK_S;
+  const daily = Array.from({ length: 52 }, (_, i) => ({ week: start + i * WEEK_S, days: [0, 0, 0, 0, 0, 0, 0], total: 0 }));
+  const punchCells = new Uint32Array(168);
+  for (const c of cs) {
+    const i = Math.floor((c.ts - start) / WEEK_S);
+    if (i >= 0 && i < 52) { daily[i].days[Math.floor((c.ts - daily[i].week) / DAY_S)]++; daily[i].total++; }
+    const t = c.ts + (c.tz ?? 0) * 60;
+    const day = ((Math.floor(t / DAY_S) + 4) % 7 + 7) % 7;
+    punchCells[day * 24 + Math.floor((((t % DAY_S) + DAY_S) % DAY_S) / 3600)]++;
+  }
+  const punch = Array.from(punchCells, (n, k) => [Math.floor(k / 24), k % 24, n]);
+  const last = cs[cs.length - 1].ts;
+  return {
+    info: {
+      full_name: `${name} (local)`, name, html_url: null, description: 'A local repository, read on this computer.',
+      language: null, license: null, archived: false, default_branch: hist.branch ?? 'HEAD', pushed_at: iso(last),
+    },
+    contribs,
+    releases: hist.tags.map((t) => ({ name: t.name, tag_name: t.name, published_at: iso(t.ts), prerelease: false, html_url: null })),
+    extras: { daily, punch, languages: null },
+  };
+}
+
+/** Shows a repository: the timeline from its contributors' weeks (GitHub's stats, or counted from a
+ *  local history), its releases, and the panels. `local`: a local repository's history. */
+function present(repo, info, contribs, releasesData, timing, local = null) {
+
+  const tp = performance.now();
+  const packed = pack(contribs);
+  const tPack = performance.now() - tp;
+  const { tl, ms: tWasm } = buildTimeline(packed);
+
+  const weeksTs = packed.weeksTs;
+  const weekOf = (ts) => {
+    // the last week starting at or before ts
+    let lo = 0, hi = weeksTs.length - 1, ans = -1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (weeksTs[mid] <= ts) { ans = mid; lo = mid + 1; } else hi = mid - 1; }
+    return ans;
+  };
+  const rel = (Array.isArray(releasesData) ? releasesData : [])
+    .filter((r) => !r.draft && r.published_at)
+    .map((r) => {
+      const ts = Date.parse(r.published_at) / 1000;
+      return { name: r.name || r.tag_name, tag: r.tag_name, ts, week: weekOf(ts), pre: r.prerelease, url: r.html_url };
+    })
+    .filter((r) => r.week >= 0);
+
+  model = {
+    repo, info, local, weeksTs, tl, packed, contribs, releases: rel,
+    releasesCapped: Array.isArray(releasesData) && releasesData.length === 100,
+    hasChurn: tl.maxAdditions + tl.maxDeletions > 0,
+    // (per-author lines come only from GitHub's stats; counted lines are per commit)
+    authorChurn: tl.maxAdditions + tl.maxDeletions > 0,
+    timing: { ...timing, pack: tPack, wasm: tWasm, render: 0, cells: packed.W * packed.C },
+  };
+  model.months = monthsOf(weeksTs);
+  board.open = null;
+  Object.assign(commits, { key: null, author: null, items: null, capped: false });
+  const latest = tl.lastActive ?? Math.max(weeksTs.length - 1, 0);
+  board.week = latest;
+  board.month = Math.max(0, model.months.findIndex((m) => latest >= m.from && latest < m.to));
+  board.showAll = false;
+  leave();
+  zoom = null;
+  if (local) playLocal(local.name, local.commits); else resetPlayback(repo);
+  showSummary();
+  $('#result').hidden = false;
+  document.body.classList.add('loaded');
+  renderBoard();
+  draw();
+  // the detail panels load after the main view, each on its own
+  model.extras = {};
+  for (const name of Object.keys(EXTRAS)) fetchExtra(model, name);
+  // line counts per commit: a saved count shows at once; otherwise the two ways to count
+  restoreLines(model);
+  renderLinesBox();
+}
+
 function showSummary() {
   const { info, tl, releases, weeksTs, contribs } = model;
   const a = $('#r-name');
   a.textContent = info.full_name;
-  a.href = info.html_url;
+  if (info.html_url) a.href = info.html_url; else a.removeAttribute('href');
   $('#r-desc').textContent = info.description || '';
   $('#r-meta').textContent = [info.language, info.license?.spdx_id && info.license.spdx_id !== 'NOASSERTION' ? info.license.spdx_id : null, info.archived ? 'archived' : null]
     .filter(Boolean).join(' · ');
@@ -395,15 +445,18 @@ function showSummary() {
   // (the stats endpoint lists the top authors only: 100 or 500 depending on GitHub's limit)
   const capped = contribs.length >= 100;
   const items = [
-    [compact.format(info.stargazers_count), 'stars'],
-    [compact.format(info.forks_count), 'forks'],
-    [compact.format(info.open_issues_count), 'open issues + PRs'],
+    // (stars, forks and issues are GitHub's: not for a local repository)
+    ...(model.local ? [] : [
+      [compact.format(info.stargazers_count), 'stars'],
+      [compact.format(info.forks_count), 'forks'],
+      [compact.format(info.open_issues_count), 'open issues + PRs'],
+    ]),
     [fmt.format(tl.total), capped ? `commits (top ${contribs.length} authors)` : 'commits on ' + info.default_branch],
     [fmt.format(contribs.length) + (capped ? '+' : ''), 'contributors'],
     [busiest, busiestWhen],
-    [fmt.format(releases.length) + (model.releasesCapped ? '+' : ''), 'releases'],
+    [fmt.format(releases.length) + (model.releasesCapped ? '+' : ''), model.local ? 'tags' : 'releases'],
     [span, 'active'],
-    [dateStr(Date.parse(info.pushed_at) / 1000), 'last push'],
+    [dateStr(Date.parse(info.pushed_at) / 1000), model.local ? 'last commit' : 'last push'],
   ];
   $('#r-stats').innerHTML = '';
   for (const [v, k] of items) {
@@ -539,7 +592,7 @@ function renderBoard() {
   // (what the export menu exports: this period, every author)
   const W = model.weeksTs.length;
   lastBoard = {
-    repo: model.repo, name: model.info?.name ?? model.repo, mode: board.mode, period: p.label, churn: model.authorChurn, periodWeeks,
+    repo: model.repo, name: model.info?.name ?? model.repo, local: !!model.local, mode: board.mode, period: p.label, churn: model.authorChurn, periodWeeks,
     fromTs: model.weeksTs[p.from] ?? 0, toTs: p.to < W ? model.weeksTs[p.to] : (model.weeksTs[W - 1] ?? 0) + 7 * 86400,
     rows: rows.map((r) => {
       const a = model.contribs[r.index].author;
@@ -722,6 +775,17 @@ async function loadCommits(author = null) {
   if (author) q.set('author', author);
   Object.assign(commits, { loading: true, author, items: null, key: commitsKey(p, author) });
   renderCommits();
+  if (model.local) {
+    // (a local repository: the period's commits from its history, newest first, all of them)
+    const from = board.mode === 'all' ? -Infinity : model.weeksTs[p.from], to = board.mode === 'all' ? Infinity : model.weeksTs[p.to - 1] + WEEK_S;
+    commits.items = model.local.commits.filter((c) => c.ts >= from && c.ts < to && (!author || c.author === author)).reverse()
+      .map((c) => ({ sha: c.sha, commit: { author: { name: c.author, date: new Date(c.ts * 1000).toISOString() }, message: c.msg }, author: { login: c.author } }));
+    commits.capped = false;
+    commits.loading = false;
+    renderCommits();
+    $('#commit-list').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    return;
+  }
   try {
     const r = await gh(`/repos/${model.repo}/commits?${q}`);
     if (commits.key !== commitsKey(period(), author)) return; // (the period changed meanwhile)
@@ -939,7 +1003,7 @@ async function fetchExtra(m, name) {
   m[name] = null;
   spec.render();
   try {
-    const r = spec.fetch ? { data: await spec.fetch(m.repo), requests: 0 } : await gh(spec.path(m.repo), { stats: spec.stats });
+    const r = m.local ? { data: m.local.extras[name] ?? null, requests: 0 } : spec.fetch ? { data: await spec.fetch(m.repo), requests: 0 } : await gh(spec.path(m.repo), { stats: spec.stats });
     if (model !== m) return;
     m.timing.extraRequests = (m.timing.extraRequests ?? 0) + r.requests;
     const t = performance.now();
@@ -1092,13 +1156,14 @@ function applyLines(m, result, source) {
 
 /** A saved count, from this browser (GraphQL). */
 async function restoreLines(m) {
+  if (m.local) return; // (counted with GitHub: not for a local repository)
   const cached = await linesCache(m.repo);
   if (m !== model || m.lines) return;
   if (cached) applyLines(m, { ...cached, kind: 'graphql' }, 'graphql');
 }
 function renderLinesBox() {
   const box = $('#lines-box');
-  if (!model) { box.hidden = true; return; }
+  if (!model || model.local) { box.hidden = true; return; }
   box.hidden = false;
   const running = !!linesJob;
   const est = Math.max(1, Math.ceil(model.tl.total / 100));
@@ -1548,7 +1613,7 @@ function showTiming() {
   const fetchPart = (t.cached ? 'from this tab’s cache' : `${t.requests} request${t.requests === 1 ? '' : 's'}`) +
     (t.extraRequests ? `, then ${t.extraRequests} for the detail panels` : '');
   const parts = [
-    `Fetch <b>${f(t.fetch)}</b> (${fetchPart})`,
+    model.local ? `Read <b>${f(t.fetch)}</b> (from this computer, no requests)` : `Fetch <b>${f(t.fetch)}</b> (${fetchPart})`,
     `pack <b>${f(t.pack)}</b>`,
     `wasm <b>${f(t.wasm)}</b> (${fmt.format(t.cells)} contributor-weeks)`,
     `draw <b>${f(t.render)}</b>`,
@@ -1705,8 +1770,11 @@ async function openLocal(getDir) {
     setStatus('Opening the repository…');
     const dir = await getDir();
     if (!dir) { if ($('#status').textContent === 'Opening the repository…') setStatus(''); return; }
-    const { commits } = await readHistory(dir, (t) => setStatus(t));
+    const t0 = performance.now();
+    const hist = await readHistory(dir, (t) => setStatus(t));
+    const { commits } = hist;
     if (!commits.length) throw new Error('This repository has no commits on its current branch.');
+    const readMs = performance.now() - t0;
     setStatus(`${dir.name}: ${fmt.format(commits.length)} commits, read from this computer.`);
     // (shown as file://name: a page only ever learns a folder's name, not where it is)
     const address = `file://${dir.name}`;
@@ -1714,11 +1782,11 @@ async function openLocal(getDir) {
     $('#go').disabled = false;
     history.replaceState(null, '', `?repo=${encodeURIComponent(address)}`);
     if (dir.handle) rememberFolder(dir.name, dir.handle);
-    model = null;
-    document.body.classList.add('local', 'loaded');
-    $('#result').hidden = false;
-    playLocal(dir.name, commits);
-    $('#play-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    // the whole overview from the history, as for a repository on GitHub, and its playback
+    const o = localOverview(dir.name, hist);
+    document.body.classList.add('local');
+    present(address, o.info, o.contribs, o.releases, { fetch: readMs, requests: 0, cached: false }, { name: dir.name, commits, extras: o.extras });
+    $('#result').scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (e) {
     if (e?.name === 'AbortError') setStatus(''); // (the picker closed)
     else if (e?.name === 'SecurityError' || e?.name === 'NotAllowedError') setStatus('The browser opens a folder only on a click: press Open to choose it.', true);

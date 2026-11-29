@@ -36,8 +36,13 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
     is read, never the project's files, so private repositories and history-only clones work
     too (a shallow clone's cut commits count as roots, as in git). Checked against `git log
     --no-merges --no-renames --name-status`: relax 5,188 commits identical, read in 4.3 s;
-    solidcraft 16,441 in 16 s; a full clone and a shallow one identical too. The other panels
-    come from GitHub, so a local repository shows the playback only. It shows as `file://name` in
+    solidcraft 16,441 in 16 s; a full clone and a shallow one identical too. The overview comes
+    from the history too, in the shapes GitHub's stats have: commits per author per week (the
+    timeline, the leaderboard, the summary), the last year by day, weekday × hour in each
+    author's own time zone (git keeps it), the tags as releases, and a period's commits.
+    Lines added and removed, and languages, would need the files, so they don't show; stars,
+    forks and issues are GitHub's. Checked on sharkdp/pastel: 541 commits, 51 authors, the top
+    three and the busiest week as `git shortlog` and `git log` give them, and its 15 tags. It shows as `file://name` in
     the address box and the page's address (a page only ever learns a folder's name, not its
     path); Chrome and Edge keep the folders opened, so `file://name` (typed, or a bookmark)
     opens one again, the browser asking for permission when it must. Elsewhere it opens the

@@ -146,6 +146,8 @@ export async function boardReport(data, api, skip = [], status = () => {}) {
     '',
     top10(data.rows.map((r) => [r.login, r.commits])),
   ];
+  // (a local repository: its commits; issues, triage and merges are GitHub's)
+  if (data.local) { lines.push(`🛠️ ${commits} new commits written`, '', ...commitsBlock); return lines.join('\n'); }
   const rate = api.getRate();
   if (!api.hasToken() || (rate && rate.rem < 40)) {
     lines.push(`🛠️ ${commits} new commits written`, '', ...commitsBlock, '',

@@ -65,8 +65,8 @@
     form.repo button.open[hidden] { display: none; }
     form.repo.compact button.open.icon { padding: 0 10px; }
     body.drop-over::after { content: 'Drop the repository’s folder'; position: fixed; inset: 12px; z-index: 50; display: grid; place-items: center; border: 2px dashed var(--accent); border-radius: 16px; background: color-mix(in srgb, var(--bg) 82%, transparent); color: var(--accent); font-size: 20px; font-weight: 600; pointer-events: none; }
-    /* a local repository: the playback only (the other panels come from GitHub) */
-    body.local #result > :not(#play-panel) { display: none !important; }
+    /* a local repository: no counted lines (they come from GitHub) */
+    body.local #lines-box { display: none !important; }
     .examples { margin-top: 10px; font-size: 13px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
     .examples button { font: inherit; font-size: 13px; padding: 2px 10px; border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--muted); cursor: pointer; }
     .examples button:hover { color: var(--fg); border-color: var(--accent); }

@@ -238,18 +238,56 @@ class Repo {
     return { type: dec.decode(raw.subarray(0, nul)).split(' ')[0], data: raw.subarray(nul + 1) };
   }
 
-  /** HEAD's commit sha (through its branch, loose or in packed-refs). */
+  /** HEAD's commit sha (through its branch, loose or in packed-refs), and the branch's name. */
   async head() {
     const h = await this.fs.file('HEAD');
     if (!h) throw new Error('This repository has no HEAD.');
     const text = (await h.text()).trim();
-    if (/^[0-9a-f]{40}$/.test(text)) return text;
+    if (/^[0-9a-f]{40}$/.test(text)) return { sha: text, branch: null };
     const ref = text.replace(/^ref:\s*/, '');
+    const branch = ref.replace(/^refs\/heads\//, '');
     const loose = await this.fs.file(ref);
-    if (loose) return (await loose.text()).trim();
+    if (loose) return { sha: (await loose.text()).trim(), branch };
     const packed = await this.fs.file('packed-refs');
-    if (packed) for (const l of (await packed.text()).split('\n')) { const [sha, name] = l.split(' '); if (name === ref) return sha; }
-    throw new Error(`The current branch (${ref.replace('refs/heads/', '')}) has no commits yet.`);
+    if (packed) for (const l of (await packed.text()).split('\n')) { const [sha, name] = l.split(' '); if (name === ref) return { sha, branch }; }
+    throw new Error(`The current branch (${branch}) has no commits yet.`);
+  }
+
+  /** The tags: [{ name, sha (of what it tags, a commit), ts (the tag's date, or its commit's) }]. */
+  async tags() {
+    const refs = new Map();
+    const packed = await this.fs.file('packed-refs');
+    if (packed) {
+      for (const l of (await packed.text()).split('\n')) {
+        const [sha, name] = l.split(' ');
+        if (name?.startsWith('refs/tags/') && /^[0-9a-f]{40}$/.test(sha)) refs.set(name.slice(10), sha);
+      }
+    }
+    const walk = async (dir) => {
+      for (const n of await this.fs.list(dir)) {
+        const p = `${dir}/${n}`;
+        const f = await this.fs.file(p);
+        if (f) { const sha = (await f.text()).trim(); if (/^[0-9a-f]{40}$/.test(sha)) refs.set(p.slice(10), sha); }
+        else await walk(p);
+      }
+    };
+    await walk('refs/tags');
+    const out = [];
+    for (const [name, sha] of refs) {
+      let o = await this.read(sha), target = sha, ts = NaN;
+      // (an annotated tag: its own date, and what it points at, through any tags of tags)
+      for (let hop = 0; o?.type === 'tag' && hop < 5; hop++) {
+        const t = dec.decode(o.data);
+        const m = /^tagger .* (\d+) [+-]\d{4}$/m.exec(t);
+        if (m && Number.isNaN(ts)) ts = +m[1];
+        target = /^object ([0-9a-f]{40})$/m.exec(t)?.[1];
+        o = target ? await this.read(target) : null;
+      }
+      if (o?.type !== 'commit') continue;
+      if (Number.isNaN(ts)) ts = parseCommit(o.data).ts;
+      if (!Number.isNaN(ts)) out.push({ name, sha: target, ts });
+    }
+    return out.sort((a, b) => a.ts - b.ts);
   }
 }
 
@@ -258,17 +296,17 @@ function parseCommit(data) {
   const cut = text.indexOf('\n\n');
   const head = cut < 0 ? text : text.slice(0, cut);
   const msg = cut < 0 ? '' : text.slice(cut + 2).split('\n')[0];
-  let tree = null, author = 'unknown', ts = NaN;
+  let tree = null, author = 'unknown', ts = NaN, tz = 0;
   const parents = [];
   for (const l of head.split('\n')) {
     if (l.startsWith('tree ')) tree = l.slice(5);
     else if (l.startsWith('parent ')) parents.push(l.slice(7));
     else if (l.startsWith('author ')) {
-      const m = /^author (.*) <[^>]*> (\d+) [+-]\d{4}$/.exec(l);
-      if (m) { author = m[1]; ts = +m[2]; }
+      const m = /^author (.*) <[^>]*> (\d+) ([+-])(\d\d)(\d\d)$/.exec(l);
+      if (m) { author = m[1]; ts = +m[2]; tz = (m[3] === '-' ? -1 : 1) * (+m[4] * 60 + +m[5]); }
     }
   }
-  return { tree, parents, author, ts, msg };
+  return { tree, parents, author, ts, tz, msg };
 }
 
 function parseTree(data) {
@@ -285,7 +323,8 @@ function parseTree(data) {
 }
 
 /**
- * The repository's history, oldest first: [{ sha, ts, author, msg, paths: [], actions: [] }]
+ * The repository's history: { head, branch, tags, commits }, the commits oldest first:
+ * [{ sha, ts, tz (the author's offset from UTC, minutes), author, msg, paths: [], actions: [] }]
  * (actions: 0 added, 1 changed, 2 deleted), for the commits reachable from HEAD that aren't merges.
  * `progress(text)` hears how far it is.
  */
@@ -293,7 +332,7 @@ export async function readHistory(fs, progress = () => {}) {
   const repo = new Repo(fs);
   progress('Opening the repository…');
   await repo.open();
-  const head = await repo.head();
+  const { sha: head, branch } = await repo.head();
   // (a shallow clone: the commits where its history was cut count as having no parents, as git
   // treats them)
   const shallowFile = await fs.file('shallow');
@@ -363,9 +402,12 @@ export async function readHistory(fs, progress = () => {}) {
     const parent = c.parents[0] ? commits.get(c.parents[0]) : null;
     const paths = [], actions = [];
     await diff(parent?.tree ?? null, c.tree, '', paths, actions);
-    out.push({ sha, ts: c.ts, author: c.author, msg: c.msg, paths, actions });
+    out.push({ sha, ts: c.ts, tz: c.tz, author: c.author, msg: c.msg, paths, actions });
     if (++n % 250 === 0) progress(`Working out what each commit changed… ${n.toLocaleString()} of ${total.toLocaleString()}`);
   }
   out.sort((x, y) => x.ts - y.ts);
-  return { head, commits: out };
+  progress('Reading the tags…');
+  let tags = [];
+  try { tags = await repo.tags(); } catch {}
+  return { head, branch, commits: out, tags };
 }
