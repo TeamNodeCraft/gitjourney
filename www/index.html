@@ -356,7 +356,10 @@
     .topbar-bg { position: absolute; inset: 0; background: color-mix(in srgb, var(--bg) 86%, transparent);
       backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
     .topbar-inner { position: relative; height: 100%; max-width: 1200px; margin: 0 auto; padding: 0 16px; display: grid;
-      grid-template-columns: 1fr minmax(0, 560px) 1fr; align-items: center; gap: 16px; visibility: hidden; }
+      grid-template-columns: 1fr minmax(0, 560px) 1fr; align-items: center; gap: 16px; visibility: hidden;
+      /* (the corner buttons are pinned to the window's right: keep the bar clear of them, by their
+         measured width, where the bar's column reaches under them) */
+      padding-right: max(16px, calc(var(--corner-w, 180px) + 28px - (100vw - 1200px) / 2)); }
     .topbar.show .topbar-inner { visibility: visible; pointer-events: auto; }
     .topbar-logo { display: block; justify-self: start; line-height: 0; }
     .topbar-logo img { height: 32px; width: auto; display: block; }
@@ -396,7 +399,7 @@
     .corner .donate svg { color: #E75D4A; }
     .corner .gh { width: 36px; justify-content: center; }
     @media (max-width: 760px) {
-      .topbar-inner { grid-template-columns: auto minmax(0, 1fr) 96px; gap: 10px; padding: 0 12px; }
+      .topbar-inner { grid-template-columns: auto minmax(0, 1fr); gap: 10px; padding: 0 12px; padding-right: calc(var(--corner-w, 80px) + 24px); }
       .topbar-logo img { height: 24px; }
       .corner { right: 12px; }
       .corner .donate span { display: none; }

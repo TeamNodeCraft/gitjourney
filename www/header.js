@@ -20,3 +20,12 @@ $('#support-open')?.addEventListener('click', openSupport);
 $('#logo-about')?.addEventListener('click', openSupport);
 support?.addEventListener('click', (e) => { if (e.target === support) support.close(); });
 $('#support-close')?.addEventListener('click', () => support?.close());
+
+// The corner buttons' width, for the top bar to keep clear of (it changes when Support narrows to
+// its heart on small screens).
+const corner = document.querySelector('.corner');
+if (corner) {
+  const measure = () => document.documentElement.style.setProperty('--corner-w', `${Math.ceil(corner.getBoundingClientRect().width)}px`);
+  new ResizeObserver(measure).observe(corner);
+  measure();
+}
