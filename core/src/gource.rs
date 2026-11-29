@@ -46,13 +46,18 @@ pub struct Instance {
 
 pub const DISC: f32 = 0.0;
 pub const LINE: f32 = 1.0;
+/// a soft round glow: a camera-facing square, opaque at the middle fading to nothing at the edge
+pub const GLOW: f32 = 2.0;
 
 /// world units between neighbouring files on a directory's spiral
 const FILE_SPACING: f32 = 4.8;
 /// a folder's node: the dot at its centre where its branch lines meet
 const NODE_SIZE: f32 = 2.8;
 const FILE_SIZE: f32 = 4.6;
-const AUTHOR_SIZE: f32 = 11.0;
+const AUTHOR_SIZE: f32 = 13.2;
+/// the dark glow behind a contributor's dot: its size (times the dot's) and darkness
+const AUTHOR_GLOW: f32 = 3.0;
+const AUTHOR_GLOW_ALPHA: f32 = 0.7;
 /// real seconds an author stays after their last touch, then fades
 const AUTHOR_IDLE: f32 = 4.0;
 /// sim time never runs more than this many real seconds ahead of the next event: quiet stretches
@@ -988,6 +993,7 @@ impl Sim {
             if alpha <= 0.0 {
                 continue;
             }
+            out.push(Instance { a: a.pos, b: a.pos, width: AUTHOR_SIZE * AUTHOR_GLOW, shape: GLOW, color: [0.0, 0.0, 0.0, AUTHOR_GLOW_ALPHA * alpha] });
             out.push(Instance { a: a.pos, b: a.pos, width: AUTHOR_SIZE, shape: DISC, color: [a.color[0], a.color[1], a.color[2], alpha] });
         }
         (lines, tree)
@@ -1045,12 +1051,18 @@ impl Sim {
             // (a little smaller than in 2D: a ball of files seen through overlaps more than a disc)
             disc([f.pos[0], f.pos[1], f.z], 0.75 * FILE_SIZE * (1.0 + 0.6 * t), [c[0], c[1], c[2], f.fade]);
         }
+        let mut glows: Vec<(f32, Instance)> = Vec::new();
         for a in &self.actors {
             let alpha = self.actor_alpha(a);
             if alpha > 0.0 {
+                // (the dark glow just behind the dot: a hair further away, so it sorts under it)
+                if let Some((sp, z, s)) = pr.project([a.pos[0], a.pos[1], a.z]) {
+                    glows.push((z + 0.01, Instance { a: sp, b: sp, width: AUTHOR_SIZE * AUTHOR_GLOW * s, shape: GLOW, color: [0.0, 0.0, 0.0, AUTHOR_GLOW_ALPHA * alpha] }));
+                }
                 disc([a.pos[0], a.pos[1], a.z], AUTHOR_SIZE, [a.color[0], a.color[1], a.color[2], alpha]);
             }
         }
+        items.extend(glows);
         // back to front (the far side first), nodes under files at the same depth
 // (sorted as 8-byte keys, depth then index, rather than moving the 44-byte items: depths are
         // positive, so their bits order like the numbers; far first)
@@ -1470,6 +1482,23 @@ mod tests {
         // and the camera frames the tree, not something far away
         let cam = s.camera();
         assert!(cam[2] < 1e4, "{cam:?}");
+    }
+
+    #[test]
+    fn a_contributor_has_a_dark_glow_behind_their_dot() {
+        let mut s = Sim::new();
+        s.add_commit(1.0, "ann", &[("a.rs", Add)]);
+        s.seek(1.0);
+        for three in [false, true] {
+            s.set_mode3d(three);
+            let mut out = Vec::new();
+            s.draw(&mut out);
+            let glow = out.iter().position(|i| i.shape == GLOW).expect("a glow");
+            // (the dot: the next disc where the glow is, drawn over it; found by place, as in 3D its
+            // colour is fogged and a file it touched may sit at the same spot underneath)
+            let dot = glow + 1 + out[glow + 1..].iter().position(|i| i.shape == DISC && i.a == out[glow].a).expect("the dot over the glow");
+            assert!(out[glow].width > out[dot].width * 2.0 && out[glow].color[..3] == [0.0, 0.0, 0.0]);
+        }
     }
 
     #[test]

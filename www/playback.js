@@ -78,7 +78,7 @@ export function initPlayback(d) {
   deps = d;
   $('#play-load').addEventListener('click', () => load());
   $('#play-toggle').addEventListener('click', togglePlay);
-  $('#play-live').addEventListener('click', () => setLive(!live));
+  $('#play-live').addEventListener('click', () => { if (live) liveOptOut = true; setLive(!live); });
   $('#play-restart').addEventListener('click', () => {
     if (!player || !range) return;
     seekTo(range.t0 - 1);
@@ -667,7 +667,8 @@ function showProgress() {
  * again from the beginning. */
 function togglePlay() {
   if (!player) return;
-  if (live) return setLive(false); // (stops following, where it is)
+  // (live is the end: play leaves it and, as at the end, starts again from the beginning)
+  if (live) { liveOptOut = true; setLive(false); if (range) seekTo(range.t0 - 1); return setUserPlaying(true); }
   if (pendingSeek != null) return cancelPending();
   if (player.playing()) return setUserPlaying(false);
   if (range && started && player.at_end() && fed >= listing.total && listing.nextPage < 1) seekTo(range.t0 - 1);
@@ -897,6 +898,14 @@ function tick() {
       player.set_playing(false);
       syncToggle();
     }
+    // the playhead at the right end (played there, or moved there): live, by itself
+    if (!live && started && range && !scrub.down && pendingSeek == null) {
+      // (past the last commit, all of it loaded: the timeline's end may be later, where a live
+      // session left it)
+      const atEnd = player.at_end() && fed >= listing.total && listing.nextPage < 1;
+      if (!atEnd) liveOptOut = false;
+      else if (!liveOptOut && !player.playing() && liveReady()) setLive(true);
+    }
     raf = requestAnimationFrame(loop);
   };
   raf = requestAnimationFrame(loop);
@@ -1059,6 +1068,8 @@ function initView3d() {
 // plus 1 per new commit). They play in as they arrive. Play, the timeline or the button leave it.
 const LIVE_POLL_MS = { local: 30_000, api: 120_000 };
 let live = false, liveTimer = 0, liveBusy = false, liveJumping = false, knownShas = null;
+// (turned off at the end by hand: it stays off until the playhead leaves the end and comes back)
+let liveOptOut = false;
 
 const LIVE_HELP = 'Live: follow the repository in real time, new commits as they come in';
 const LIVE_NEEDS = 'Live needs the whole history at hand. Run the history helper: it clones the repository locally ' +

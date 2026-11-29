@@ -52,8 +52,8 @@ fn vs(@builtin(vertex_index) vi: u32, i: I) -> V {
     var out: V;
     out.color = i.color;
     out.shape = i.shape;
-    if (i.shape < 0.5) {
-        // disc: at least 2 px across
+    if (i.shape < 0.5 || i.shape > 1.5) {
+        // disc, or glow (a disc's square, faded in the fragment shader): at least 2 px across
         let half = max(i.width * u.ppw, 2.0) * 0.5;
         let r = half + 1.0;
         out.half = half;
@@ -77,6 +77,11 @@ fn vs(@builtin(vertex_index) vi: u32, i: I) -> V {
 
 @fragment
 fn fs(v: V) -> @location(0) vec4<f32> {
+    if (v.shape > 1.5) {
+        // glow: full at the middle, smoothly to nothing at the edge
+        let k = 1.0 - clamp(length(v.uv) / max(v.half, 1.0), 0.0, 1.0);
+        return vec4<f32>(v.color.rgb, v.color.a * k * k * (3.0 - 2.0 * k));
+    }
     var d = abs(v.uv.y);
     if (v.shape < 0.5) { d = length(v.uv); }
     let cover = clamp(v.half - d + 0.5, 0.0, 1.0);
