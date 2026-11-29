@@ -907,6 +907,11 @@ function tick() {
     drawLabels();
     if (rec) {
       recordFrame();
+      if (!rec.started) {
+        rec.started = true;
+        rec.t0 = performance.now();
+        rec.recorder.start(1000);
+      }
       syncRecordButton();
     }
     syncLiveButton();
@@ -987,9 +992,9 @@ function startRecording() {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   };
-  rec = { recorder, chunks, canvas, ctx, mime, t0: performance.now() };
-  recordFrame();
-  recorder.start(1000);
+  // (the encoder starts in the frame loop, once a real frame is in the canvas: copying the
+  // picture now, outside a frame, gives a blank first frame)
+  rec = { recorder, chunks, canvas, ctx, mime, t0: performance.now(), started: false };
   if (!player.playing()) {
     if (live) setLive(false);
     setUserPlaying(true);
@@ -1002,7 +1007,8 @@ function stopRecording() {
   if (!rec) return;
   const r = rec;
   rec = null;
-  try { r.recorder.stop(); } catch {}
+  // (stopped before its first frame: nothing to save)
+  if (r.started) { try { r.recorder.stop(); } catch {} }
   syncRecordButton();
 }
 
