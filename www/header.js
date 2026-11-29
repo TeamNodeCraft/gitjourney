@@ -14,7 +14,9 @@ new IntersectionObserver(([e]) => {
 
 // The Support (and About: the logo) note: opens as a dialog (Esc, Close, or a click outside it closes it).
 const support = $('#support');
-$('#support-open')?.addEventListener('click', () => support?.showModal());
-$('#logo-about')?.addEventListener('click', () => support?.showModal());
+// (it opens at its top, the heading in view, however tall it is)
+const openSupport = () => { support?.showModal(); if (support) support.scrollTop = 0; };
+$('#support-open')?.addEventListener('click', openSupport);
+$('#logo-about')?.addEventListener('click', openSupport);
 support?.addEventListener('click', (e) => { if (e.target === support) support.close(); });
 $('#support-close')?.addEventListener('click', () => support?.close());
