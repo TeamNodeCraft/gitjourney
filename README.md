@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<p align="center"><a href="https://teamnodecraft.github.io/gitjourney/"><b>Open gitJourney →</b></a></p>
+<p align="center"><a href="https://gitjourney.com/"><b>Open gitJourney →</b></a></p>
 
 A GitHub project's story, in the browser: enter a public repository and see its timeline,
 leaderboard and day-to-day rhythm, and watch its history grow in a GPU-drawn playback. The

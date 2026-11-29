@@ -97,6 +97,7 @@ function clearHistory() {
   Object.assign(listing, { head: null, nextPage: 0, total: 0, busy: false });
   segs = [];
   segAt = 0;
+  budget = Infinity; spent = splits = skipped = 0; overBudget = null;
   planIndex.clear();
   range = null;
   plan = [];
@@ -259,7 +260,7 @@ async function commitFiles(sha) {
   const key = `${repo}@${sha}`;
   const hit = await cacheGet(key);
   if (hit) { fromCache++; return hit; }
-  const r = await deps.gh(`/repos/${repo}/commits/${sha}`, { cache: false });
+  const r = await api(`/repos/${repo}/commits/${sha}`, { cache: false });
   const d = strip(r.data);
   cachePut(key, d);
   return d;
@@ -317,6 +318,21 @@ function lastPageOf(link) {
 const PATCH = 'application/vnd.github.patch';
 const PREFETCH = 200;
 const STEP = 3; // listing pages (100 commits) between boundaries
+// Brakes: a load stops at a budget of requests (about twice what its size should need), a part
+// GitHub can't make is skipped rather than asked for again, and splitting has limits.
+const MAX_DEPTH = 16, MAX_SPLITS = 40;
+let budget = Infinity, spent = 0, splits = 0, skipped = 0, overBudget = null;
+
+/** A request to GitHub for the playback, counted against the load's budget. */
+async function api(path, opts) {
+  if (overBudget) throw overBudget;
+  if (spent >= budget) {
+    overBudget = new Error(`Stopped after ${deps.fmt.format(spent)} requests: more than this history should need, so something is wrong. Nothing more will be asked for this load.`);
+    throw overBudget;
+  }
+  spent++;
+  return deps.gh(path, opts);
+}
 let segs = []; // [older, newer] boundary pairs, oldest first
 let segAt = 0; // the next to load
 const planIndex = new Map(); // sha → index in plan
@@ -452,14 +468,14 @@ async function mapHistory(my, onStep = () => {}, head = listing.head) {
   let tail = null;
   for (;;) {
     const b = chain[chain.length - 1];
-    const r = await deps.gh(`/repos/${repo}/commits?sha=${b}&per_page=100&page=${STEP}`, { cache: false });
+    const r = await api(`/repos/${repo}/commits?sha=${b}&per_page=100&page=${STEP}`, { cache: false });
     if (my !== gen) return null;
     const items = Array.isArray(r.data) ? r.data : [];
     if (items.length === 100) { chain.push(items[99].sha); onStep(chain.length); continue; }
     if (items.length) { tail = items[items.length - 1]; break; }
     // (fewer than 200 behind it: the last of its last page)
     for (let p = STEP - 1; p >= 1 && !tail; p--) {
-      const q = await deps.gh(`/repos/${repo}/commits?sha=${b}&per_page=100&page=${p}`, { cache: false });
+      const q = await api(`/repos/${repo}/commits?sha=${b}&per_page=100&page=${p}`, { cache: false });
       if (my !== gen) return null;
       const it = Array.isArray(q.data) ? q.data : [];
       if (it.length) tail = it[it.length - 1];
@@ -472,21 +488,21 @@ async function mapHistory(my, onStep = () => {}, head = listing.head) {
 /** Whether `old` is in `head`'s history (the head only moved on since): 1 request. */
 async function isBehind(old, head) {
   try {
-    const r = await deps.gh(`/repos/${repo}/compare/${old}...${head}?per_page=1`, { cache: false });
+    const r = await api(`/repos/${repo}/compare/${old}...${head}?per_page=1`, { cache: false });
     return r.data?.status === 'ahead' || r.data?.status === 'identical';
   } catch { return false; }
 }
 
-/** Where to split older...newer when it has no merge to split at: the commit ~250 in by date
- *  (the compare lists them oldest first). */
-async function splitPoint(older, newer, my) {
-  for (const page of [3, 2, 1]) {
-    const r = await deps.gh(`/repos/${repo}/compare/${older}...${newer}?per_page=100&page=${page}`, { cache: false });
-    if (my !== gen) return null;
-    const cs = r.data?.commits ?? [];
-    if (cs.length) return (page === 1 ? cs[cs.length >> 1] : cs[0]).sha;
+/** Whether `base` is in `head`'s history (1 small request; no common ancestor: no). */
+async function contains(base, head) {
+  if (base === head) return true;
+  try {
+    const r = await api(`/repos/${repo}/compare/${base}...${head}?per_page=1`, { cache: false });
+    return r.data?.status === 'ahead' || r.data?.status === 'identical';
+  } catch (e) {
+    if (e.status === 404) return false;
+    throw e;
   }
-  return null;
 }
 
 /** A commit listed on its own (an extra root): into the plan, with its files by its own request. */
@@ -500,25 +516,28 @@ async function addOne(item, my) {
 /** Everything `newer` has that the merge base of the two hasn't: one patch, or in parts. */
 async function loadRange(older, newer, my, depth = 0) {
   if (older === newer) return;
-  if (depth > 12) throw new Error('This history is too tangled to load in parts.');
+  if (depth > MAX_DEPTH) throw Object.assign(new Error('GitHub could not make a patch for part of this history.'), { skip: true });
   // (a range loaded before, on this device: its commits, or how it was split; ranges end at
   // commits, so what one holds never changes)
-  const key = `range:${repo.toLowerCase()}:${older}...${newer}`;
+  const key = `range2:${repo.toLowerCase()}:${older}...${newer}`;
   const saved = await cacheGet(key);
   if (my !== gen) return;
   if (saved?.commits) { fromCache += saved.commits.length; addPatched(saved.commits); flush(); return; }
   if (saved?.parts) return loadParts(saved, my, depth);
   let text;
   try {
-    text = (await deps.gh(`/repos/${repo}/compare/${older}...${newer}`, { cache: false, accept: PATCH, text: true })).data;
+    text = (await api(`/repos/${repo}/compare/${older}...${newer}`, { cache: false, accept: PATCH, text: true })).data;
   } catch (e) {
     if (my !== gen) return;
     let how = null;
     if (e.status === 404) how = await historyParts(newer, my); // (no common ancestor: its own history)
-    else if (e.status === 422 || e.status === 406) how = await splitParts(older, newer, my);
+    else if (e.status === 422 || e.status === 406) {
+      if (++splits > MAX_SPLITS) throw Object.assign(new Error('GitHub could not make a patch for part of this history.'), { skip: true });
+      how = await splitParts(older, newer, my);
+    }
     else throw e;
     if (my !== gen) return;
-    if (!how) throw e;
+    if (!how) throw Object.assign(e, { skip: true });
     cachePut(key, how);
     return loadParts(how, my, depth + 1);
   }
@@ -545,33 +564,58 @@ async function historyParts(head, my) {
   return { adds: [map.tail], parts };
 }
 
-/** A part too big for one patch. Big parts come from merges of long-lived or separate branches:
- *  along the newer end's first-parent line, at its middle merge: the main line up to it, the
- *  branch it brings in against the line it joined (or, sharing nothing with it, as a history of
- *  its own), then the main line on from it. A part still too big splits again, so a single big
- *  merge costs a few steps, not one per merge. With no merge in sight, the commit ~250 in, by date. */
+/** A part too big for one patch, in exact parts: every part is a range from a commit to one with
+ *  it in its history, so no part takes in what came before its start (which, split after split,
+ *  would load the old history again and again).
+ *  - A branch (older not in newer's history): the same commits from where it forked.
+ *  - Along newer's first-parent line, which has `older` in its history for a stretch and then
+ *    doesn't: a few probes find how far, and the parts end at points on that stretch.
+ *  - Newer a merge whose first parent lacks `older`: older up to the parent that has it, and the
+ *    other parents' branches against that one. */
 async function splitParts(older, newer, my) {
+  let r;
+  try { r = await api(`/repos/${repo}/compare/${older}...${newer}?per_page=1`, { cache: false }); } catch (e) { if (e.status === 404) return null; throw e; }
+  if (my !== gen) return null;
+  if (r.data?.status !== 'ahead' && r.data?.status !== 'identical') {
+    const mb = r.data?.merge_base_commit?.sha;
+    return mb && mb !== older ? { parts: [[mb, newer]] } : null;
+  }
   const items = [];
   for (let page = 1; page <= STEP; page++) {
-    const r = await deps.gh(`/repos/${repo}/commits?sha=${newer}&per_page=100&page=${page}`, { cache: false });
+    const q = await api(`/repos/${repo}/commits?sha=${newer}&per_page=100&page=${page}`, { cache: false });
     if (my !== gen) return null;
-    const it = Array.isArray(r.data) ? r.data : [];
+    const it = Array.isArray(q.data) ? q.data : [];
     items.push(...it);
     if (it.length < 100) break;
   }
-  // (the merges on its first-parent line, as far as these 300 go, oldest first)
   const byId = new Map(items.map((c) => [c.sha, c]));
   const line = [];
-  for (let c = byId.get(newer); c; c = byId.get(c.parents?.[0]?.sha)) line.push(c);
-  const merges = line.filter((c) => (c.parents?.length ?? 0) > 1).reverse();
-  if (!merges.length) {
-    const mid = await splitPoint(older, newer, my);
-    if (my !== gen || !mid || mid === older || mid === newer) return null;
-    return { parts: [[older, mid], [mid, newer]] };
+  for (let c = byId.get(newer); c; c = byId.get(c.parents?.[0]?.sha)) line.push(c.sha);
+  const parentsOf = (sha) => (byId.get(sha)?.parents ?? []).map((p) => p.sha);
+  const on = line.indexOf(older);
+  if (on >= 2) { const m = line[on >> 1]; return { parts: [[older, m], [m, newer]] }; }
+  if (on === 1) { const ps = parentsOf(newer).slice(1).map((q) => [line[1], q]); return ps.length ? { parts: ps } : null; }
+  // how far down the line still has `older` in its history
+  let k;
+  if (await contains(older, line[line.length - 1])) k = line.length - 1;
+  else {
+    let lo = 0, hi = line.length - 1;
+    while (hi - lo > 1) {
+      const m = (lo + hi) >> 1;
+      if (await contains(older, line[m])) lo = m; else hi = m;
+      if (my !== gen) return null;
+    }
+    k = lo;
   }
-  const x = merges[merges.length >> 1];
-  const p1 = x.parents[0].sha;
-  return { parts: [[older, p1], ...x.parents.slice(1).map((p) => [p1, p.sha]), [x.sha, newer]] };
+  if (my !== gen) return null;
+  if (k >= 2) { const m = line[k >> 1]; return { parts: [[older, line[k]], [line[k], m], [m, newer]] }; }
+  if (k === 1) return { parts: [[older, line[1]], [line[1], newer]] };
+  const ps = parentsOf(newer);
+  for (const p of ps) {
+    if (await contains(older, p)) return { parts: [[older, p], ...ps.filter((q) => q !== p).map((q) => [p, q])] };
+    if (my !== gen) return null;
+  }
+  return null;
 }
 
 /** The next chunk, oldest first (the oldest commit itself first: nothing older to compare from). */
@@ -584,10 +628,19 @@ async function patchNext() {
     if (my !== gen) return;
     if (segAt < segs.length) {
       const [older, newer] = segs[segAt];
-      await loadRange(older, newer, my);
+      splits = 0;
+      try {
+        await loadRange(older, newer, my);
+      } catch (e) {
+        if (!e.skip || my !== gen) throw e;
+        skipped++;
+        console.warn('gitJourney: skipped part of the history:', older, newer, e);
+      }
       if (my !== gen) return;
       segAt++;
       listing.nextPage = segs.length - segAt;
+      if (skipped) $('#play-msg').textContent = `GitHub could not give ${skipped === 1 ? 'one part' : `${skipped} parts`} of this history; the rest is here.`;
+      if (listing.nextPage < 1) budget = Infinity; // (all in: live mode asks as it needs)
     }
     nextAsk = plan.length;
     listing.total = listing.nextPage < 1 ? plan.length : Math.max(listing.total, plan.length);
@@ -739,13 +792,16 @@ async function load() {
 
   // the newest page (the head, and about how many commits there are), then the map
   try {
-    const first = await deps.gh(`/repos/${repo}/commits?per_page=100`, { cache: false });
+    const first = await api(`/repos/${repo}/commits?per_page=100`, { cache: false });
     if (my !== gen) return;
     const items = Array.isArray(first.data) ? first.data : [];
     if (!items.length) { stopWith(new Error('This repository has no commits.')); return; }
     listing.head = items[0].sha;
     const lastPage = lastPageOf(first.link);
     const about = lastPage > 1 ? (lastPage - 1) * 100 + 50 : items.length;
+    // (a map step and a patch per 300 commits, with room for splits: relax, whose one chunk
+    // GitHub can't make, needs 112 of its 175)
+    budget = Math.ceil(about / 300) * 5 + 60;
     const newest = Math.max(...items.map((c) => entryOf(c).ts).filter((t) => !Number.isNaN(t)));
     // the map: saved on this device from an earlier visit (extended by the commits since, when
     // the old head is behind the new one), or walked afresh
