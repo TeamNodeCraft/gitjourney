@@ -146,10 +146,21 @@ export function playLocal(name, commits) {
   load();
 }
 
-function showCost() {
+/** GitHub requests a whole history should take: a map step and a patch per 300 commits, and a few. */
+const estimate = (commits) => Math.ceil(commits / 300) * 2 + 3;
+
+async function showCost() {
   const rate = deps.getRate();
-  let text = 'The whole history downloads at once: about 2 requests per 300 commits with their files (GitHub’s compare: a few MB each), kept on this device for next time';
-  if (rate) text += `. You have ${deps.fmt.format(rate.rem)} left this hour`;
+  const fmt = deps.fmt.format;
+  // (the overview's weekly counts: about how many commits, before anything is asked)
+  const w = deps.weekly?.();
+  const about = w ? w.commits.reduce((n, c) => n + c, 0) : 0;
+  const saved = repo ? await cacheGet(`map:${repo.toLowerCase()}`) : null;
+  if (local) return;
+  let text = saved
+    ? 'Saved in this browser from an earlier visit: only the commits since then download (usually 1 or 2 requests)'
+    : `The whole history downloads at once${about ? `: about ${fmt(estimate(about))} GitHub requests for its ~${fmt(about)} commits` : ': about 2 GitHub requests per 300 commits'} (with their files: a few MB per 300). It is then saved in this browser, so it won’t download again`;
+  if (rate) text += `. You have ${fmt(rate.rem)} left this hour`;
   text += deps.hasToken() ? '.' : '. Add a token above for 5,000 an hour.';
   $('#play-cost').textContent = text;
 }
@@ -847,7 +858,12 @@ async function load() {
       if (my !== gen) return;
     }
     if (map) for (let i = 0; i + 1 < map.chain.length; i++) found(map.chain[i + 1], map.chain[i]);
-    else map = await mapHistory(my, (n) => showLoading(`Mapping the history… ${deps.fmt.format(Math.min(n * STEP * 100, about))} of about ${deps.fmt.format(about)} commits`), listing.head, found);
+    else {
+      const f = deps.fmt.format;
+      const say = (n) => showLoading(`Mapping the history… ${f(Math.min(n * STEP * 100, about))} of about ${f(about)} commits · about ${f(estimate(about))} requests in all, ${f(spent)} so far · saved in this browser, so it downloads once`);
+      say(1);
+      map = await mapHistory(my, say, listing.head, found);
+    }
     if (my !== gen) return;
     if (!map) { stopWith(new Error('This repository has no commits.')); return; }
     cachePut(mapKey, { chain: map.chain, tail: map.tail });
@@ -1190,7 +1206,7 @@ function tick() {
     const at = playheadTs();
     showDate(at);
     const stats =
-      `${deps.fmt.format(fed)} of ${deps.fmt.format(listing.total)} commits loaded (${local ? 'read from this computer' : `${deps.fmt.format(fromCache)} from this device`}) · ` +
+      `${deps.fmt.format(fed)} of ${deps.fmt.format(listing.total)} commits loaded (${local ? 'read from this computer' : `${deps.fmt.format(fromCache)} from this device, ${deps.fmt.format(spent)} request${spent === 1 ? '' : 's'}`}) · ` +
       `${deps.fmt.format(player.live_files())} files · ${deps.fmt.format(player.instance_count())} shapes · ${frameMs.toFixed(1)} ms/frame`;
     if ($('#play-stats').textContent !== stats) $('#play-stats').textContent = stats;
     if (player.at_end() && fed >= listing.total && listing.nextPage < 1 && player.playing() && !scrub.down) {
