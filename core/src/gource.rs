@@ -90,7 +90,10 @@ struct File {
     flash_kind: Action,
     /// 1 while alive; a deleted file fades to 0, then goes
     fade: f32,
+    /// where it is: always its folder's place plus `off`, so it moves with its folder
     pos: [f32; 2],
+    /// its place on the folder's spiral (eased when its slot changes)
+    off: [f32; 2],
     placed: bool,
 }
 
@@ -341,7 +344,7 @@ impl Sim {
                         let dir = self.dir_of(dir_path);
                         let f = self.files.len() as u32;
                         let pos = self.dirs[dir as usize].pos;
-                        self.files.push(File { dir, color: file_color(&path), alive: true, flash: 0.0, flash_kind: Action::Add, fade: 1.0, pos, placed: false });
+                        self.files.push(File { dir, color: file_color(&path), alive: true, flash: 0.0, flash_kind: Action::Add, fade: 1.0, pos, off: [0.0; 2], placed: false });
                         self.dirs[dir as usize].files.push(f);
                         self.file_of.insert(e.path, f);
                         self.layout_dirty = true;
@@ -491,15 +494,22 @@ impl Sim {
         }
     }
 
+    /// Files ride on their folder: each is the folder's place plus its spot on the folder's spiral,
+    /// so a folder that moves takes its files (and the branch lines' ends) with it at once; only a
+    /// file's spot eases (`k`), when its slot changes. A deleted file fades where it was.
     fn place_files(&mut self, k: f32) {
         for d in 0..self.dirs.len() {
-            let center = self.dirs[d].pos;
             for (slot, &f) in self.dirs[d].files.iter().enumerate() {
                 let o = spiral(slot);
-                let to = [center[0] + o[0], center[1] + o[1]];
                 let file = &mut self.files[f as usize];
-                file.pos = if file.placed { ease(file.pos, to, k) } else { to };
+                file.off = if file.placed { ease(file.off, o, k) } else { o };
                 file.placed = true;
+            }
+        }
+        for file in &mut self.files {
+            if file.fade > 0.0 {
+                let c = self.dirs[file.dir as usize].pos;
+                file.pos = [c[0] + file.off[0], c[1] + file.off[1]];
             }
         }
         // authors go to the files they touched last, standing a little off
@@ -753,6 +763,32 @@ mod tests {
         let at = |k: &str| s.dirs[s.dir_ids[k] as usize].target;
         let step = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
         assert!(step(at("a/b"), at("a/b/c")) < 20.0, "{}", step(at("a/b"), at("a/b/c")));
+    }
+
+    #[test]
+    fn files_stay_on_their_folder_while_it_moves() {
+        let mut s = Sim::new();
+        s.add_commit(1.0, "ann", &[("a/x.rs", Add), ("a/y.rs", Add), ("b/z.rs", Add)]);
+        // a later commit adds folders that reshape the tree: a and b move
+        let more: Vec<String> = (0..12).map(|i| format!("c{i}/f{i}.rs")).collect();
+        let changes: Vec<(&str, Action)> = more.iter().map(|p| (p.as_str(), Add)).collect();
+        s.add_commit(2.0, "bob", &changes);
+        s.seek(1.0);
+        s.seconds_per_day = 0.0001;
+        let a = s.dir_ids["a"] as usize;
+        let start = s.dirs[a].pos;
+        let mut moved = 0.0f32;
+        for _ in 0..30 {
+            s.step(1.0 / 60.0);
+            moved = moved.max((s.dirs[a].pos[0] - start[0]).hypot(s.dirs[a].pos[1] - start[1]));
+            // every frame, each of a's files sits exactly at a's place plus its spiral spot
+            for &f in &s.dirs[a].files {
+                let file = &s.files[f as usize];
+                let d = [file.pos[0] - s.dirs[a].pos[0] - file.off[0], file.pos[1] - s.dirs[a].pos[1] - file.off[1]];
+                assert!(d[0].abs() < 1e-3 && d[1].abs() < 1e-3, "{d:?}");
+            }
+        }
+        assert!(moved > 1.0, "the folder should have moved ({moved})");
     }
 
     #[test]
