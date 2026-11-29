@@ -17,9 +17,15 @@ Static web pages whose processing is Rust compiled to WebAssembly, run in the br
   files they touch. It is simulated in `core/src/gource.rs` (plain Rust, tested, runs under relax)
   and drawn by `viz/` with wgpu, on WebGPU or else WebGL2. Each frame is one instanced draw call:
   3,000 files take about 0.1 ms of CPU a frame. The renderer (577 KB gzipped) loads only when
-  someone opens the playback. GitHub gives a commit's files one request per commit, so it plays
-  the latest N commits: 10-40 without a token, up to 2,000 with one. Playback starts with the
-  oldest of them while the rest load.
+  someone opens the playback. It covers the latest N commits (listing them costs 1 request per
+  100). Which files a commit touched costs 1 request per commit, so those load on demand, always
+  as one run from the oldest commit:
+  - **playing:** just ahead of the playhead (about 6 s of playback);
+  - **moving the playhead** (click, drag, keys) past what has loaded: up to that point, then it
+    jumps there ("Cancel loading" stops it);
+  - **paused:** nothing.
+  Each commit's files are kept on the device (IndexedDB, by repo and sha: commits never change),
+  so going back and forth, or coming back later, costs no requests.
 - `www/filter.html`: image filter demo. Nothing is uploaded.
 
 ### How long it takes

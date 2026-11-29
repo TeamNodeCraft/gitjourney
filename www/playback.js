@@ -1,76 +1,88 @@
 // History playback: a Gource-style animation of which files each commit touched, simulated in
 // Rust (core/src/gource.rs) and drawn with wgpu (viz/), both loaded only when someone opens it.
 //
-// Data: GitHub lists commits 100 at a time, but which files a commit touched needs one request
-// per commit (/commits/{sha}). So the playback covers the latest N commits; it starts as soon as
-// the oldest few arrive and keeps going while the rest load.
+// Data: GitHub lists commits 100 at a time (cheap: the whole range is known up front), but which
+// files a commit touched needs one request per commit (/commits/{sha}). So files load on demand,
+// always as one run from the oldest commit (the picture at any moment is everything before it):
+// - while playing, just ahead of the playhead (the next few seconds of playback);
+// - when the playhead is moved past what has loaded, up to that point, then it jumps there;
+// - while paused, nothing.
+// A commit's files never change, so each one fetched is kept on this device (IndexedDB) and never
+// asked for again, here or on a later visit.
 
 const $ = (s) => document.querySelector(s);
 const CONCURRENCY = 6;
+/** real seconds of playback to have loaded ahead of the playhead, and at least this many commits */
+const LOOKAHEAD_S = 6;
+const MIN_AHEAD = 8;
+const PENDING = Symbol('pending');
 
 let deps = null; // { gh, fmt, hasToken, getRate }
 let viz = null; // the wasm-bindgen module
 let player = null;
 let creating = null;
 let repo = null;
-let gen = 0; // bumped to cancel a load (another repo, or a new load)
+let gen = 0; // bumped to drop a history (another repository, or a new load)
 let raf = 0, last = 0, visible = true;
-// the commits the playback will cover, oldest first, from the commit list (before their files
-// load): { ts, author, msg }; the scrubber draws their density over the whole range
+let frameMs = 0, spd = 1, autoSpeed = true;
+
+// the history: plan[i] = { sha, ts, author, msg }, oldest first, from the commit list;
+// got[i]: undefined (not asked), PENDING, the commit's files ({ ts, author, paths, actions }),
+// or false (skipped)
 let plan = [];
-// the scrubber: pointer state, hover x, and a seek waiting for the next frame
-const scrub = { down: false, wasPlaying: false, hoverX: null, pending: null };
-// The user's pause holds the loader too: no new GitHub requests (and none of the visitor's token
-// quota) while paused; requests already sent finish. Play releases it. (A drag on the scrubber
-// pauses only the animation, not the loading.)
+let got = [];
+let fed = 0; // plan[0..fed) are in the player
+let target = 0; // the loader works until plan[0..target) are in hand
+let nextAsk = 0; // asks go in order: the first not yet asked
+let inflight = 0;
+let failed = null; // a rate-limit (or token) error: loading stops until the next play or move
+let started = false;
+let fromCache = 0, fromNet = 0;
+// a playhead position past the loaded history: the player jumps there once it has loaded
+let pendingSeek = null, pendWasPlaying = false;
 let userPaused = false;
-let resumeWaiters = [];
-function releaseWaiters() {
-  for (const r of resumeWaiters.splice(0)) r();
-}
-/** Waits while the user has paused; false when this load was cancelled meanwhile. */
-async function holdWhilePaused(my) {
-  while (userPaused && my === gen) await new Promise((r) => resumeWaiters.push(r));
-  return my === gen;
-}
-function setUserPlaying(play) {
-  userPaused = !play;
-  if (player) player.set_playing(play);
-  syncToggle();
-  if (play) releaseWaiters();
-  showProgress();
-}
-function showProgress() {
-  if (!wanted || loaded >= wanted) { if (!userPaused || loaded >= wanted) showLoading(''); return; }
-  const of = `${deps.fmt.format(loaded)} of ${deps.fmt.format(wanted)} commits`;
-  showLoading(userPaused ? `Paused: loaded ${of}. No requests while paused.` : `Loaded ${of}`);
-}
-let loaded = 0, wanted = 0, autoSpeed = true;
-let frameMs = 0;
+// the scrubber: pointer state, hover x, a seek waiting for the next frame, and (while dragging
+// past the loaded history) where the drag is
+const scrub = { down: false, wasPlaying: false, hoverX: null, pending: null, ghost: null };
 
 export function initPlayback(d) {
   deps = d;
   $('#play-load').addEventListener('click', () => load(+$('#play-n').value));
   $('#play-n').addEventListener('change', showCost);
   $('#play-toggle').addEventListener('click', () => {
-    if (player) setUserPlaying(!player.playing());
+    if (!player) return;
+    if (pendingSeek != null) cancelPending();
+    else setUserPlaying(!player.playing());
   });
-  $('#play-restart').addEventListener('click', () => { if (player) { player.seek(player.start() - 1); setUserPlaying(true); } });
+  $('#play-restart').addEventListener('click', () => {
+    if (!player || !plan.length) return;
+    seekTo(plan[0].ts - 1);
+    setUserPlaying(true);
+  });
   initScrubber();
   $('#play-speed').addEventListener('change', applySpeed);
   new ResizeObserver(resize).observe($('#play-stage'));
   new IntersectionObserver((es) => { visible = es[0].isIntersecting; if (visible) tick(); }).observe($('#play-stage'));
 }
 
+function clearHistory() {
+  gen++;
+  plan = [];
+  got = [];
+  fed = target = nextAsk = inflight = 0;
+  failed = null;
+  started = false;
+  fromCache = fromNet = 0;
+  pendingSeek = null;
+  userPaused = false;
+  scrub.ghost = scrub.pending = null;
+  if (player) player.reset();
+}
+
 /** A new repository is shown: drop the old playback and offer this one's. */
 export function resetPlayback(newRepo) {
-  gen++;
-  userPaused = false;
-  releaseWaiters();
+  clearHistory();
   repo = newRepo;
-  loaded = wanted = 0;
-  if (player) player.reset();
-  plan = [];
   $('#play-stage').hidden = true;
   $('#play-controls').hidden = true;
   $('#play-scrub-wrap').hidden = true;
@@ -83,7 +95,7 @@ export function resetPlayback(newRepo) {
 function fillCounts() {
   const sel = $('#play-n');
   const prev = +sel.value;
-  const opts = deps.hasToken() ? [100, 250, 500, 1000, 2000] : [10, 20, 40];
+  const opts = deps.hasToken() ? [100, 250, 500, 1000, 2000, 5000] : [50, 100, 200];
   sel.innerHTML = '';
   for (const n of opts) {
     const o = document.createElement('option');
@@ -91,17 +103,16 @@ function fillCounts() {
     o.textContent = `latest ${deps.fmt.format(n)} commits`;
     sel.append(o);
   }
-  sel.value = opts.includes(prev) ? prev : deps.hasToken() ? 500 : 20;
+  sel.value = opts.includes(prev) ? prev : deps.hasToken() ? 1000 : 100;
   showCost();
 }
 
 function showCost() {
   const n = +$('#play-n').value;
-  const cost = n + Math.ceil(n / 100);
   const rate = deps.getRate();
-  let text = `${deps.fmt.format(cost)} API requests`;
-  if (rate) text += ` (you have ${deps.fmt.format(rate.rem)} left this hour)`;
-  if (!deps.hasToken()) text += '. Add a token above for up to 2,000 commits.';
+  let text = `${deps.fmt.format(Math.ceil(n / 100))} requests to list them; each commit’s files then load as the playhead reaches them (1 request each, kept on this device)`;
+  if (rate) text += `. You have ${deps.fmt.format(rate.rem)} left this hour`;
+  text += deps.hasToken() ? '.' : '. Add a token above for 5,000 an hour.';
   $('#play-cost').textContent = text;
 }
 
@@ -153,6 +164,47 @@ function resize() {
   player.resize(w, h, dpr);
 }
 
+// ------------------------------------------------------------ the device cache (IndexedDB)
+
+const memo = new Map();
+let dbOpen = null;
+function db() {
+  if (!dbOpen) {
+    dbOpen = new Promise((resolve) => {
+      try {
+        const r = indexedDB.open('gh-tracker-playback', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('commits');
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => resolve(null);
+        r.onblocked = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+  return dbOpen;
+}
+async function cacheGet(key) {
+  if (memo.has(key)) return memo.get(key);
+  const d = await db();
+  if (!d) return undefined;
+  return new Promise((resolve) => {
+    try {
+      const q = d.transaction('commits').objectStore('commits').get(key);
+      q.onsuccess = () => { if (q.result) memo.set(key, q.result); resolve(q.result); };
+      q.onerror = () => resolve(undefined);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+async function cachePut(key, value) {
+  memo.set(key, value);
+  const d = await db();
+  if (!d) return;
+  try { d.transaction('commits', 'readwrite').objectStore('commits').put(value, key); } catch {}
+}
+
 function statusOf(file) {
   switch (file.status) {
     case 'added': return 0;
@@ -161,10 +213,9 @@ function statusOf(file) {
   }
 }
 
-/** One commit's detail → the player (renames are a removal and an addition). */
-function feed(c) {
+/** A commit's API answer → what the player needs (renames are a removal and an addition). */
+function strip(c) {
   const when = Date.parse(c.commit?.author?.date ?? c.commit?.committer?.date ?? '');
-  if (Number.isNaN(when)) return;
   const author = c.author?.login ?? c.commit?.author?.name ?? 'unknown';
   const paths = [], actions = [];
   for (const f of c.files ?? []) {
@@ -175,14 +226,112 @@ function feed(c) {
       paths.push(f.filename); actions.push(statusOf(f));
     }
   }
-  if (!paths.length) return;
-  player.add_commit(when / 1000, author, paths.join('\n'), Uint8Array.from(actions));
+  return { ts: Number.isNaN(when) ? null : when / 1000, author, paths: paths.join('\n'), actions };
+}
+
+/** A commit's files: from this device if it has them, else one request. */
+async function commitFiles(sha) {
+  const key = `${repo}@${sha}`;
+  const hit = await cacheGet(key);
+  if (hit) { fromCache++; return hit; }
+  const r = await deps.gh(`/repos/${repo}/commits/${sha}`, { cache: false });
+  const d = strip(r.data);
+  fromNet++;
+  cachePut(key, d);
+  return d;
+}
+
+// ------------------------------------------------------------ the loader
+
+/** commits at or before `ts` */
+function countUpTo(ts) {
+  let lo = 0, hi = plan.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (plan[mid].ts <= ts) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
+/** Asks for the next commits below the target, a few at a time. */
+function pump() {
+  const my = gen;
+  while (!failed && inflight < CONCURRENCY && nextAsk < target) {
+    const i = nextAsk++;
+    got[i] = PENDING;
+    inflight++;
+    commitFiles(plan[i].sha).then(
+      (d) => { if (my === gen) got[i] = d; },
+      (e) => {
+        if (my !== gen) return;
+        if (/rate limit|refused|token|limit/i.test(e.message)) {
+          // (asked again later: the next play or move retries from here)
+          failed = e;
+          got[i] = undefined;
+          nextAsk = Math.min(nextAsk, i);
+        } else {
+          got[i] = false; // (skipped)
+        }
+      },
+    ).finally(() => {
+      if (my !== gen) return;
+      inflight--;
+      flush();
+      pump();
+      showProgress();
+    });
+  }
+}
+
+/** Feeds the player the commits that have arrived, in order. */
+function flush() {
+  while (fed < plan.length && got[fed] !== undefined && got[fed] !== PENDING) {
+    const d = got[fed];
+    if (d && d.paths) player.add_commit(d.ts ?? plan[fed].ts, d.author, d.paths, Uint8Array.from(d.actions));
+    got[fed] = null;
+    fed++;
+  }
+  if (!started && player.commit_count() > 0) {
+    started = true;
+    applySpeed();
+    player.seek(plan[0].ts - 1);
+    player.set_playing(!userPaused && pendingSeek == null);
+    syncToggle();
+    tick();
+  }
+  if (pendingSeek != null && fed >= countUpTo(pendingSeek)) {
+    const ts = pendingSeek;
+    pendingSeek = null;
+    if (started) {
+      player.seek(ts);
+      player.set_playing(pendWasPlaying && !userPaused);
+    }
+    syncToggle();
+    drawScrub();
+  }
+  if (failed) {
+    $('#play-msg').textContent = `Loading stopped at ${deps.fmt.format(fed)} commits: ${failed.message}`;
+    if (pendingSeek != null) cancelPending();
+  }
+}
+
+/** Raises the target (and starts loading); `explicit` (a move by the user) also clears a stop. */
+function want(n, explicit = false) {
+  if (explicit) { failed = null; $('#play-msg').textContent = ''; }
+  n = Math.min(n, plan.length);
+  if (n > target) target = n;
+  pump();
+  showProgress();
+}
+
+function cancelPending() {
+  pendingSeek = null;
+  target = Math.max(fed, Math.min(target, nextAsk));
+  syncToggle();
+  showProgress();
+  drawScrub();
 }
 
 async function load(n) {
-  const my = ++gen;
-  userPaused = false;
-  releaseWaiters();
+  clearHistory();
+  const my = gen;
   const msg = $('#play-msg');
   msg.textContent = '';
   $('#play-load').disabled = true;
@@ -197,22 +346,18 @@ async function load(n) {
   if (my !== gen) return;
   msg.textContent = '';
   player.reset();
-  loaded = 0;
-  wanted = n;
   autoSpeed = $('#play-speed').value === 'auto';
   $('#play-intro').hidden = true;
-  plan = [];
   $('#play-stage').hidden = false;
   $('#play-controls').hidden = false;
   $('#play-scrub-wrap').hidden = false;
   resize();
   showLoading(`Listing the latest ${deps.fmt.format(n)} commits…`);
 
-  // 1. the commits, newest first, 100 a page
+  // the commits, newest first, 100 a page: the whole range, before any files load
   const list = [];
   try {
     for (let page = 1; list.length < n; page++) {
-      if (!(await holdWhilePaused(my))) return;
       const r = await deps.gh(`/repos/${repo}/commits?per_page=100&page=${page}`, { cache: false });
       if (my !== gen) return;
       const items = Array.isArray(r.data) ? r.data : [];
@@ -223,65 +368,23 @@ async function load(n) {
     if (my === gen) stopWith(e);
     return;
   }
-  const chosen = list.slice(0, n).reverse(); // oldest first
-  const shas = chosen.map((c) => c.sha);
-  plan = chosen
+  plan = list
+    .slice(0, n)
     .map((c) => ({
+      sha: c.sha,
       ts: Date.parse(c.commit?.author?.date ?? c.commit?.committer?.date ?? '') / 1000,
       author: c.author?.login ?? c.commit?.author?.name ?? 'unknown',
       msg: (c.commit?.message ?? '').split('\n')[0],
     }))
     .filter((c) => !Number.isNaN(c.ts))
     .sort((a, b) => a.ts - b.ts);
-  drawScrub();
-  wanted = shas.length;
-  if (!shas.length) { stopWith(new Error('This repository has no commits.')); return; }
-
-  // 2. each commit's files, a few at a time, fed to the player in order
-  const results = new Array(shas.length);
-  let next = 0, fed = 0, failed = null, started = false;
-  const flush = () => {
-    while (fed < results.length && results[fed] !== undefined) {
-      if (results[fed]) feed(results[fed]);
-      results[fed] = null;
-      fed++;
-      loaded = fed;
-    }
-    if (!started && loaded > 0 && player.commit_count() > 0) {
-      started = true;
-      player.seek(player.start() - 1);
-      player.set_playing(!userPaused);
-      syncToggle();
-      tick();
-    }
-  };
-  const worker = async () => {
-    while (next < shas.length && !failed && my === gen) {
-      if (!(await holdWhilePaused(my)) || next >= shas.length || failed) return;
-      const i = next++;
-      try {
-        const r = await deps.gh(`/repos/${repo}/commits/${shas[i]}`, { cache: false });
-        results[i] = r.data;
-      } catch (e) {
-        if (/rate limit|refused|token/i.test(e.message)) failed = e;
-        results[i] = false; // (skipped)
-      }
-      if (my !== gen) return;
-      flush();
-      showProgress();
-    }
-  };
-  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
-  if (my !== gen) return;
-  flush();
-  if (failed) {
-    showLoading('');
-    $('#play-msg').textContent = `Stopped after ${deps.fmt.format(loaded)} commits: ${failed.message}`;
-  } else {
-    showLoading('');
-  }
-  if (!started) stopWith(new Error('None of these commits changed files.'));
+  got = new Array(plan.length);
+  if (!plan.length) { stopWith(new Error('This repository has no commits.')); return; }
   applySpeed();
+  drawScrub();
+  tick();
+  // the first few, to start playing
+  want(MIN_AHEAD);
 }
 
 function stopWith(e) {
@@ -301,20 +404,59 @@ function showLoading(text) {
   $('#play-loading').hidden = !text;
 }
 
-function syncToggle() {
-  const playing = player?.playing();
-  $('#play-toggle').textContent = playing ? 'Pause' : 'Play';
-  $('#play-toggle').setAttribute('aria-pressed', String(!!playing));
+function showProgress() {
+  if (!plan.length) return;
+  const f = deps.fmt.format;
+  if (pendingSeek != null) {
+    const need = countUpTo(pendingSeek);
+    showLoading(`Loading history up to ${fmtPlayhead(pendingSeek)}: ${f(fed)} of ${f(need)} commits`);
+  } else if (player && player.playing() && player.at_end() && fed < plan.length && !failed) {
+    showLoading(`Loading ahead… ${f(fed)} of ${f(plan.length)} commits`);
+  } else if (fed === 0 && !failed) {
+    showLoading('Loading the first commits…');
+  } else {
+    showLoading('');
+  }
 }
 
-/** Seconds per day: the chosen one, or (auto) the loaded span in about a minute. */
+// ------------------------------------------------------------ playing
+
+function setUserPlaying(play) {
+  if (!player) return;
+  userPaused = !play;
+  if (play) {
+    failed = null;
+    $('#play-msg').textContent = '';
+  } else {
+    // paused: nothing more is asked for (what is already on its way still lands)
+    target = Math.max(fed, Math.min(target, nextAsk));
+  }
+  player.set_playing(play && pendingSeek == null);
+  syncToggle();
+  showProgress();
+  tick();
+}
+
+function syncToggle() {
+  const t = $('#play-toggle');
+  if (pendingSeek != null) {
+    t.textContent = 'Cancel loading';
+    t.setAttribute('aria-pressed', 'false');
+    return;
+  }
+  const playing = player?.playing();
+  t.textContent = playing ? 'Pause' : 'Play';
+  t.setAttribute('aria-pressed', String(!!playing));
+}
+
+/** Seconds per day: the chosen one, or (auto) the whole range in about a minute. */
 function applySpeed() {
   if (!player) return;
   const v = $('#play-speed').value;
   autoSpeed = v === 'auto';
-  let spd = +v;
+  spd = +v;
   if (autoSpeed) {
-    const days = Math.max((player.end() - player.start()) / 86400, 1);
+    const days = Math.max(planSpan() / 86400, 1);
     spd = Math.min(Math.max(60 / days, 0.02), 8);
   }
   player.set_seconds_per_day(spd);
@@ -333,10 +475,16 @@ function tick() {
     if (!player || !visible || $('#play-stage').hidden) return;
     const dt = Math.min((now - last) / 1000, 0.1);
     last = now;
-    if (autoSpeed && wanted && loaded < wanted) applySpeed();
     if (scrub.pending != null) {
       player.seek(scrub.pending);
       scrub.pending = null;
+    }
+    // playing: keep the next few seconds loaded (the only loading that happens on its own)
+    if (started && player.playing() && !userPaused && !scrub.down && pendingSeek == null && !failed) {
+      const horizon = player.time() + LOOKAHEAD_S * (86400 / Math.max(spd, 1e-3));
+      // (counted from the playhead, not from what has loaded, or it would run ahead of itself)
+      const n = Math.max(countUpTo(horizon), countUpTo(player.time()) + MIN_AHEAD);
+      if (n > target) want(n);
     }
     const t0 = performance.now();
     try {
@@ -348,11 +496,12 @@ function tick() {
     frameMs = frameMs * 0.9 + (performance.now() - t0) * 0.1;
     drawLabels();
     drawScrub();
-    $('#play-date').textContent = fmtPlayhead(player.time());
+    showProgress();
+    $('#play-date').textContent = fmtPlayhead(pendingSeek ?? player.time());
     $('#play-stats').textContent =
-      `${deps.fmt.format(player.commit_count())} commits · ${deps.fmt.format(player.live_files())} files · ` +
-      `${deps.fmt.format(player.instance_count())} shapes · ${frameMs.toFixed(1)} ms/frame`;
-    if (player.at_end() && loaded >= wanted && player.playing() && !scrub.down) {
+      `${deps.fmt.format(fed)} of ${deps.fmt.format(plan.length)} commits loaded (${deps.fmt.format(fromCache)} from this device) · ` +
+      `${deps.fmt.format(player.live_files())} files · ${deps.fmt.format(player.instance_count())} shapes · ${frameMs.toFixed(1)} ms/frame`;
+    if (player.at_end() && fed >= plan.length && player.playing() && !scrub.down) {
       player.set_playing(false);
       syncToggle();
     }
@@ -404,10 +553,9 @@ function tsAt(x, w) {
   const f = Math.min(Math.max((x - SCRUB_PAD) / Math.max(w - 2 * SCRUB_PAD, 1), 0), 1);
   return t0 + f * (t1 - t0);
 }
-/** the playback can only go where its files have loaded */
-function clampLoaded(ts) {
-  if (!player || player.commit_count() === 0) return null;
-  return Math.min(Math.max(ts, player.start() - 1), player.end());
+/** the time of the last commit in the player (-Infinity: none yet) */
+function loadedEnd() {
+  return fed > 0 ? plan[fed - 1].ts : -Infinity;
 }
 /** the plan's commit nearest `ts` */
 function nearestCommit(ts) {
@@ -417,20 +565,39 @@ function nearestCommit(ts) {
   return plan[lo];
 }
 
-/** Seeks: at once (a click, a key), or (`coalesce`, while dragging) at the next frame, so a fast
- * drag replays the history once a frame rather than once a pointer event. */
-function seekTo(ts, coalesce = false) {
-  const t = clampLoaded(ts);
-  if (t == null) return;
-  if (coalesce) {
-    scrub.pending = t;
-    tick();
+/** Moves the playhead to `ts`, anywhere in the range.
+ * - Within the loaded history: at once, or (`coalesce`, while dragging) at the next frame, so a
+ *   fast drag replays the history once a frame rather than once a pointer event.
+ * - Past it: the history loads up to `ts` (cached commits cost nothing), then the playhead jumps
+ *   there and plays on if it was playing (`wasPlaying`). A drag only marks the spot; the load
+ *   starts when it is let go. */
+function seekTo(ts, coalesce = false, wasPlaying = null) {
+  if (!player || !plan.length) return;
+  ts = Math.min(Math.max(ts, plan[0].ts - 1), plan[plan.length - 1].ts);
+  const need = countUpTo(ts);
+  if (need <= fed) {
+    scrub.ghost = null;
+    if (pendingSeek != null) { pendingSeek = null; syncToggle(); }
+    // (an earlier far move stops loading; playing asks for its few seconds ahead again)
+    target = Math.max(fed, Math.min(target, nextAsk));
+    if (!started) return;
+    if (coalesce) { scrub.pending = ts; tick(); return; }
+    scrub.pending = null;
+    player.seek(ts);
+    drawScrub();
+    $('#play-date').textContent = fmtPlayhead(player.time());
     return;
   }
-  scrub.pending = null;
-  player.seek(t);
+  if (coalesce) { scrub.ghost = ts; drawScrub(); return; }
+  scrub.ghost = null;
+  if (pendingSeek == null) pendWasPlaying = wasPlaying ?? (player.playing() && !userPaused);
+  pendingSeek = ts;
+  player.set_playing(false);
+  target = Math.max(fed, Math.min(target, nextAsk));
+  want(need, true);
+  syncToggle();
   drawScrub();
-  $('#play-date').textContent = fmtPlayhead(player.time());
+  tick();
 }
 
 function initScrubber() {
@@ -440,9 +607,9 @@ function initScrubber() {
     if (!player || !plan.length) return;
     c.setPointerCapture(e.pointerId);
     scrub.down = true;
-    scrub.wasPlaying = player.playing();
+    scrub.wasPlaying = pendingSeek != null ? pendWasPlaying : player.playing() && !userPaused;
     player.set_playing(false);
-    seekTo(tsAt(xIn(e), c.clientWidth));
+    seekTo(tsAt(xIn(e), c.clientWidth), true);
     e.preventDefault();
   });
   c.addEventListener('pointermove', (e) => {
@@ -454,8 +621,16 @@ function initScrubber() {
   const release = () => {
     if (!scrub.down) return;
     scrub.down = false;
-    if (scrub.wasPlaying && player && !player.at_end()) player.set_playing(true);
+    if (scrub.ghost != null) {
+      // let go past the loaded history: load up to there
+      const g = scrub.ghost;
+      seekTo(g, false, scrub.wasPlaying);
+    } else if (scrub.wasPlaying && pendingSeek == null && !userPaused && player) {
+      if (scrub.pending != null) { player.seek(scrub.pending); scrub.pending = null; }
+      if (!(player.at_end() && fed >= plan.length)) player.set_playing(true);
+    }
     syncToggle();
+    showTip();
   };
   c.addEventListener('pointerup', release);
   c.addEventListener('pointercancel', release);
@@ -463,13 +638,14 @@ function initScrubber() {
   c.addEventListener('keydown', (e) => {
     if (!player || !plan.length) return;
     const span = planSpan();
-    const stepBy = (f) => seekTo((scrub.pending ?? player.time()) + f * span);
+    const stepBy = (f) => seekTo((scrub.pending ?? pendingSeek ?? player.time()) + f * span);
     switch (e.key) {
       case 'ArrowRight': stepBy(e.shiftKey ? 0.1 : 0.01); break;
       case 'ArrowLeft': stepBy(e.shiftKey ? -0.1 : -0.01); break;
-      case 'Home': seekTo(player.start() - 1); break;
-      case 'End': seekTo(player.end()); break;
-      case ' ': setUserPlaying(!player.playing()); break;
+      case 'Home': seekTo(plan[0].ts - 1); break;
+      // (End: the end of what has loaded; further is a click or a drag away)
+      case 'End': if (fed) seekTo(loadedEnd()); break;
+      case ' ': if (pendingSeek != null) cancelPending(); else setUserPlaying(!player.playing()); break;
       default: return;
     }
     e.preventDefault();
@@ -483,10 +659,11 @@ function showTip() {
   if (scrub.hoverX == null || !plan.length) { tip.hidden = true; return; }
   const ts = tsAt(scrub.hoverX, c.clientWidth);
   const near = nearestCommit(ts);
-  const loadedEnd = player && player.commit_count() ? player.end() : -Infinity;
+  const more = countUpTo(ts) - fed;
   tip.innerHTML = '<b></b> <span class="muted"></span><span class="msg"></span>';
-  tip.querySelector('b').textContent = fmtDateTime(scrub.down && player ? player.time() : ts);
-  tip.querySelector('.muted').textContent = near ? `· ${near.author}${near.ts > loadedEnd ? ' · not loaded yet' : ''}` : '';
+  tip.querySelector('b').textContent = fmtDateTime(scrub.down && scrub.ghost == null && player ? player.time() : ts);
+  const note = more > 0 ? ` · ${scrub.down ? 'let go' : 'click'} to load ${deps.fmt.format(more)} more commit${more === 1 ? '' : 's'} up to here` : '';
+  tip.querySelector('.muted').textContent = near ? `· ${near.author}${note}` : note;
   tip.querySelector('.msg').textContent = near ? near.msg : '';
   tip.hidden = false;
   const w = c.clientWidth, tw = tip.offsetWidth;
@@ -554,7 +731,7 @@ function drawScrub() {
   }
   const [t0, t1] = planRange();
   const top = 6, barsH = h - 18 - top - 4, base = top + barsH;
-  const loadedEnd = player && player.commit_count() ? player.end() : -Infinity;
+  const doneTo = loadedEnd();
 
   // commit density over the whole range: loaded bins bright, the rest dim
   const nb = Math.max(12, Math.floor((w - 2 * SCRUB_PAD) / 4));
@@ -567,17 +744,26 @@ function drawScrub() {
     if (!bins[i]) continue;
     const bh = Math.max(2, Math.sqrt(bins[i] / max) * barsH);
     const binEnd = t0 + ((i + 1) / nb) * (t1 - t0);
-    ctx.globalAlpha = binEnd <= loadedEnd + (t1 - t0) / nb ? 0.75 : 0.25;
-    ctx.fillStyle = binEnd <= loadedEnd + (t1 - t0) / nb ? accent : muted;
+    const isLoaded = binEnd <= doneTo + (t1 - t0) / nb;
+    ctx.globalAlpha = isLoaded ? 0.75 : 0.25;
+    ctx.fillStyle = isLoaded ? accent : muted;
     ctx.fillRect(SCRUB_PAD + i * bw, base - bh, Math.max(1, bw - 1), bh);
   }
   ctx.globalAlpha = 1;
   // the loaded part of the range, as a rail under the bars
   ctx.fillStyle = line;
   ctx.fillRect(SCRUB_PAD, base + 1, w - 2 * SCRUB_PAD, 3);
-  if (loadedEnd > -Infinity) {
+  if (doneTo > -Infinity) {
     ctx.fillStyle = accent;
-    ctx.fillRect(SCRUB_PAD, base + 1, Math.max(0, xOf(loadedEnd, w) - SCRUB_PAD), 3);
+    ctx.fillRect(SCRUB_PAD, base + 1, Math.max(0, xOf(doneTo, w) - SCRUB_PAD), 3);
+  }
+  // what is on its way: the rail from the loaded end to the target, faint
+  if (target > fed && target > 0) {
+    const from = doneTo > -Infinity ? xOf(doneTo, w) : SCRUB_PAD;
+    ctx.globalAlpha = 0.4;
+    ctx.fillStyle = accent;
+    ctx.fillRect(from, base + 1, Math.max(2, xOf(plan[target - 1].ts, w) - from), 3);
+    ctx.globalAlpha = 1;
   }
 
   // time ticks
@@ -601,10 +787,29 @@ function drawScrub() {
     ctx.fillRect(Math.round(scrub.hoverX), top, 1, barsH);
     ctx.globalAlpha = 1;
   }
+  // where the playhead is going (past the loaded history): a hollow marker
+  const ghost = scrub.ghost ?? pendingSeek;
+  if (ghost != null) {
+    const gx = Math.round(xOf(ghost, w)) + 0.5;
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(gx, top + 6);
+    ctx.lineTo(gx, base + 4);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.arc(gx, top + 1, 6, 0, Math.PI * 2);
+    ctx.fillStyle = grid;
+    ctx.fill();
+    ctx.stroke();
+  }
   // the playhead
-  if (player && player.commit_count()) {
+  if (player && started) {
     const now = player.time();
     const x = Math.round(xOf(now, w)) + 0.5;
+    ctx.globalAlpha = ghost != null ? 0.45 : 1;
     ctx.fillStyle = fg;
     ctx.fillRect(x - 1, top - 2, 2, barsH + 6);
     ctx.beginPath();
@@ -614,6 +819,7 @@ function drawScrub() {
     ctx.lineWidth = 2;
     ctx.strokeStyle = '#fff';
     ctx.stroke();
+    ctx.globalAlpha = 1;
     c.setAttribute('aria-valuemin', String(Math.round(t0)));
     c.setAttribute('aria-valuemax', String(Math.round(t1)));
     c.setAttribute('aria-valuenow', String(Math.round(now)));
