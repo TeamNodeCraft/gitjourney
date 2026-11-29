@@ -68,6 +68,7 @@
     #token-msg.err { color: var(--del); } #token-msg.ok { color: var(--add); }
 
     #status { text-align: center; color: var(--muted); font-size: 14px; min-height: 1.5em; margin: 4px 0 12px; }
+    #status .pl-graph { display: block; width: 120px; margin: 10px auto 4px; }
     #status.error { color: var(--del); }
 
     .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
@@ -509,7 +510,13 @@
       <div id="token-msg" class="small" role="status"></div>
     </form>
   </header>
-  <div id="status">Loading wasm…</div>
+  <div id="status" role="status"><svg class="pl-graph" viewBox="0 0 160 34" role="img" aria-label="Loading">
+    <path class="pl-line" d="M8 24 H152" /><path class="pl-branch" d="M44 24 C56 24 56 8 68 8 H104 C116 8 116 24 128 24" />
+    <circle class="pl-dot main" style="--i:0" cx="8" cy="24" r="4" /><circle class="pl-dot main" style="--i:1" cx="26" cy="24" r="4" />
+    <circle class="pl-dot main" style="--i:2" cx="44" cy="24" r="4" /><circle class="pl-dot side" style="--i:3" cx="68" cy="8" r="4" />
+    <circle class="pl-dot main" style="--i:3.5" cx="86" cy="24" r="4" /><circle class="pl-dot side" style="--i:4.5" cx="104" cy="8" r="4" />
+    <circle class="pl-dot main" style="--i:5.5" cx="128" cy="24" r="4" /><circle class="pl-dot main" style="--i:6.5" cx="152" cy="24" r="4" />
+  </svg></div>
 
   <section id="result" hidden>
     <div class="panel" id="play-panel">

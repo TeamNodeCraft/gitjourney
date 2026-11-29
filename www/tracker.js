@@ -34,6 +34,21 @@ function setStatus(text, error = false) {
   s.classList.toggle('error', error);
 }
 
+/** While loading: just the git-pipes throbber (the playback loader's), its words for screen readers only. */
+const THROBBER = `<svg class="pl-graph" viewBox="0 0 160 34" role="img">
+  <path class="pl-line" d="M8 24 H152" /><path class="pl-branch" d="M44 24 C56 24 56 8 68 8 H104 C116 8 116 24 128 24" />
+  <circle class="pl-dot main" style="--i:0" cx="8" cy="24" r="4" /><circle class="pl-dot main" style="--i:1" cx="26" cy="24" r="4" />
+  <circle class="pl-dot main" style="--i:2" cx="44" cy="24" r="4" /><circle class="pl-dot side" style="--i:3" cx="68" cy="8" r="4" />
+  <circle class="pl-dot main" style="--i:3.5" cx="86" cy="24" r="4" /><circle class="pl-dot side" style="--i:4.5" cx="104" cy="8" r="4" />
+  <circle class="pl-dot main" style="--i:5.5" cx="128" cy="24" r="4" /><circle class="pl-dot main" style="--i:6.5" cx="152" cy="24" r="4" />
+</svg>`;
+function setBusy(label) {
+  const s = $('#status');
+  s.classList.remove('error');
+  s.innerHTML = THROBBER;
+  s.firstElementChild.setAttribute('aria-label', label);
+}
+
 /** "owner/repo" from an address: owner/repo, github.com/owner/repo/..., https://…, git@github.com:owner/repo.git */
 export function parseRepo(input) {
   const s = input.trim().replace(/\/+$/, '').replace(/\.git$/i, '');
@@ -235,7 +250,7 @@ async function track(input) {
   $('#repo').value = repo;
   $('#repo2').value = repo;
   history.replaceState(null, '', `?repo=${encodeURIComponent(repo)}`);
-  setStatus(`Fetching ${repo}…`);
+  setBusy(`Fetching ${repo}`);
   const t0 = performance.now();
   try {
     const [info, stats, releases] = await Promise.all([
