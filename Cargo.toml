@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "web", "viz", "history"]
+members = ["core", "web", "viz"]
 # (relax, the dev JIT, is a submodule with its own workspace: scripts/relax.sh builds it)
 exclude = ["vendor"]
 

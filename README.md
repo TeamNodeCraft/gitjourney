@@ -34,19 +34,15 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
 - **Leaderboard** by week, month or all time; click an author for their detail, or list a
   period's commits. **Export** it as a plain-text activity report (issues, triage, merges and
   commits, with top 10s), CSV, an image, or a retro arcade card.
-- **Lines of code by language** (Rust, C, C++, headers, JS, Python, …) on the overview: counted
-  in the latest commit by the history helper (non-blank lines), or, without it, estimated from
-  GitHub's bytes per language (marked ≈). The timeline adds a **lines-of-code band**: the running
+- **Lines of code by language** (Rust, C, C++, headers, JS, Python, …) on the overview,
+  estimated from GitHub's bytes per language (marked ≈). The timeline adds a **lines-of-code band**: the running
   total of lines added minus removed, week by week (from GitHub's stats, so its top authors).
-- **Lines added and removed per commit**, on request, two ways (GitHub's own stats give lines by
-  week for its top authors only, and none at all for repositories with 10,000+ commits):
-  - **Count with GitHub (GraphQL):** each commit's additions/deletions, 100 commits a request,
-    several date ranges at once. Fast; needs the visitor's token (about 1 request per 100 commits).
-  - **Load repo locally (full clone):** no tokens. The history helper downloads the whole
-    repository, runs `git log --numstat`, keeps only the counts and deletes the download
-    (makepad/relax: 560 MB downloaded, 15 s counting, 382 KB kept).
-  The counts fill the churn bars and the lines-of-code band for all authors, and show in the
-  playback strip's tooltips. They are kept (in the browser, or by the helper) for next time.
+- **Lines added and removed per commit**, on request (GitHub's own stats give lines by week for
+  its top authors only, and none at all for repositories with 10,000+ commits): **Count with
+  GitHub (GraphQL)** asks for each commit's additions/deletions, 100 commits a request, several
+  date ranges at once. Fast; needs the visitor's token (about 1 request per 100 commits). The
+  counts fill the churn bars and the lines-of-code band for all authors, and show in the
+  playback strip's tooltips. They are kept in the browser for next time.
 - **Last 12 months by day** (streaks) and **when commits happen** (weekday × hour).
 
 ## Where the data comes from
@@ -56,43 +52,20 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   address field) for 5,000. The token is checked with `/rate_limit`, sent only to
   api.github.com, and kept in the tab (or the device, if they tick Remember). Never put a token
   in the site itself: it is public. The page's Content-Security-Policy allows connections only to
-  api.github.com and the local history helper.
+  api.github.com.
 - **The playback's history.** A browser can't clone from github.com (its git endpoint sends no
   CORS header, and codeload's archives allow only GitHub's own origin), but the API's compare
   can answer as `git format-patch`: every commit in the range with the files it touched. So:
-  - **With the history helper** (`history/`, below) running, the page gets the whole history from
-    git in one response and uses no API requests for it. makepad/relax (6,598 commits): 5.6 s the
-    first time (a history-only clone, 7.6 MB), then 175 ms; 1.8 s to the first frame.
-  - **Without it**, the page loads in chunks through the API, oldest first, a little ahead of the
-    playhead: one listing page marks the end of the next 200–300 commits, and one compare (as a
-    patch) gives all their files; the page reads the file headers and skips the code. About 2
-    requests per chunk instead of 1 per commit: makepad/relax's 6,607 commits in ~70 requests
-    rather than ~6,700, the same picture as local git at the end. The cost is download size (the
-    patch carries the code: ~4.7 MB per 300 of relax's commits, uncompressed) and a few seconds
-    per chunk. A compare GitHub can't make in time (422) is asked again with fewer pages; the
-    oldest commit, and any a chunk doesn't cover, are asked one by one; merges have no files of
-    their own, as in git log. Each commit's files are kept in IndexedDB (live mode and any
-    one-by-one asks use them), but a new visit asks for the patches again: their boundaries move
-    as commits arrive.
-
-## The history helper
-
-A small server (standard library only) that keeps a history-only clone (`--filter=blob:none`:
-commits and trees, no file contents) per repository and answers
-`GET http://127.0.0.1:8787/history?repo=owner/name` with `git log --name-status` for the
-default branch, and `GET /loc?repo=owner/name` with lines of code by language in the latest
-commit (counted from a depth-1 snapshot clone, cached per commit; `core/src/loc.rs`). It listens
-on 127.0.0.1 only and clones public repositories only. Clones live in
-`~/.cache/gitjourney-history` (`HISTORY_CACHE` to change it).
-
-```sh
-scripts/relax.sh run gitjourney-history     # under relax
-cargo run --release -p gitjourney-history   # or plain cargo
-```
-
-The page finds it by itself, served locally or from GitHub Pages. (From the https Pages site,
-Chrome and Firefox let the page call `http://127.0.0.1`; Safari may block it as mixed content,
-and the page then falls back to the API.)
+  The page loads it in chunks, oldest first, a little ahead of the playhead: one listing page
+  marks the end of the next 200–300 commits, and one compare (as a patch) gives all their files;
+  the page reads the file headers and skips the code. About 2 requests per chunk instead of 1 per
+  commit: makepad/relax's 6,607 commits in ~70 requests rather than ~6,700, the same picture as
+  git's own history at the end. The cost is download size (the patch carries the code: ~4.7 MB
+  per 300 of relax's commits, uncompressed) and a few seconds per chunk. A compare GitHub can't
+  make in time (422) is asked again with fewer pages; the oldest commit, and any a chunk doesn't
+  cover, are asked one by one; merges have no files of their own, as in git log. Each commit's
+  files are kept in IndexedDB (live mode and any one-by-one asks use them), but a new visit asks
+  for the patches again: their boundaries move as commits arrive.
 
 ## Layout
 
@@ -100,7 +73,6 @@ and the page then falls back to the API.)
 core/     the processing and the playback simulation: plain Rust, no dependencies
 web/      the tracker's wasm: extern "C" exports over core (no wasm-bindgen)
 viz/      the playback's renderer: wgpu + wasm-bindgen over core::journeyview
-history/  the history helper (native)
 www/      the site: index.html, tracker.js, playback.js, brand/ (the wordmark, light and dark)
 brand-source/   the traced wordmark; scripts/wordmark.py cleans its Journey into www/brand/ and
                 sets git in Baloo 2 ExtraBold (OFL; pass the font with --font)
@@ -130,7 +102,6 @@ first time `scripts/relax.sh` runs:
 ```sh
 scripts/relax.sh run gitjourney-core          # the harness (core/src/main.rs): timeline + playback timings
 scripts/relax.sh test --live gitjourney-core  # tests re-run on save
-scripts/relax.sh run gitjourney-history       # the history helper
 ```
 
 `PASSES=100` keeps the harness running, so you can edit `core/src/*.rs` while it runs. The site

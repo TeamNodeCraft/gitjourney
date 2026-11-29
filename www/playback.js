@@ -15,11 +15,6 @@
 // stats, so the whole range shows without listing it.
 
 const $ = (s) => document.querySelector(s);
-/** The history helper (history/: `cargo run -p gitjourney-history`): when it runs, the whole history
- * comes from git in one response and the playback uses no API requests at all. */
-const HELPERS = ['http://127.0.0.1:8787'];
-let helper = null; // the helper's base URL, when one answered
-let source = 'api'; // where this playback's history came from: 'api' or 'local'
 /** requests in flight at once: at GitHub's ~350 ms a commit, 16 load ~45 commits a second (6
  * managed ~17, under what playback needs). GitHub allows far more concurrent requests. */
 const CONCURRENCY = 16;
@@ -140,62 +135,9 @@ export function resetPlayback(newRepo) {
   $('#play-load').disabled = false;
   $('#play-msg').textContent = '';
   showCost();
-  findHelper();
-}
-
-/** The history helper's base URL, or null: the tracker asks it for lines of code too. */
-export async function historyHelper() {
-  return helper ?? (await findHelper());
-}
-
-/** Looks for the history helper (a quick local request); remembers the one that answers. */
-async function findHelper() {
-  for (const base of HELPERS) {
-    try {
-      const r = await fetch(base + '/health', { signal: AbortSignal.timeout(500), cache: 'no-store' });
-      if (r.ok && (await r.text()).startsWith('gitjourney-history')) { helper = base; if (deps) showCost(); return base; }
-    } catch {}
-  }
-  helper = null;
-  if (deps) showCost();
-  return null;
-}
-
-/** git log --name-status, as the helper gives it → commits, oldest first. */
-function parseHistory(text) {
-  const commits = [];
-  let cur = null;
-  for (const line of text.split('\n')) {
-    if (line.startsWith('C\t')) {
-      const [, sha, at, author, ...msg] = line.split('\t');
-      cur = { sha, ts: +at, author, msg: msg.join('\t'), paths: [], actions: [] };
-      if (!Number.isNaN(cur.ts)) commits.push(cur);
-    } else if (cur && line.length > 2 && line[1] === '\t') {
-      const st = line[0];
-      cur.paths.push(line.slice(2));
-      cur.actions.push(st === 'A' ? 0 : st === 'D' ? 2 : 1);
-    }
-  }
-  return commits.sort((a, b) => a.ts - b.ts);
-}
-
-/** The whole history from the helper: every commit listed and in hand, nothing left to ask. */
-function useLocalHistory(commits) {
-  let k = -Infinity;
-  plan = commits.map((c) => { k = Math.max(k, c.ts); return { sha: c.sha, ts: c.ts, k, author: c.author, msg: c.msg }; });
-  got = commits.map((c) => ({ ts: c.ts, author: c.author, paths: c.paths.join('\n'), actions: c.actions }));
-  nextAsk = plan.length;
-  listing.total = plan.length;
-  listing.nextPage = 0;
-  range = { t0: plan[0].ts, t1: Math.max(plan[plan.length - 1].ts, plan[0].ts + 60) };
-  source = 'local';
 }
 
 function showCost() {
-  if (helper) {
-    $('#play-cost').textContent = 'History helper found: the whole history loads in one go from git, with no API requests.';
-    return;
-  }
   const rate = deps.getRate();
   let text = 'Starts with 3 requests. Then about 2 requests load each 200–300 commits with their files (GitHub’s compare: a few MB each), a little ahead of the playhead';
   if (rate) text += `. You have ${deps.fmt.format(rate.rem)} left this hour`;
@@ -332,7 +274,7 @@ function entryOf(c) {
   return {
     sha: c.sha,
     ts: Date.parse(c.commit?.author?.date ?? c.commit?.committer?.date ?? '') / 1000,
-    // (git's author name, as the patches and local git give it: one name per person throughout)
+    // (git's author name, as the patches give it: one name per person throughout)
     author: c.commit?.author?.name ?? c.author?.login ?? 'unknown',
     merge: (c.parents?.length ?? 1) > 1,
     msg: (c.commit?.message ?? '').split('\n')[0],
@@ -388,7 +330,7 @@ async function listNextPage() {
 
 // ------------------------------------------------------------ the patch loader
 //
-// Without the helper, the files come from GitHub's compare in `format-patch` form: one request
+// The files come from GitHub's compare in `format-patch` form: one request
 // gives ~300 commits, each with the files it touched (the page reads the file headers and skips
 // the code). Its chunks go oldest first: the listing's oldest page (the whole range, as before),
 // then, `span` pages at a time, the newest commit of the page that far up is the next chunk's end.
@@ -760,36 +702,6 @@ async function load() {
   msg.textContent = '';
   player.reset();
   resize();
-  source = 'api';
-  // the history helper, when it runs: everything from git, no API requests
-  if (helper || (await findHelper())) {
-    showLoading('Getting the history from git (the local helper)…');
-    try {
-      const r = await fetch(`${helper}/history?repo=${encodeURIComponent(repo)}`, { cache: 'no-store' });
-      if (my !== gen) return;
-      if (r.status === 404) { stopWith(new Error('Repository not found (or private).')); return; }
-      if (!r.ok) throw new Error(`the helper answered ${r.status}: ${(await r.text()).slice(0, 200)}`);
-      const commits = parseHistory(await r.text());
-      if (my !== gen) return;
-      if (!commits.length) { stopWith(new Error('This repository has no commits.')); return; }
-      useLocalHistory(commits);
-    } catch (e) {
-      if (my !== gen) return;
-      // (the helper went away or failed: the API, as without it)
-      helper = null;
-      msg.textContent = `The history helper failed (${e?.message ?? e}); using the GitHub API instead.`;
-      source = 'api';
-    }
-  }
-  if (source === 'local') {
-    applySpeed();
-    showDate(range.t0);
-    $('#play-backend').textContent = `Drawn with wgpu on ${player.backend()} · history from local git`;
-    drawScrub();
-    tick();
-    flush();
-    return;
-  }
   showLoading('Finding the start of the history…');
 
   // the newest page (with how many pages there are), then the oldest: the whole range
@@ -1143,7 +1055,7 @@ function tick() {
     const at = playheadTs();
     showDate(at);
     const stats =
-      `${deps.fmt.format(fed)} of ${deps.fmt.format(listing.total)} commits loaded (${source === 'local' ? 'from local git, no API requests' : `${deps.fmt.format(fromCache)} from this device`}) · ` +
+      `${deps.fmt.format(fed)} of ${deps.fmt.format(listing.total)} commits loaded (${deps.fmt.format(fromCache)} from this device) · ` +
       `${deps.fmt.format(player.live_files())} files · ${deps.fmt.format(player.instance_count())} shapes · ${frameMs.toFixed(1)} ms/frame`;
     if ($('#play-stats').textContent !== stats) $('#play-stats').textContent = stats;
     if (player.at_end() && fed >= listing.total && listing.nextPage < 1 && player.playing() && !scrub.down) {
@@ -1574,19 +1486,17 @@ function initView3d() {
 // ------------------------------------------------------------ live
 
 // Live: jump to the latest commit, then the clock follows real time and new commits are asked for
-// every so often (the helper: every 30 s, no API requests; else the API: every 2 min, 1 request
-// plus 1 per new commit). They play in as they arrive. Play, the timeline or the button leave it.
-const LIVE_POLL_MS = { local: 30_000, api: 120_000 };
+// every 2 min (1 request, plus 1 per new commit). They play in as they arrive. Play, the timeline or the button leave it.
+const LIVE_POLL_MS = 120_000;
 let live = false, liveTimer = 0, liveBusy = false, liveJumping = false, knownShas = null;
 // (turned off at the end by hand: it stays off until the playhead leaves the end and comes back)
 let liveOptOut = false;
 
 const LIVE_HELP = 'Live: follow the repository in real time, new commits as they come in';
-const LIVE_NEEDS = 'Live needs the whole history at hand. Run the history helper: it clones the repository locally ' +
-  'and checks for new commits with no API requests. Without it, play or move to the end first so the history loads through the API.';
-/** Live works with the helper's history, or with the API's once it's loaded to the end. */
+const LIVE_NEEDS = 'Live needs the whole history at hand: play or move to the end first so it loads.';
+/** Live works once the history is loaded to the end. */
 function liveReady() {
-  return !!(player && started && range) && (source === 'local' || (fed >= listing.total && listing.nextPage < 1));
+  return !!(player && started && range) && fed >= listing.total && listing.nextPage < 1;
 }
 /** The button greyed out, with the reason on hover, while live can't run. */
 function syncLiveButton() {
@@ -1613,7 +1523,7 @@ function setLive(on) {
     liveJumping = false;
     live = true;
     pollLive();
-    liveTimer = setInterval(pollLive, source === 'local' ? LIVE_POLL_MS.local : LIVE_POLL_MS.api);
+    liveTimer = setInterval(pollLive, LIVE_POLL_MS);
   } else {
     live = false;
     clearInterval(liveTimer);
@@ -1632,10 +1542,7 @@ async function pollLive() {
   try {
     const last = plan[plan.length - 1];
     let fresh = [];
-    if (source === 'local' && helper) {
-      const r = await fetch(`${helper}/history?repo=${encodeURIComponent(repo)}&after=${last.sha}`, { cache: 'no-store' });
-      if (r.ok) fresh = parseHistory(await r.text()).map((c) => ({ ...c, paths: c.paths.join('\n') }));
-    } else {
+    {
       const rate = deps.getRate();
       if (rate && rate.rem < 15) return;
       const since = new Date((last.ts + 1) * 1000).toISOString();
@@ -2106,8 +2013,8 @@ function ticksFor(t0, t1, width) {
   return out;
 }
 
-/** Commits per bin over [t0, t1]. Best: the commits themselves, when every one is known (the
- * helper, or a finished listing). Else the tracker's counts, spread over the time they cover: by
+/** Commits per bin over [t0, t1]. Best: the commits themselves, when every one is known (a
+ * finished listing). Else the tracker's counts, spread over the time they cover: by
  * day where its daily data reaches (the last 12 months), by week before that. */
 function densityBins(t0, t1, nb) {
   const bins = new Float64Array(nb);

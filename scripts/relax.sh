@@ -5,7 +5,6 @@
 #
 #   scripts/relax.sh run gitjourney-core          the processing harness; edits patch in live
 #   scripts/relax.sh test --live gitjourney-core  tests re-run on save
-#   scripts/relax.sh run gitjourney-history       the history helper (the playback's local git)
 #
 # A gitjourney-* package is run from its own folder, as relax wants.
 set -eu

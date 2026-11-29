@@ -19,7 +19,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="description" content="A GitHub project's story: its timeline, leaderboard and a GPU-drawn history playback, processed in your browser.">
   <!-- the page talks to api.github.com only (a token goes nowhere else), loads avatars from GitHub, and runs its own wasm -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com http://127.0.0.1:8787; img-src 'self' data: https://avatars.githubusercontent.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com; img-src 'self' data: https://avatars.githubusercontent.com; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="referrer" content="no-referrer">
   <style>
     :root {
@@ -676,10 +676,6 @@
             <button type="button" id="lines-gql" title="Lines added and removed per commit, from GitHub (needs a token, about 1 request per 100 commits)">Count with GitHub (GraphQL)</button>
             <span class="muted small" id="lines-gql-note"></span>
           </div>
-          <div class="lines-opt">
-            <button type="button" id="lines-local" title="The history helper downloads the repository, counts its lines and deletes the download (no tokens)">Load repo locally (full clone)</button>
-            <span class="muted small" id="lines-local-note"></span>
-          </div>
         </div>
         <div class="lines-progress" id="lines-progress" hidden>
           <div class="lines-bar"><span id="lines-bar"></span></div><span id="lines-status" class="small"></span>
@@ -758,9 +754,9 @@
 
   <div class="foot-spacer" aria-hidden="true"></div>
   <footer>
-    <p class="foot-lead">gitJourney · data from the public GitHub API (or your local git, with the history helper), processed in this tab: Rust compiled to WebAssembly, the playback drawn with wgpu.</p>
+    <p class="foot-lead">gitJourney · data from the public GitHub API, processed in this tab: Rust compiled to WebAssembly, the playback drawn with wgpu.</p>
     <div class="foot-cols">
-      <p><b>Your data stays with you.</b> Everything runs in your browser: there is no gitJourney server, no account, no tracking, and nothing is uploaded. The only requests go to GitHub’s API (and, if you run it, the history helper on your own computer). A token, if you add one, stays in this browser and is sent only to GitHub.</p>
+      <p><b>Your data stays with you.</b> Everything runs in your browser: there is no gitJourney server, no account, no tracking, and nothing is uploaded. The only requests go to GitHub’s API. A token, if you add one, stays in this browser and is sent only to GitHub.</p>
       <p><b>What you export is yours.</b> Text, CSV and images made here are free to use, share and publish however you like. Avatars and names in them belong to the people they show.</p>
       <p><b>The projects belong to their owners.</b> Repositories shown here are their owners’ work, under their own licences; gitJourney only reads public data about them. gitJourney is not affiliated with GitHub or with the projects it shows.</p>
     </div>

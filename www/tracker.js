@@ -1,7 +1,7 @@
 // GitHub tracker: fetches a public repo's stats from the GitHub API, builds its timeline in wasm
 // (gitjourney_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
 
-import { initPlayback, resetPlayback, playbackTokenChanged, historyHelper } from './playback.js';
+import { initPlayback, resetPlayback, playbackTokenChanged } from './playback.js';
 import { exportReport, exportCsv, exportImage, exportArcade, shapeOf } from './board-export.js';
 
 const $ = (s) => document.querySelector(s);
@@ -886,16 +886,6 @@ const EXTRAS = {
     path: (repo) => `/repos/${repo}/languages`, stats: false,
     process: (d) => (d && typeof d === 'object' && Object.keys(d).length ? d : null), render: () => renderLanguages(),
   },
-  // lines of code counted by the history helper, when it runs (no API request)
-  loc: {
-    fetch: async (repo) => {
-      const base = await historyHelper();
-      if (!base) return null;
-      const r = await fetch(`${base}/loc?repo=${encodeURIComponent(repo)}`, { cache: 'no-store' });
-      return r.ok ? r.json() : null;
-    },
-    process: (d) => (d && Array.isArray(d.languages) && d.languages.length ? d : null), render: () => renderLanguages(),
-  },
 };
 
 async function fetchExtra(m, name) {
@@ -949,18 +939,15 @@ const BYTES_PER_LINE = {
   GLSL: 30, HLSL: 30, Metal: 30, Assembly: 22, Zig: 30, Haskell: 30, Scala: 32, Dart: 32,
 };
 
-/** Lines of code by language: counted by the history helper, or estimated from GitHub's bytes. */
+/** Lines of code by language, estimated from GitHub's byte counts. */
 function renderLanguages() {
   const box = $('#r-langs');
   let rows = [], note = '';
-  if (model.loc) {
-    rows = model.loc.languages.map((l) => ({ name: l.language, lines: l.lines - l.blank, files: l.files }));
-    note = `lines of code, counted by the history helper (non-blank lines) at ${model.loc.commit.slice(0, 7)}`;
-  } else if (model.languages) {
+  if (model.languages) {
     rows = Object.entries(model.languages)
       .filter(([, b]) => b > 0)
       .map(([name, bytes]) => ({ name, lines: Math.round(bytes / (BYTES_PER_LINE[name] ?? 32)), est: true }));
-    note = 'lines of code, estimated from GitHub’s byte counts. Run the history helper for exact counts.';
+    note = 'lines of code, estimated from GitHub’s byte counts.';
   }
   rows = rows.filter((r) => r.lines > 0).sort((a, b) => b.lines - a.lines);
   box.hidden = !rows.length;
@@ -969,7 +956,7 @@ function renderLanguages() {
   const shown = rows.slice(0, 8);
   const rest = rows.slice(8).reduce((s, r) => s + r.lines, 0);
   if (rest) shown.push({ name: 'Other', lines: rest });
-  $('#code-total').textContent = `${model.loc ? '' : '≈ '}${fmt.format(total)}`;
+  $('#code-total').textContent = `≈ ${fmt.format(total)}`;
   $('#code-note').textContent = note;
   const bar = $('#lang-bar'), legend = $('#lang-legend');
   bar.innerHTML = legend.innerHTML = '';
@@ -979,14 +966,14 @@ function renderLanguages() {
     const seg = document.createElement('span');
     seg.style.width = pct + '%';
     seg.style.background = color;
-    seg.title = `${r.name}: ${model.loc ? '' : '≈ '}${fmt.format(r.lines)} lines${r.files ? ` in ${fmt.format(r.files)} files` : ''} (${pct.toFixed(1)}%)`;
+    seg.title = `${r.name}: ≈ ${fmt.format(r.lines)} lines${r.files ? ` in ${fmt.format(r.files)} files` : ''} (${pct.toFixed(1)}%)`;
     bar.append(seg);
     const l = document.createElement('span');
     l.innerHTML = '<i></i><b></b> <span></span>';
     l.querySelector('i').style.background = color;
     l.querySelector('b').textContent = r.name;
     l.querySelector('b').style.fontWeight = '500';
-    l.querySelector('span').textContent = `${model.loc ? '' : '≈ '}${compact.format(r.lines)} · ${pct < 0.1 ? '<0.1' : pct.toFixed(1)}%`;
+    l.querySelector('span').textContent = `≈ ${compact.format(r.lines)} · ${pct < 0.1 ? '<0.1' : pct.toFixed(1)}%`;
     l.title = seg.title;
     legend.append(l);
   });
@@ -1000,16 +987,13 @@ function setBoard(change) {
 
 // ------------------------------------------------------------ line counts per commit
 
-// Lines added and removed per commit, two ways, the visitor's choice:
+// Lines added and removed per commit:
 // - GitHub GraphQL: each commit's additions/deletions, 100 commits a request, several date ranges
 //   at once. Fast, nothing downloaded but the numbers; needs the visitor's token.
-// - A local full clone, by the history helper: no API requests; it downloads the whole repository,
-//   runs git log --numstat, keeps only the numbers and deletes the download.
 // Either way the counts fill the churn bars and the lines-of-code band (all authors, any repository
 // size: GitHub's own stats stop at 10,000 commits) and the playback strip's tooltips.
 
 let linesJob = null; // the count running: { kind, abort }
-let helperUp = false;
 
 const linesDbOpen = (() => {
   let p = null;
@@ -1033,18 +1017,6 @@ async function linesCache(repo, value) {
       q.onerror = () => resolve(undefined);
     } catch { resolve(undefined); }
   });
-}
-
-/** The helper's saved counts: "#gitjourney-lines 1 <head> <at>", then sha, time, added, removed, files. */
-function parseLocalLines(text) {
-  const lines = text.split('\n');
-  const head = lines[0].split(' ');
-  const commits = [];
-  for (const l of lines.slice(1)) {
-    const [sha, ts, a, d] = l.split('\t');
-    if (sha && ts) commits.push({ sha, ts: +ts, a: +a || 0, d: +d || 0 });
-  }
-  return { head: head[2] ?? '', at: +(head[3] ?? 0), commits };
 }
 
 /** Puts counts into the chart: weekly added/removed and the running lines of code, all authors. */
@@ -1073,60 +1045,35 @@ function applyLines(m, result, source) {
   draw();
 }
 
-/** A saved count, from this browser (GraphQL) or the helper (local), whichever is newer. */
+/** A saved count, from this browser (GraphQL). */
 async function restoreLines(m) {
-  const repo = m.repo;
-  const [cached, local] = await Promise.all([
-    linesCache(repo),
-    (async () => {
-      const base = await historyHelper();
-      helperUp = !!base;
-      if (m === model) renderLinesBox();
-      if (!base) return null;
-      try {
-        // (a count already running in the helper: show its progress here)
-        const st = await (await fetch(`${base}/lines/status?repo=${encodeURIComponent(repo)}`, { cache: 'no-store' })).json();
-        if ((st.state === 'cloning' || st.state === 'counting') && m === model && !linesJob) countLocally(false);
-        const r = await fetch(`${base}/lines?repo=${encodeURIComponent(repo)}`, { cache: 'no-store' });
-        return r.ok ? parseLocalLines(await r.text()) : null;
-      } catch { return null; }
-    })(),
-  ]);
+  const cached = await linesCache(m.repo);
   if (m !== model || m.lines) return;
-  const best = [cached && { ...cached, kind: 'graphql' }, local && { ...local, kind: 'local' }].filter(Boolean).sort((a, b) => b.at - a.at)[0];
-  if (best) applyLines(m, best, best.kind);
+  if (cached) applyLines(m, { ...cached, kind: 'graphql' }, 'graphql');
 }
-
 function renderLinesBox() {
   const box = $('#lines-box');
   if (!model) { box.hidden = true; return; }
   box.hidden = false;
   const running = !!linesJob;
   const est = Math.max(1, Math.ceil(model.tl.total / 100));
-  const sizeKb = model.info?.size ?? 0;
-  const size = sizeKb > 1024 ? `about ${fmt.format(Math.round(sizeKb / 1024))} MB` : sizeKb ? `about ${fmt.format(sizeKb)} KB` : 'the whole repository';
   const l = model.lines;
   $('#lines-state').textContent = l
-    ? `· ${l.source === 'graphql' ? 'counted with GitHub GraphQL' : 'counted locally'}${l.at ? ` on ${new Date(l.at * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : ''}, ${fmt.format(l.commits.length)} commits`
+    ? `· counted with GitHub GraphQL${l.at ? ` on ${new Date(l.at * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : ''}, ${fmt.format(l.commits.length)} commits`
     : model.authorChurn ? '· GitHub’s stats give these by week for its top authors; count every commit for all of them' : '· GitHub gives none for this repository (10,000+ commits)';
-  const g = $('#lines-gql'), lo = $('#lines-local');
+  const g = $('#lines-gql');
   g.textContent = `${l ? 'Recount' : 'Count'} with GitHub (GraphQL)`;
-  lo.textContent = `${l ? 'Recount: load' : 'Load'} repo locally (full clone)`;
   g.disabled = running || !token;
-  lo.disabled = running || !helperUp;
   $('#lines-gql-note').textContent = token
     ? `Fast: GitHub sends only the numbers, 100 commits a request (about ${fmt.format(est)} requests of your token’s 5,000 an hour).`
     : 'Needs your GitHub token (add one above). About 1 request per 100 commits.';
-  $('#lines-local-note').textContent = helperUp
-    ? `No tokens. Local only: the history helper downloads ${size} to this computer, counts, keeps just the numbers and deletes the download.`
-    : 'No tokens, but needs the history helper running on this computer (see the README): it downloads the whole repository, counts, and deletes it.';
 }
 
 /** The progress bar, in the column of the way of counting that runs (under its button). */
 function linesProgress(frac, text, kind = linesJob?.kind) {
   const p = $('#lines-progress');
   if (kind) {
-    const opt = $(kind === 'graphql' ? '#lines-gql' : '#lines-local').parentElement;
+    const opt = $('#lines-gql').parentElement;
     if (p.parentElement !== opt) opt.insertBefore(p, opt.querySelector('.muted'));
   }
   p.hidden = frac == null;
@@ -1210,46 +1157,6 @@ async function countWithGraphql() {
     linesJob = null;
     if (m === model) {
       linesProgress(1, ctl.signal.aborted ? 'Cancelled.' : `Stopped: ${e.message || e}`);
-      renderLinesBox();
-    }
-  }
-}
-
-/** A local count: started here, or (`start` false) one the helper is already running, whose
- * progress the page picks up when it opens. */
-async function countLocally(start = true) {
-  const m = model;
-  const base = await historyHelper();
-  if (!base) { helperUp = false; renderLinesBox(); return; }
-  let stop = false;
-  linesJob = { kind: 'local', abort: () => { stop = true; } };
-  renderLinesBox();
-  const q = `repo=${encodeURIComponent(m.repo)}`;
-  linesProgress(0, start ? 'Starting the full clone…' : 'Counting already under way…');
-  try {
-    if (start) await fetch(`${base}/lines/start?${q}`, { cache: 'no-store' });
-    for (;;) {
-      await sleep(1000);
-      if (stop || m !== model) throw new Error('cancelled');
-      const st = await (await fetch(`${base}/lines/status?${q}`, { cache: 'no-store' })).json();
-      if (st.state === 'error') throw new Error(st.detail || 'the helper failed');
-      if (st.state === 'done') break;
-      // (downloading is most of the time; counting the rest)
-      const frac = st.state === 'counting' ? 0.85 + 0.15 * (st.percent / 100) : 0.85 * (st.percent / 100);
-      // (the helper says what it is doing: "downloading: 32 MiB | 2 MiB/s", "counting lines: …")
-      const detail = String(st.detail || st.state);
-      linesProgress(frac, detail.charAt(0).toUpperCase() + detail.slice(1));
-    }
-    const r = await fetch(`${base}/lines?${q}`, { cache: 'no-store' });
-    if (!r.ok) throw new Error('the helper has no counts');
-    linesJob = null;
-    linesProgress(null);
-    applyLines(m, parseLocalLines(await r.text()), 'local');
-    showTiming();
-  } catch (e) {
-    linesJob = null;
-    if (m === model) {
-      linesProgress(1, stop ? 'Stopped watching: the helper finishes the count by itself and the result shows next time.' : `Stopped: ${e.message || e}`);
       renderLinesBox();
     }
   }
@@ -1604,7 +1511,7 @@ function showTiming() {
   if (t.detail != null) parts.splice(3, 0, `days + hours <b>${f(t.detail)}</b>`);
   if (rate) parts.push(`API ${rate.rem}/${rate.limit} left this hour`);
   let note = '';
-  if (model.lines) note = `<br>Lines added and removed: ${model.lines.source === 'graphql' ? 'counted with GitHub GraphQL' : 'counted locally from a full clone'}, ${fmt.format(model.lines.commits.length)} commits (all authors).`;
+  if (model.lines) note = `<br>Lines added and removed: counted with GitHub GraphQL, ${fmt.format(model.lines.commits.length)} commits (all authors).`;
   else if (!model.hasChurn && model.tl.total > 0) note = '<br>No line counts: GitHub omits them for repositories with 10,000 or more commits. Count them below.';
   $('#timing').innerHTML = parts.join(' · ') + note;
 }
@@ -1778,7 +1685,6 @@ $('#prev').addEventListener('click', () => stepPeriod(-1));
 $('#next').addEventListener('click', () => stepPeriod(1));
 $('#load-commits').addEventListener('click', () => loadCommits(null));
 $('#lines-gql').addEventListener('click', () => { if (!linesJob && model) countWithGraphql(); });
-$('#lines-local').addEventListener('click', () => { if (!linesJob && model) countLocally(); });
 $('#lines-cancel').addEventListener('click', () => linesJob?.abort());
 $('#token-toggle').addEventListener('click', () => {
   const panel = $('#token-panel');

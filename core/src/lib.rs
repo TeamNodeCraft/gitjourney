@@ -4,5 +4,4 @@
 
 pub mod activity;
 pub mod journeyview;
-pub mod loc;
 pub mod timeline;
