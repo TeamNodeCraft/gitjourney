@@ -356,13 +356,23 @@ let budget = Infinity, spent = 0, skipped = 0, overBudget = null;
 
 /** A request to GitHub for the playback, counted against the load's budget. */
 async function api(path, opts) {
-  if (overBudget) throw overBudget;
-  if (spent >= budget) {
-    overBudget = new Error(`Stopped after ${deps.fmt.format(spent)} requests: more than this history should need, so something is wrong. Nothing more will be asked for this load.`);
-    throw overBudget;
+  for (let attempt = 0; ; attempt++) {
+    if (overBudget) throw overBudget;
+    if (spent >= budget) {
+      overBudget = new Error(`Stopped after ${deps.fmt.format(spent)} requests: more than this history should need, so something is wrong. Nothing more will be asked for this load.`);
+      throw overBudget;
+    }
+    spent++;
+    try {
+      return await deps.gh(path, opts);
+    } catch (e) {
+      // (GitHub failing for a moment (5xx), or the network: asked again twice, after 1 s and 3 s;
+      // not a patch, where a 5xx means it's too much to make, and the part splits)
+      const passing = e.status >= 500 || e instanceof TypeError;
+      if (!passing || opts?.accept === PATCH || attempt >= 2) throw e;
+      await new Promise((r) => setTimeout(r, attempt ? 3000 : 1000));
+    }
   }
-  spent++;
-  return deps.gh(path, opts);
 }
 const CONCURRENT = 4; // chunks downloading at once
 // the chunks, in the order the map finds them (newest first): { older, newer } or { root } (the
@@ -710,7 +720,10 @@ function fill() {
       () => { if (my === gen) c.state = 'done'; },
       (e) => {
         if (my !== gen) return;
-        if (e.skip) {
+        // (only running out of requests stops the load: the hour's, or this load's budget; any
+        // other failure leaves this part out, with a note, and the rest carries on)
+        const stop = e === overBudget || /rate limit|refused|token|limit/i.test(e?.message ?? '');
+        if (e.skip || !stop) {
           // (a part GitHub can't give: left out, not asked for again)
           skipped++;
           console.warn('gitJourney: skipped part of the history:', c.older, c.newer, e);
