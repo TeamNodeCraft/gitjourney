@@ -462,7 +462,9 @@ impl Sim {
             a.idle = AUTHOR_IDLE + 10.0;
         }
         self.cursor = 0;
-        let ts = ts.clamp(self.start() - 1.0, self.end());
+        // (past the last commit is allowed: the playhead sits in a quiet stretch, or ahead of what
+        // has loaded, the picture as of the last commit before it)
+        let ts = ts.max(self.start() - 1.0);
         while self.cursor < self.events.len() && self.events[self.cursor].ts <= ts {
             let e = self.events[self.cursor];
             self.apply(e, true);

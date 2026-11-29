@@ -779,16 +779,21 @@ function pump() {
 
 /** Feeds the player the commits that have arrived, in order. */
 function flush() {
+  // (commits landing behind a playhead put ahead of them: the player shows those only after a
+  // seek, so the picture is rebuilt where the playhead is, once, after this batch)
+  let behind = false;
   while (fed < plan.length && got[fed] !== undefined && got[fed] !== PENDING) {
     const d = got[fed];
     if (d && d.paths) {
       const c = { ts: d.ts ?? plan[fed].ts, k: plan[fed].k, sha: plan[fed].sha, msg: d.msg ?? plan[fed].msg ?? '', author: plan[fed].author ?? d.author, paths: d.paths, actions: d.actions };
+      if (started && c.ts <= player.time()) behind = true;
       player.add_commit(c.ts, c.author, c.paths, Uint8Array.from(c.actions));
       fedLog.push(c);
     }
     got[fed] = null;
     fed++;
   }
+  if (behind) player.seek(player.time());
   if (!started && player.commit_count() > 0) {
     started = true;
     player.seek(range.t0 - 1);
@@ -2043,31 +2048,17 @@ function seekTo(ts, coalesce = false, wasPlaying = null) {
   if (!player || !range) return;
   if (live && !liveJumping) setLive(false);
   ts = Math.min(Math.max(ts, range.t0 - 1), range.t1);
-  if (loadedThrough(ts)) {
-    scrub.ghost = null;
-    if (pendingSeek != null) { pendingSeek = null; applySpeed(); syncToggle(); }
-    // (an earlier far move stops loading; playing asks for its few seconds ahead again)
-    freeze();
-    if (!started) return;
-    if (coalesce) { scrub.pending = ts; tick(); return; }
-    scrub.pending = null;
-    player.seek(ts);
-    drawScrub();
-    showDate(player.time());
-    return;
-  }
-  // (dragging: the playhead follows the pointer; the load starts when it is let go)
-  if (coalesce) { scrub.ghost = ts; drawScrub(); return; }
+  // The playhead goes where it is put, quiet stretches and all, also past what has loaded so
+  // far: the picture is as of the last commit before it, and commits that come in for before it
+  // join it as they land (flush seeks again). The whole history downloads by itself meanwhile.
   scrub.ghost = null;
-  if (pendingSeek == null) pendWasPlaying = wasPlaying ?? (player.playing() && !userPaused);
-  pendingSeek = ts;
-  // (a move further back than the picture: start from there, then catch up)
-  if (started && ts < player.time()) player.seek(ts);
-  if (started) catchUp();
-  aim({ ts }, true);
-  flush(); // (all of it may be on this device already)
-  syncToggle();
+  if (pendingSeek != null) { pendingSeek = null; applySpeed(); syncToggle(); }
+  if (!started) return;
+  if (coalesce) { scrub.pending = ts; tick(); return; }
+  scrub.pending = null;
+  player.seek(ts);
   drawScrub();
+  showDate(player.time());
   tick();
 }
 
