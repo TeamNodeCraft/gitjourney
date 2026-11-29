@@ -20,6 +20,31 @@ let raf = 0, last = 0, visible = true;
 let plan = [];
 // the scrubber: pointer state, hover x, and a seek waiting for the next frame
 const scrub = { down: false, wasPlaying: false, hoverX: null, pending: null };
+// The user's pause holds the loader too: no new GitHub requests (and none of the visitor's token
+// quota) while paused; requests already sent finish. Play releases it. (A drag on the scrubber
+// pauses only the animation, not the loading.)
+let userPaused = false;
+let resumeWaiters = [];
+function releaseWaiters() {
+  for (const r of resumeWaiters.splice(0)) r();
+}
+/** Waits while the user has paused; false when this load was cancelled meanwhile. */
+async function holdWhilePaused(my) {
+  while (userPaused && my === gen) await new Promise((r) => resumeWaiters.push(r));
+  return my === gen;
+}
+function setUserPlaying(play) {
+  userPaused = !play;
+  if (player) player.set_playing(play);
+  syncToggle();
+  if (play) releaseWaiters();
+  showProgress();
+}
+function showProgress() {
+  if (!wanted || loaded >= wanted) { if (!userPaused || loaded >= wanted) showLoading(''); return; }
+  const of = `${deps.fmt.format(loaded)} of ${deps.fmt.format(wanted)} commits`;
+  showLoading(userPaused ? `Paused: loaded ${of}. No requests while paused.` : `Loaded ${of}`);
+}
 let loaded = 0, wanted = 0, autoSpeed = true;
 let frameMs = 0;
 
@@ -28,11 +53,9 @@ export function initPlayback(d) {
   $('#play-load').addEventListener('click', () => load(+$('#play-n').value));
   $('#play-n').addEventListener('change', showCost);
   $('#play-toggle').addEventListener('click', () => {
-    if (!player) return;
-    player.set_playing(!player.playing());
-    syncToggle();
+    if (player) setUserPlaying(!player.playing());
   });
-  $('#play-restart').addEventListener('click', () => { if (player) { player.seek(player.start() - 1); player.set_playing(true); syncToggle(); } });
+  $('#play-restart').addEventListener('click', () => { if (player) { player.seek(player.start() - 1); setUserPlaying(true); } });
   initScrubber();
   $('#play-speed').addEventListener('change', applySpeed);
   new ResizeObserver(resize).observe($('#play-stage'));
@@ -42,6 +65,8 @@ export function initPlayback(d) {
 /** A new repository is shown: drop the old playback and offer this one's. */
 export function resetPlayback(newRepo) {
   gen++;
+  userPaused = false;
+  releaseWaiters();
   repo = newRepo;
   loaded = wanted = 0;
   if (player) player.reset();
@@ -156,6 +181,8 @@ function feed(c) {
 
 async function load(n) {
   const my = ++gen;
+  userPaused = false;
+  releaseWaiters();
   const msg = $('#play-msg');
   msg.textContent = '';
   $('#play-load').disabled = true;
@@ -185,6 +212,7 @@ async function load(n) {
   const list = [];
   try {
     for (let page = 1; list.length < n; page++) {
+      if (!(await holdWhilePaused(my))) return;
       const r = await deps.gh(`/repos/${repo}/commits?per_page=100&page=${page}`, { cache: false });
       if (my !== gen) return;
       const items = Array.isArray(r.data) ? r.data : [];
@@ -222,13 +250,14 @@ async function load(n) {
     if (!started && loaded > 0 && player.commit_count() > 0) {
       started = true;
       player.seek(player.start() - 1);
-      player.set_playing(true);
+      player.set_playing(!userPaused);
       syncToggle();
       tick();
     }
   };
   const worker = async () => {
     while (next < shas.length && !failed && my === gen) {
+      if (!(await holdWhilePaused(my)) || next >= shas.length || failed) return;
       const i = next++;
       try {
         const r = await deps.gh(`/repos/${repo}/commits/${shas[i]}`, { cache: false });
@@ -239,7 +268,7 @@ async function load(n) {
       }
       if (my !== gen) return;
       flush();
-      showLoading(`Loaded ${deps.fmt.format(loaded)} of ${deps.fmt.format(wanted)} commits`);
+      showProgress();
     }
   };
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
@@ -440,7 +469,7 @@ function initScrubber() {
       case 'ArrowLeft': stepBy(e.shiftKey ? -0.1 : -0.01); break;
       case 'Home': seekTo(player.start() - 1); break;
       case 'End': seekTo(player.end()); break;
-      case ' ': player.set_playing(!player.playing()); syncToggle(); break;
+      case ' ': setUserPlaying(!player.playing()); break;
       default: return;
     }
     e.preventDefault();
