@@ -491,34 +491,44 @@ impl Sim {
             let live = self.dirs[d].children.iter().filter(|&&c| self.dirs[c as usize].weight > 0).count();
             let passthrough = d != 0 && self.dirs[d].files.is_empty() && live == 1;
             // A crowded fan (more sub-folders than fit side by side at the usual distance) is a
-            // canopy: one arc, far enough out for all of them, each taking room for its own size
-            // (one big sibling doesn't spread the rest), with neighbours alternating over two or
-            // three close rows so it has some depth instead of a thin wall. Folders that branch on
-            // sit just beyond the canopy, so their own fans grow outward.
+            // canopy of close concentric rows: its small end folders (no sub-folders of their own,
+            // a usual number of files) fill rows from the inside out, each row as many as its arc
+            // holds, spread evenly along it and offset from the row inside like a honeycomb. Spacing
+            // comes from the usual sub-folder's size, so a few big ones don't blow it up; those,
+            // and folders that branch on, sit just beyond the band, so their fans grow outward.
             fn has_kids(dirs: &[Dir], x: &Dir) -> bool {
                 x.children.iter().any(|&g| dirs[g as usize].weight > 0)
             }
-            let mut room = 0.0f32;
-            let mut ends = 0usize;
-            let mut end_r = 0.0f32;
-            for &c in &self.dirs[d].children {
-                let x = &self.dirs[c as usize];
-                if x.weight > 0 {
-                    room += 2.0 * x.radius + 4.0;
-                    if !has_kids(&self.dirs, x) {
-                        ends += 1;
-                        end_r += x.radius;
-                    }
+            let mut radii: Vec<f32> =
+                self.dirs[d].children.iter().map(|&c| &self.dirs[c as usize]).filter(|x| x.weight > 0 && !has_kids(&self.dirs, x)).map(|x| x.radius).collect();
+            radii.sort_by(f32::total_cmp);
+            let cap = radii.get(radii.len() / 2).map_or(0.0, |m| m * 1.5 + 2.0);
+            let small_r = radii.iter().copied().filter(|&r| r <= cap).fold(0.0f32, f32::max);
+            let smalls = radii.iter().filter(|&&r| r <= cap).count();
+            let spacing = 2.0 * small_r + 4.0;
+            let row_gap = 0.87 * spacing;
+            let inner = parent_radius + small_r + 18.0;
+            let holds = |j: usize| ((width * (inner + j as f32 * row_gap) / spacing) as usize).max(1);
+            let canopy = smalls > 1 && smalls > holds(0);
+            let mut row_sizes: Vec<usize> = Vec::new();
+            if canopy {
+                let mut left = smalls;
+                while left > 0 {
+                    let k = holds(row_sizes.len()).min(left);
+                    row_sizes.push(k);
+                    left -= k;
                 }
             }
-            let end_r = if ends > 0 { end_r / ends as f32 } else { 0.0 };
-            let usual = parent_radius + end_r + 24.0;
-            let fits = (width * usual / (2.0 * end_r + 4.0)).max(1.0) as usize;
-            let rows = if live <= fits || ends < 2 { 1 } else if live <= 3 * fits { 2 } else { 3 };
-            let canopy = rows > 1;
-            let row_gap = 2.0 * end_r + 8.0;
-            let arc = usual.max(room / (rows as f32 * width));
-            let mut nth = 0usize;
+            let band = inner + row_sizes.len() as f32 * row_gap;
+            let is_small = |dirs: &[Dir], x: &Dir| canopy && x.radius <= cap && !has_kids(dirs, x);
+            let others: f32 = self.dirs[d]
+                .children
+                .iter()
+                .map(|&c| &self.dirs[c as usize])
+                .filter(|x| x.weight > 0 && !is_small(&self.dirs, x))
+                .map(|x| share(x.weight))
+                .sum();
+            let (mut row, mut in_row) = (0usize, 0usize);
             let mut cursor = start;
             for i in 0..self.dirs[d].children.len() {
                 let c = self.dirs[d].children[i] as usize;
@@ -526,20 +536,26 @@ impl Sim {
                 if w == 0 {
                     continue;
                 }
-                let sw = if canopy { width * (2.0 * self.dirs[c].radius + 4.0) / room } else { width * share(w) / total };
+                if is_small(&self.dirs, &self.dirs[c]) {
+                    let k = row_sizes[row] as f32;
+                    let stagger = if row % 2 == 1 { 0.5 } else { 0.0 };
+                    let angle = start + width * ((in_row as f32 + 0.5 + stagger) / (k + stagger)).min(1.0) * 0.98 + width * 0.01;
+                    let dist = inner + row as f32 * row_gap;
+                    in_row += 1;
+                    if in_row == row_sizes[row] {
+                        (row, in_row) = (row + 1, 0);
+                    }
+                    self.dirs[c].target = [parent_target[0] + dist * angle.cos(), parent_target[1] + dist * angle.sin()];
+                    self.dirs[c].sector = (angle - std::f32::consts::FRAC_PI_4, std::f32::consts::FRAC_PI_2);
+                    continue;
+                }
+                let sw = width * share(w) / others;
                 let angle = cursor + sw / 2.0;
                 cursor += sw;
                 // (bigger subtrees sit a little further out, but capped: a huge folder far away
                 // leaves the rest of the view empty)
                 let gap = if passthrough { 6.0 } else { 18.0 + (3.0 * (w as f32).sqrt()).min(30.0) };
-                let dist = if !canopy {
-                    parent_radius + self.dirs[c].radius + gap
-                } else if has_kids(&self.dirs, &self.dirs[c]) {
-                    arc + (rows - 1) as f32 * row_gap + self.dirs[c].radius + gap
-                } else {
-                    nth += 1;
-                    arc + ((nth - 1) % rows) as f32 * row_gap + (self.dirs[c].radius - end_r).max(0.0)
-                };
+                let dist = if canopy { band + self.dirs[c].radius + 10.0 } else { parent_radius + self.dirs[c].radius + gap };
                 self.dirs[c].target = [parent_target[0] + dist * angle.cos(), parent_target[1] + dist * angle.sin()];
                 // (a narrow sector would stack a deep subtree on a line: widen it, up to a half turn)
                 // (and a folder with a crowd of its own opens wider, up to most of a turn)
@@ -1291,6 +1307,30 @@ mod tests {
         let small = s.dirs[s.dir_ids["lib/m0"] as usize].radius;
         let far = kids.iter().take(200).map(|p| (p[0] - at[0]).hypot(p[1] - at[1])).fold(0.0f32, f32::max);
         assert!(far < 50.0 * small, "farthest {far}, folder radius {small}");
+    }
+
+    #[test]
+    fn a_thousand_sub_folders_make_a_compact_band() {
+        let mut s = Sim::new();
+        let paths: Vec<String> = (0..1000).map(|i| format!("pkg/m{i}/f.rs")).collect();
+        let changes: Vec<(&str, Action)> = paths.iter().map(|p| (p.as_str(), Add)).collect();
+        s.add_commit(1.0, "ann", &changes);
+        s.set_aspect(1.0);
+        s.seek(1.0);
+        let pkg = s.dir_ids["pkg"] as usize;
+        let at = s.dirs[pkg].target;
+        let small = s.dirs[s.dir_ids["pkg/m0"] as usize].radius;
+        let kids: Vec<[f32; 2]> = s.dirs[pkg].children.iter().map(|&c| s.dirs[c as usize].target).collect();
+        let far = kids.iter().map(|p| (p[0] - at[0]).hypot(p[1] - at[1])).fold(0.0f32, f32::max);
+        // (one arc would need about 300 radii)
+        assert!(far < 60.0 * small, "farthest {far}, folder radius {small}");
+        let mut closest = f32::MAX;
+        for i in 0..kids.len() {
+            for j in 0..i {
+                closest = closest.min((kids[i][0] - kids[j][0]).hypot(kids[i][1] - kids[j][1]));
+            }
+        }
+        assert!(closest > FILE_SIZE, "closest siblings {closest}");
     }
 
     #[test]
