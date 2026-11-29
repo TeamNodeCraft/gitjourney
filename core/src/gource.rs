@@ -490,6 +490,29 @@ impl Sim {
             // libs/relax/compiler/src: a short link, or deep paths become long thin stalks)
             let live = self.dirs[d].children.iter().filter(|&&c| self.dirs[c as usize].weight > 0).count();
             let passthrough = d != 0 && self.dirs[d].files.is_empty() && live == 1;
+            // A crowded fan (many sub-folders) doesn't fit side by side on one arc: it would make a
+            // thin wall of dots with a web of lines to it. Its sub-folders take turns over a few
+            // rings at increasing distances instead, so the fan fills an area.
+            // Each ring holds as many as its arc fits (outer rings are longer, so hold more), and
+            // each ring's sub-folders are spread evenly along the fan. Only end folders (no
+            // sub-folders of their own) go on the rings: one that branches on sits beyond the
+            // outermost ring, so its own fan grows outward rather than back through these.
+            let branches = |c: usize| self.dirs[c].children.iter().any(|&g| self.dirs[g as usize].weight > 0);
+            let ends: Vec<usize> = self.dirs[d].children.iter().map(|&c| c as usize).filter(|&c| self.dirs[c].weight > 0 && !branches(c)).collect();
+            let widest = ends.iter().map(|&c| self.dirs[c].radius).fold(0.0f32, f32::max);
+            let ring_gap = 2.0 * widest + 10.0;
+            let mut per_ring: Vec<usize> = Vec::new();
+            {
+                let mut left = ends.len();
+                while left > 0 {
+                    let reach = parent_radius + widest + 24.0 + per_ring.len() as f32 * ring_gap;
+                    let fits = ((width * reach / (2.0 * widest + 6.0)) as usize).max(1);
+                    per_ring.push(fits.min(left));
+                    left -= fits.min(left);
+                }
+            }
+            let mut placed_on = vec![0usize; per_ring.len()];
+            let mut nth = 0usize;
             let mut cursor = start;
             for i in 0..self.dirs[d].children.len() {
                 let c = self.dirs[d].children[i] as usize;
@@ -503,7 +526,22 @@ impl Sim {
                 // (bigger subtrees sit a little further out, but capped: a huge folder far away
                 // leaves the rest of the view empty)
                 let gap = if passthrough { 6.0 } else { 18.0 + (3.0 * (w as f32).sqrt()).min(30.0) };
-                let dist = parent_radius + self.dirs[c].radius + gap;
+                let end = !self.dirs[c].children.iter().any(|&g| self.dirs[g as usize].weight > 0);
+                let ring = if end {
+                    // (the ring furthest behind its even share takes this one)
+                    nth += 1;
+                    let ring = (0..per_ring.len())
+                        .max_by(|&a, &b| {
+                            let behind = |k: usize| per_ring[k] as f32 * nth as f32 / ends.len() as f32 - placed_on[k] as f32;
+                            behind(a).total_cmp(&behind(b)).then(b.cmp(&a))
+                        })
+                        .unwrap_or(0);
+                    placed_on[ring] += 1;
+                    ring
+                } else {
+                    per_ring.len().saturating_sub(1) + usize::from(per_ring.len() > 1)
+                };
+                let dist = parent_radius + self.dirs[c].radius + gap + ring as f32 * ring_gap;
                 self.dirs[c].target = [parent_target[0] + dist * angle.cos(), parent_target[1] + dist * angle.sin()];
                 // (a narrow sector would stack a deep subtree on a line: widen it, up to a half turn)
                 let child_width = sw.max(std::f32::consts::PI / 2.0).min(std::f32::consts::PI);
@@ -1212,6 +1250,33 @@ mod tests {
         // and nothing to heal on a healthy frame
         s.step(1.0 / 60.0);
         assert_eq!(s.heals(), 1);
+    }
+
+    #[test]
+    fn a_crowded_fan_spreads_over_rings() {
+        // one folder with 200 sub-folders of one file each
+        let mut s = Sim::new();
+        let paths: Vec<String> = (0..200).map(|i| format!("lib/m{i}/f.rs")).collect();
+        let changes: Vec<(&str, Action)> = paths.iter().map(|p| (p.as_str(), Add)).collect();
+        s.add_commit(1.0, "ann", &changes);
+        s.set_aspect(1.0);
+        s.seek(1.0);
+        let lib = s.dir_ids["lib"] as usize;
+        let at = s.dirs[lib].target;
+        let kids: Vec<[f32; 2]> = s.dirs[lib].children.iter().map(|&c| s.dirs[c as usize].target).collect();
+        // several distances from the parent, not one arc
+        let mut dists: Vec<i32> = kids.iter().map(|p| (p[0] - at[0]).hypot(p[1] - at[1]).round() as i32).collect();
+        dists.sort();
+        dists.dedup();
+        assert!(dists.len() >= 3, "{dists:?}");
+        // and no two sub-folders on top of each other
+        let mut closest = f32::MAX;
+        for i in 0..kids.len() {
+            for j in 0..i {
+                closest = closest.min((kids[i][0] - kids[j][0]).hypot(kids[i][1] - kids[j][1]));
+            }
+        }
+        assert!(closest > FILE_SIZE, "closest siblings {closest}");
     }
 
     #[test]
