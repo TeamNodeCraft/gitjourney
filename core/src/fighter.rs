@@ -1787,11 +1787,14 @@ fn knockdown(t: f32, power: f32, from: &Pose) -> (Pose, f32) {
     p[KNR] -= 0.55 * buckle;
     p[HIPL] += 0.35 * buckle;
     p[HIPR] += 0.25 * buckle;
-    // (the arms as they fell, not a pose: limp)
+    // (the arms as they fell, not a pose: limp, splaying slightly outward as they hit the floor)
     p[SHL] = arms[0][0];
     p[ELL] = arms[0][2];
     p[SHR] = arms[1][0];
     p[ELR] = arms[1][2];
+    let sprawl = ease(((th - 0.5) / (LIE - 0.5)).clamp(0.0, 1.0));
+    p[ABL] += 0.32 * sprawl;
+    p[ABR] += 0.48 * sprawl;
     p[HIPL] += springs[1].0;
     p[HIPR] += springs[1].0 * 0.8;
     p[KNL] -= springs[1].0.max(0.0) * 0.6;
@@ -2162,7 +2165,94 @@ fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
         b[B_UPPER[i]] = upper;
         b[B_FORE[i]] = rz(&tr(&upper, 0.0, -0.29, 0.0), pose[ei]);
     }
+    if pose[FALL] != 0.0 {
+        ground_resolve(&mut b, pose, height);
+    }
     b
+}
+
+/// Real ground-plane (y = 0) collision resolution for a falling or defeated body:
+/// 1. Seats the body (pelvis, upper back, skull, knees, heels/feet) flush onto y = 0 so no core
+///    part sinks through the floor and the settled body never hovers above it.
+/// 2. Resolves arm-to-floor contacts (elbows and hands) by lifting B_UPPER / B_FORE cleanly out
+///    of y < 0 so limp limbs come to rest directly on the floor surface.
+/// 3. Resolves skull-to-floor contact so the back of the head rests on y = 0 without clipping.
+fn ground_resolve(b: &mut [M4; BONES], pose: &Pose, height: f32) {
+    // 1. Core body & leg ground contacts (bone, local point, anatomical sphere radius)
+    let core_contacts: [(usize, V3, f32); 10] = [
+        (B_HIP, [-0.05, 0.0, 0.0], 0.11 * height),
+        (B_TORSO, [-0.07, 0.48, -0.14], 0.095 * height),
+        (B_TORSO, [-0.07, 0.48, 0.14], 0.095 * height),
+        (B_HEAD, [-0.02, 0.04, 0.0], 0.105 * height),
+        (B_SHIN[0], [0.0, 0.0, 0.0], 0.068 * height),
+        (B_SHIN[1], [0.0, 0.0, 0.0], 0.068 * height),
+        (B_FOOT[0], [-0.02, -0.04, 0.0], 0.055 * height),
+        (B_FOOT[1], [-0.02, -0.04, 0.0], 0.055 * height),
+        (B_FOOT[0], [0.12, -0.05, 0.0], 0.045 * height),
+        (B_FOOT[1], [0.12, -0.05, 0.0], 0.045 * height),
+    ];
+    let mut min_y = f32::INFINITY;
+    for &(bone, loc, rad) in &core_contacts {
+        min_y = min_y.min(world(&b[bone], loc)[1] - rad);
+    }
+    // Always lift out of floor penetration; when lying past 0.45 rad, also settle down onto y = 0
+    // so the defeated body rests flush on the ground rather than hovering.
+    let dy = if min_y < 0.0 {
+        -min_y
+    } else if pose[FALL].abs() > 0.45 {
+        -min_y
+    } else {
+        0.0
+    };
+    if dy.abs() > 1e-5 {
+        for m in b.iter_mut() {
+            m[13] += dy;
+        }
+    }
+
+    // 2. Per-arm ground collision: if an elbow or hand penetrates y < 0, lift the arm cleanly
+    //    about its shoulder/elbow joint so it rests flush on the floor!
+    for i in 0..2 {
+        let sh_p = world(&b[B_UPPER[i]], [0.0; 3]);
+        let el_p = world(&b[B_FORE[i]], [0.0; 3]);
+        let el_rad = 0.055 * height;
+        let el_pen = el_rad - el_p[1];
+        if el_pen > 0.0 {
+            let len = len3(sub(el_p, sh_p)).max(0.1);
+            // Lift about the world Z axis passing through the shoulder joint (sign depends on horizontal dx)
+            let dir = if el_p[0] >= sh_p[0] { 1.0 } else { -1.0 };
+            let ang = (el_pen / len).clamp(0.0, 0.95).asin() * dir;
+            let lift = tr(&rz(&tr(&I4, sh_p[0], sh_p[1], sh_p[2]), ang), -sh_p[0], -sh_p[1], -sh_p[2]);
+            b[B_UPPER[i]] = mul(&lift, &b[B_UPPER[i]]);
+            b[B_FORE[i]] = mul(&lift, &b[B_FORE[i]]);
+        }
+        let el_p = world(&b[B_FORE[i]], [0.0; 3]);
+        let hand_p = world(&b[B_FORE[i]], [0.0, -0.29, 0.0]);
+        let hand_rad = 0.058 * height;
+        let hand_pen = hand_rad - hand_p[1];
+        if hand_pen > 0.0 {
+            let len = len3(sub(hand_p, el_p)).max(0.1);
+            let dir = if hand_p[0] >= el_p[0] { 1.0 } else { -1.0 };
+            let ang = (hand_pen / len).clamp(0.0, 0.95).asin() * dir;
+            let lift = tr(&rz(&tr(&I4, el_p[0], el_p[1], el_p[2]), ang), -el_p[0], -el_p[1], -el_p[2]);
+            b[B_FORE[i]] = mul(&lift, &b[B_FORE[i]]);
+        }
+    }
+
+    // 3. Final safety pass: ensure even after limb resolution no contact point dips below y = 0
+    let mut final_min = 0.0f32;
+    for &(bone, loc, rad) in &core_contacts {
+        final_min = final_min.min(world(&b[bone], loc)[1] - rad);
+    }
+    for i in 0..2 {
+        final_min = final_min.min(world(&b[B_FORE[i]], [0.0; 3])[1] - 0.055 * height);
+        final_min = final_min.min(world(&b[B_FORE[i]], [0.0, -0.29, 0.0])[1] - 0.058 * height);
+    }
+    if final_min < 0.0 {
+        for m in b.iter_mut() {
+            m[13] -= final_min;
+        }
+    }
 }
 
 /// Where a fighter stands and which way they face: on the floor at (x, z), turned `yaw` about the
@@ -5725,6 +5815,37 @@ mod tests {
                 let elbow = world(&b[B_FORE[i]], [0.0; 3]);
                 let hand = world(&b[B_FORE[i]], [0.0, -0.27, 0.0]);
                 assert!(elbow[1] < 0.4 && hand[1] < 0.4, "arm {i} up: elbow {elbow:?} hand {hand:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn defeated_body_rests_on_ground_without_clipping() {
+        for height in [0.92f32, 1.0, 1.08] {
+            for t in [0.25f32, 0.6, 1.2, 2.5, 4.0] {
+                let (p, _) = knockdown(t, 0.8, &STANCE);
+                let b = world_bones(&Spot::lane(0, 0.0), &p, 0.0, height);
+                let contacts = [
+                    (B_HIP, [-0.05, 0.0, 0.0], 0.11 * height),
+                    (B_TORSO, [-0.07, 0.48, -0.14], 0.095 * height),
+                    (B_TORSO, [-0.07, 0.48, 0.14], 0.095 * height),
+                    (B_HEAD, [-0.02, 0.04, 0.0], 0.105 * height),
+                    (B_FORE[0], [0.0; 3], 0.055 * height),
+                    (B_FORE[1], [0.0; 3], 0.055 * height),
+                    (B_FORE[0], [0.0, -0.29, 0.0], 0.058 * height),
+                    (B_FORE[1], [0.0, -0.29, 0.0], 0.058 * height),
+                    (B_FOOT[0], [-0.02, -0.04, 0.0], 0.055 * height),
+                    (B_FOOT[1], [-0.02, -0.04, 0.0], 0.055 * height),
+                ];
+                let mut lo = f32::INFINITY;
+                for (bone, loc, rad) in contacts {
+                    let y = world(&b[bone], loc)[1] - rad;
+                    assert!(y >= -0.005, "height {height} t={t}: bone {bone} clipped floor at y={y}");
+                    lo = lo.min(y);
+                }
+                if t >= 1.2 {
+                    assert!(lo <= 0.015, "height {height} t={t}: defeated body hovering at y={lo}");
+                }
             }
         }
     }
