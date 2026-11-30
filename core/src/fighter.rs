@@ -1276,6 +1276,141 @@ fn pose_of(name: &str) -> Pose {
     p
 }
 
+/// how many ways to celebrate a win there are
+const VICTORIES: u8 = 10;
+
+/// A win celebrated, `c` seconds in: each character's own way (their look's `victory`), at their
+/// own `tempo`, leading with their own arm (`lefty`), turned `turn` (-1 or 1) towards the crowd.
+/// Up to 1.4 s it's the celebration's opening pose, coming in; after, it moves, looping.
+/// 0 the fist pump, 1 a jumping V, 2 the double-biceps flex, 3 a bow to the crowd, 4 pointing to
+/// the sky, 5 a dance, 6 arms crossed and a nod, 7 high kicks, 8 raising the roof, 9 shadowboxing.
+fn victory(style: u8, c: f32, tempo: f32, lefty: bool, turn: f32) -> Pose {
+    let mut p = STANCE;
+    let set = |p: &mut Pose, v: &[(usize, f32)]| {
+        for &(i, x) in v {
+            p[i] = x;
+        }
+    };
+    // (the opening pose, then the moving: `q` its time, `on` how far it has come in)
+    let q = (c - 1.4).max(0.0) * tempo;
+    let on = ease(((c - 1.4) / 0.5).clamp(0.0, 1.0));
+    let tau = std::f32::consts::TAU;
+    match style % VICTORIES {
+        1 => {
+            set(&mut p, &[(SHL, 2.6), (ELL, 0.15), (SHR, 2.6), (ELR, 0.15), (LEAN, -0.12), (CROUCH, 0.0), (HIPL, 0.1), (HIPR, -0.1), (KNL, 0.0), (KNR, 0.0)]);
+            // (a jump every 0.9 s: down, up with the knees tucked, down again)
+            let j = (q / 0.9).fract();
+            let air = (((j - 0.2) / 0.45) * PI).sin().max(0.0) * if j > 0.2 && j < 0.65 { 1.0 } else { 0.0 };
+            let dip = bump(j, 0.0, 0.1, 0.2) + bump(j, 0.65, 0.75, 0.9);
+            p[Y] += on * 0.32 * air;
+            p[CROUCH] += on * 0.22 * dip;
+            for (h, k) in [(HIPL, KNL), (HIPR, KNR)] {
+                p[h] += on * 0.8 * air;
+                p[k] -= on * 1.3 * air;
+            }
+            p[SHL] += on * 0.2 * air;
+            p[SHR] += on * 0.2 * air;
+        }
+        2 => {
+            set(&mut p, &[(SHL, 1.55), (ELL, 2.45), (SHR, 1.55), (ELR, 2.45), (LEAN, -0.06), (CROUCH, 0.1), (HIPL, 0.3), (KNL, -0.3), (HIPR, -0.15), (KNR, -0.1)]);
+            // (squeezing every second, turning one side then the other to the crowd)
+            let squeeze = (q * tau).sin().max(0.0);
+            p[ELL] += on * 0.25 * squeeze;
+            p[ELR] += on * 0.25 * squeeze;
+            p[CROUCH] += on * 0.05 * squeeze;
+            p[TWIST] += on * 0.45 * (q * 0.6).sin();
+        }
+        3 => {
+            set(&mut p, &[(SHL, 0.25), (ELL, 0.3), (SHR, 0.75), (ELR, 2.5), (LEAN, 0.0), (CROUCH, 0.0), (HIPL, 0.0), (HIPR, 0.0), (KNL, 0.0), (KNR, 0.0)]);
+            // (a deep bow every 2.4 s, the other hand behind the back)
+            let b = bump((q / 2.4).fract(), 0.1, 0.35, 0.7);
+            p[LEAN] += on * 0.9 * b;
+            p[SHL] -= on * 0.6 * b;
+            p[ELL] += on * 0.9 * b;
+            p[HIPL] -= on * 0.15 * b;
+            p[HIPR] -= on * 0.15 * b;
+        }
+        4 => {
+            set(&mut p, &[(SHR, 2.7), (ELR, 0.0), (SHL, 1.2), (ELL, 2.4), (LEAN, -0.22), (CROUCH, 0.02), (HIPL, 0.4), (KNL, -0.12), (HIPR, -0.2), (KNR, 0.0)]);
+            // (held, swaying a little, the pointing arm stabbing upward now and then)
+            p[TWIST] += on * 0.15 * (q * 1.4).sin();
+            p[SHR] += on * 0.18 * bump((q / 1.6).fract(), 0.0, 0.1, 0.3);
+            p[LEAN] -= on * 0.04 * (q * 1.4).sin();
+        }
+        5 => {
+            set(&mut p, &[(SHL, 1.0), (ELL, 1.8), (SHR, 1.0), (ELR, 1.8), (LEAN, 0.05), (CROUCH, 0.06)]);
+            // (on the beat: knees in turn, arms swinging against them, a bob, the hips twisting)
+            let beat = q * 2.0 * tau;
+            let sw = beat.sin();
+            p[Y] += on * 0.05 * sw.abs();
+            p[HIPL] += on * 0.45 * sw.max(0.0);
+            p[KNL] -= on * 0.7 * sw.max(0.0);
+            p[HIPR] += on * 0.45 * (-sw).max(0.0);
+            p[KNR] -= on * 0.7 * (-sw).max(0.0);
+            p[SHL] += on * 0.5 * sw;
+            p[SHR] -= on * 0.5 * sw;
+            p[TWIST] += on * 0.3 * (beat * 0.5).sin();
+        }
+        6 => {
+            set(&mut p, &[(SHL, 1.15), (ELL, 2.7), (SHR, 1.25), (ELR, 2.7), (LEAN, -0.14), (CROUCH, 0.0), (HIPL, 0.15), (KNL, 0.0), (HIPR, -0.15), (KNR, 0.0)]);
+            // (a nod now and then, unimpressed)
+            p[LEAN] += on * 0.1 * bump((q / 2.0).fract(), 0.0, 0.12, 0.3);
+            p[TWIST] += on * 0.12 * (q * 0.5).sin();
+        }
+        7 => {
+            // (a high kick, back to guard, a punch, back: every 1.8 s)
+            let t = (q / 1.8).fract();
+            let kick = on * bump(t, 0.05, 0.2, 0.45);
+            let punch = on * bump(t, 0.55, 0.65, 0.85);
+            p = mix(&p, &pose_of("kick"), kick);
+            p[HIPR] += 0.4 * kick;
+            p = mix(&p, &pose_of("punch"), punch);
+        }
+        8 => {
+            set(&mut p, &[(SHL, 2.45), (ELL, 1.3), (SHR, 2.45), (ELR, 1.3), (LEAN, -0.1), (CROUCH, 0.05), (HIPL, 0.2), (KNL, -0.2), (HIPR, -0.1), (KNR, -0.15)]);
+            // (pushing up on the beat, the knees bouncing with it)
+            let push = (q * 2.2 * PI).sin().abs();
+            p[ELL] -= on * 1.1 * push;
+            p[ELR] -= on * 1.1 * push;
+            p[SHL] += on * 0.2 * push;
+            p[SHR] += on * 0.2 * push;
+            p[CROUCH] += on * 0.1 * (1.0 - push);
+        }
+        9 => {
+            set(&mut p, &[(LEAN, 0.18), (CROUCH, 0.12)]);
+            // (jabs in turn, three a second, light on the feet)
+            let t = q * 3.0;
+            let jab = |k: f32| on * bump((t + k).fract(), 0.0, 0.35, 0.8);
+            let (l, r) = (jab(0.0), jab(0.5));
+            p[SHL] += (1.6 - p[SHL]) * l;
+            p[ELL] += (0.1 - p[ELL]) * l;
+            p[SHR] += (1.6 - p[SHR]) * r;
+            p[ELR] += (0.1 - p[ELR]) * r;
+            p[TWIST] += 0.3 * (r - l);
+            p[Y] += on * 0.04 * (t * PI).sin().abs();
+        }
+        _ => {
+            // the fist pump: one fist up, pumping it, the other joining in, a hop every so often
+            p = pose_of("win");
+            let pump = (q * 6.5).sin();
+            p[SHR] += on * 0.22 * pump;
+            p[ELR] += on * 0.35 * pump.max(0.0);
+            p[SHL] += on * (0.6 * ease(q / 0.8) + 0.15 * (q * 6.5 + 1.2).sin());
+            let hop = (q / 1.7).fract();
+            p[Y] += on * 0.16 * (hop / 0.3 * PI).sin().max(0.0) * if hop < 0.3 { 1.0 } else { 0.0 };
+            p[CROUCH] += on * 0.12 * bump(hop, 0.8, 0.95, 1.0);
+        }
+    }
+    p[TWIST] += turn * 0.35 * ease(q / tempo / 1.2);
+    if lefty {
+        // (leading with the other arm and leg: the sides swapped, the twist the other way)
+        for (a, b) in [(SHL, SHR), (ELL, ELR), (HIPL, HIPR), (KNL, KNR)] {
+            p.swap(a, b);
+        }
+    }
+    p
+}
+
 /// A knockdown, as physics. The blow tips the body back over its heels: a rod pivoting on them
 /// under gravity (θ'' = 3g/2L · sin θ), the knees buckling as it goes; it lands on its back,
 /// bounces (losing most of its speed) and settles. The feet slide back under friction. The arms
@@ -1457,6 +1592,10 @@ pub struct Look {
     pub agent: bool,
     /// a top AI or bot (top 3, or a tenth of the commits): the chrome battle endoskeleton
     pub elite: bool,
+    /// how they celebrate a win (see [`victory`]), how fast, and with which arm leading
+    pub victory: u8,
+    pub tempo: f32,
+    pub lefty: bool,
 }
 
 /// the slots' own colours, for the headbands, gloves and effects: Player 1 blue, Player 2 orange
@@ -1470,7 +1609,7 @@ const fn default_look(slot: usize) -> Look {
     Look {
         gi, trim, accent: ACCENTS[slot], skin, hair, belt: [0.02, 0.02, 0.025], top: gi, bottom: gi,
         hair_style: 0, outfit: 0, hands: 0, headwear: 0, facial: 0, glasses: false, height: 1.0, bulk: 1.0, robot_head: 0,
-        robot: false, agent: false, elite: false,
+        robot: false, agent: false, elite: false, victory: 0, tempo: 1.0, lefty: false,
     }
 }
 const LOOKS: [Look; 2] = [default_look(0), default_look(1)];
@@ -1617,6 +1756,9 @@ pub fn look_for(name: &str, slot: usize) -> Look {
         robot,
         agent: is_agent(name),
         elite: false,
+        victory: choose(23, VICTORIES as usize) as u8,
+        tempo: 0.85 + pick(24) * 0.35,
+        lefty: pick(25) < 0.5,
     }
 }
 
@@ -2922,7 +3064,8 @@ impl Game {
                 }
                 if m.ko && s > d {
                     free = [0.0; 2];
-                    pose[w] = mix(&STANCE, &pose_of("win"), ease(((s - d) / 0.6).min(1.0)));
+                    let lk = &self.looks[w];
+                    pose[w] = mix(&STANCE, &victory(lk.victory, 0.0, lk.tempo, lk.lefty, 0.0), ease(((s - d) / 0.6).min(1.0)));
                     cheer = 1.0;
                 }
             } else if matches!(m.kind, Kind::Undo | Kind::Hotfix) {
@@ -2979,19 +3122,9 @@ impl Game {
                 }
                 let c = s - up_at;
                 if c > 0.0 {
-                    let mut win = pose_of("win");
-                    if c > 1.4 {
-                        // (pumping the fist, a hop every so often, turned to the crowd)
-                        let q = c - 1.4;
-                        let pump = (q * 6.5).sin();
-                        win[SHR] += 0.22 * pump;
-                        win[ELR] += 0.35 * pump.max(0.0);
-                        win[SHL] += 0.6 * ease((q / 0.8).min(1.0)) + 0.15 * (q * 6.5 + 1.2).sin();
-                        let hop = (q / 1.7).fract();
-                        win[Y] += 0.16 * (hop / 0.3 * PI).sin().max(0.0) * if hop < 0.3 { 1.0 } else { 0.0 };
-                        win[CROUCH] += 0.12 * bump(hop, 0.8, 0.95, 1.0);
-                        win[TWIST] += back(wi) * 0.35 * ease((q / 1.2).min(1.0));
-                    }
+                    // (their own celebration: see `victory`)
+                    let lk = &self.looks[wi];
+                    let win = victory(lk.victory, c, lk.tempo, lk.lefty, back(wi));
                     pose[wi] = mix(&pose[wi], &win, ease((c / 0.6).min(1.0)));
                 }
                 if s > 1.4 {
@@ -4692,6 +4825,35 @@ mod tests {
                 assert!(elbow[1] < 0.4 && hand[1] < 0.4, "arm {i} up: elbow {elbow:?} hand {hand:?}");
             }
         }
+    }
+
+    #[test]
+    fn each_character_celebrates_their_own_way() {
+        // (every celebration, all through its loop, within what the joints do, standing)
+        for style in 0..VICTORIES {
+            for lefty in [false, true] {
+                for i in 0..400 {
+                    let p = victory(style, i as f32 * 0.02, 1.1, lefty, 1.0);
+                    assert!(p.iter().all(|v| v.is_finite()));
+                    assert_eq!(p[FALL], 0.0);
+                    for (j, lo, hi) in [(SHL, -0.9, 3.3), (SHR, -0.9, 3.3), (ELL, -0.05, 2.95), (ELR, -0.05, 2.95), (KNL, -2.4, 0.1), (KNR, -2.4, 0.1), (LEAN, -0.6, 1.0)] {
+                        assert!(p[j] >= lo && p[j] <= hi, "style {style} at {i}: joint {j} {}", p[j]);
+                    }
+                }
+            }
+        }
+        // (each its own: no two the same, opening or moving)
+        let at = |s: u8, t: f32| victory(s, t, 1.0, false, 0.0);
+        for a in 0..VICTORIES {
+            for b in 0..a {
+                let d: f32 = [1.0f32, 2.3, 3.1].iter().map(|&t| at(a, t).iter().zip(at(b, t).iter()).map(|(x, y)| (x - y).abs()).sum::<f32>()).sum();
+                assert!(d > 0.5, "styles {a} and {b} look alike");
+            }
+        }
+        // (and a name keeps its own; names between them use all of them)
+        assert_eq!(look_for("Ann", 0).victory, look_for("ann", 1).victory);
+        let used: std::collections::HashSet<u8> = (0..60).map(|i| look_for(&format!("dev{i}"), 0).victory).collect();
+        assert_eq!(used.len(), VICTORIES as usize);
     }
 
     #[test]

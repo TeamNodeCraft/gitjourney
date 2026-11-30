@@ -150,7 +150,10 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   round a lug on the tibia, an axle and its bolts through them, a kneecap riding the bend, the
   knee's and calf's pistons behind the leg on brackets. The final bell is a scene of its own: the loser goes down (or stays
   down), a winner who was down gets up; the room dims and a spotlight comes up on them, the
-  camera swings round low to their front, confetti comes down, they raise a fist, pump it, hop;
+  camera swings round low to their front, confetti comes down, and they celebrate their own way (each character has theirs, from
+  their name, like their look: a fist pump, a jumping V, a biceps flex, a bow, pointing to the
+  sky, a dance, arms crossed, high kicks, raising the roof or shadowboxing, at their own tempo,
+  leading with their own arm);
   then the fight's stats come up beside them, row by row, counting up, the better of each in
   gold, just the ones that tell the fight, all from git: wipe-outs, files held at the end (of
   their stake), commits, overwrites, the fastest reply (how soon after the other touched a file
