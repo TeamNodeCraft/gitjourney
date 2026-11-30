@@ -183,34 +183,49 @@ pub const KO_EXTRA: f64 = 1.8;
 pub const FINAL_S: f32 = 11.0;
 const COMBO_S: f64 = 1800.0; // (attacks this close, with no reply between, chain into a combo)
 
+/// The most contributors in one fight: two in a pair fight, up to this many in the arena.
+pub const MAX_FIGHTERS: usize = 4;
+/// The bones' slots: BONE_SLOTS a fighter, then one identity bone (the cloth's vertices are placed
+/// already), the last.
+pub const IDENTITY_BONE: usize = MAX_FIGHTERS * BONE_SLOTS;
+pub const BONE_TOTAL: usize = IDENTITY_BONE + 1;
+
+/// Each fighter's state, in slots 0..n (a pair fight: 0 and 1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct State {
-    pub hp: [i32; 2],
-    pub score: [i64; 2],
-    pub meter: [i32; 2],
-    pub rounds: [u32; 2],
+    /// how many are fighting
+    pub n: usize,
+    pub hp: [i32; MAX_FIGHTERS],
+    pub score: [i64; MAX_FIGHTERS],
+    pub meter: [i32; MAX_FIGHTERS],
+    /// a pair fight's rounds won; in the arena, the others each has eliminated
+    pub rounds: [u32; MAX_FIGHTERS],
     pub round: u32,
-    pub hits: [u32; 2],
-    pub commits: [u32; 2],
+    pub hits: [u32; MAX_FIGHTERS],
+    pub commits: [u32; MAX_FIGHTERS],
+    /// in the arena: eliminated (wiped out: their branch deleted)
+    pub out: [bool; MAX_FIGHTERS],
     /// the ground (files either has committed to in the fight): how many; how many of their own
     /// each is still the last to have touched; and the most each has held this round (their
     /// health is held ÷ that)
     pub ground: u32,
-    pub held: [u32; 2],
-    pub peak: [u32; 2],
+    pub held: [u32; MAX_FIGHTERS],
+    pub peak: [u32; MAX_FIGHTERS],
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { hp: [HP, HP], score: [0; 2], meter: [0; 2], rounds: [0; 2], round: 1, hits: [0; 2], commits: [0; 2], ground: 0, held: [0; 2], peak: [0; 2] }
+        State { n: 2, hp: [HP; MAX_FIGHTERS], score: [0; MAX_FIGHTERS], meter: [0; MAX_FIGHTERS], rounds: [0; MAX_FIGHTERS], round: 1, hits: [0; MAX_FIGHTERS], commits: [0; MAX_FIGHTERS], out: [false; MAX_FIGHTERS], ground: 0, held: [0; MAX_FIGHTERS], peak: [0; MAX_FIGHTERS] }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct Move {
     pub kind: Kind,
-    /// who moves (0 or 1)
+    /// who moves (a slot: 0 or 1 in a pair fight, up to MAX_FIGHTERS - 1 in the arena)
     pub w: usize,
+    /// whom it's aimed at (the one whose files it changed most; a pair fight: the other)
+    pub t: usize,
     pub ts: f64,
     /// the commit's index in the history (u32::MAX for rounds and the final bell)
     pub commit: u32,
@@ -244,7 +259,7 @@ pub struct Move {
 
 impl Move {
     fn marker(kind: Kind, ts: f64, st: State) -> Move {
-        Move { kind, w: 0, ts, commit: u32::MAX, n: 0, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: Vec::new(), heal: 0, evade: 0, combo: 1, gone: 0, reply: f64::NAN, st }
+        Move { kind, w: 0, t: 1, ts, commit: u32::MAX, n: 0, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: Vec::new(), heal: 0, evade: 0, combo: 1, gone: 0, reply: f64::NAN, st }
     }
     pub fn dur(&self) -> f64 {
         self.kind.dur() + if self.ko { KO_EXTRA } else { 0.0 }
@@ -252,7 +267,8 @@ impl Move {
 }
 
 pub struct Fight {
-    pub fighters: [u32; 2],
+    /// the authors fighting, by slot (two: a pair fight; more: the arena)
+    pub fighters: Vec<u32>,
     /// per path: who touched it last, and when
     owner: Vec<Option<(u32, f64)>>,
     counts: Vec<u32>,
@@ -273,18 +289,34 @@ pub struct Fight {
     /// exchanges, heals, fumbles and supers play)
     quiet: bool,
     /// the files each fighter has committed to (those both have are the contested ground)
-    played: [std::collections::HashSet<u32>; 2],
+    played: Vec<std::collections::HashSet<u32>>,
 }
 
 impl Fight {
     pub fn new(a: u32, b: u32) -> Fight {
-        Fight { fighters: [a, b], owner: Vec::new(), counts: Vec::new(), st: State::default(), moves: vec![Move::marker(Kind::Round, f64::NAN, State::default())], over: false, stepped: 0, subjects: HashMap::new(), chain: None, from: 0, until: usize::MAX, quiet: false, played: Default::default() }
+        Fight::cast(vec![a, b])
+    }
+
+    /// A fight between these authors: two, a pair fight; three or four, the arena (a battle royal:
+    /// a wipe-out eliminates, the last one standing wins).
+    pub fn cast(fighters: Vec<u32>) -> Fight {
+        let n = fighters.len().clamp(2, MAX_FIGHTERS);
+        let st = State { n, ..State::default() };
+        Fight { played: vec![Default::default(); n], fighters, owner: Vec::new(), counts: Vec::new(), st, moves: vec![Move::marker(Kind::Round, f64::NAN, st)], over: false, stepped: 0, subjects: HashMap::new(), chain: None, from: 0, until: usize::MAX, quiet: false }
+    }
+
+    /// The arena: more than two fighting at once.
+    pub fn arena(&self) -> bool {
+        self.fighters.len() > 2
     }
 
     /// A fight over one stretch of the history, commits `from..until`: what came before sets the
     /// scene, and the fight ends with the stretch.
     pub fn window(a: u32, b: u32, from: usize, until: usize) -> Fight {
-        Fight { from, until, quiet: true, ..Fight::new(a, b) }
+        Fight::window_cast(vec![a, b], from, until)
+    }
+    pub fn window_cast(fighters: Vec<u32>, from: usize, until: usize) -> Fight {
+        Fight { from, until, quiet: true, ..Fight::cast(fighters) }
     }
 
     /// Plays the history's commits not yet played (up to the window's end, where it finishes).
@@ -308,8 +340,31 @@ impl Fight {
         }
         self.counts[c.author as usize] += 1;
         let w = self.fighters.iter().position(|&f| f == c.author);
-        if let (Some(w), false) = (w, self.over || ci < self.from) {
-            let o = 1 - w;
+        if let (Some(w), false) = (w, self.over || ci < self.from || w.is_some_and(|w| self.st.out[w])) {
+            // (the target: whoever of the others still standing it overwrites most; reverting
+            // someone's commit aims at them; else whoever it last fought)
+            let n = self.fighters.len();
+            let reverted_author = c.msg.strip_prefix("Revert \"").and_then(|r| r.strip_suffix('"')).and_then(|subject| self.subjects.get(subject).copied());
+            let o = if n == 2 {
+                1 - w
+            } else {
+                let mut best = (0u32, usize::MAX);
+                for j in (0..n).filter(|&j| j != w && !self.st.out[j]) {
+                    let hits = c.changes.iter().filter(|&&(p, act)| act != 0 && self.owner.get(p as usize).copied().flatten().is_some_and(|(who, _)| who == self.fighters[j])).count() as u32;
+                    if hits > best.0 {
+                        best = (hits, j);
+                    }
+                }
+                let last = self.moves.iter().rev().find(|m| m.commit != u32::MAX && (m.w == w || m.t == w)).map(|m| if m.w == w { m.t } else { m.w });
+                let reverted = reverted_author.and_then(|a| self.fighters.iter().position(|&f| f == a)).filter(|&j| j != w && !self.st.out[j]);
+                if best.0 > 0 {
+                    best.1
+                } else if let Some(j) = reverted.or(last.filter(|&j| !self.st.out[j])) {
+                    j
+                } else {
+                    (1..n).map(|d| (w + d) % n).find(|&j| !self.st.out[j]).unwrap_or((w + 1) % n)
+                }
+            };
             let foe = self.fighters[o];
             let (mut hit, mut gone, mut defended, mut reply) = (Vec::new(), 0u32, false, f64::NAN);
             for &(p, act) in &c.changes {
@@ -346,7 +401,7 @@ impl Fight {
             let low = c.msg.to_lowercase();
             let words: Vec<&str> = low.split(|ch: char| !ch.is_alphanumeric()).filter(|x| !x.is_empty()).collect();
             let has = |w: &[&str]| words.iter().any(|x| w.contains(x));
-            let reverted = c.msg.strip_prefix("Revert \"").and_then(|r| r.strip_suffix('"')).and_then(|subject| self.subjects.get(subject).copied());
+            let reverted = reverted_author;
             let forced = n >= 20 || gone >= 10 || (n > 0 && (low.contains("force push") || low.contains("force-push") || low.contains("push --force") || low.contains("push -f")));
             let hotfix = has(&["hotfix", "urgent", "critical", "security"]) || low.contains("hot fix") || low.contains("hot-fix");
             let fumble = has(&["typo", "typos", "oops", "whoops", "forgot", "oopsie"]) || low.starts_with("fixup!") || low.starts_with("squash!");
@@ -360,7 +415,7 @@ impl Fight {
             if !quiet {
                 st.score[w] += commit_points;
             }
-            let mut mv = Move { kind: Kind::Charge, w, ts: c.ts, commit: ci as u32, n, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: hit.iter().take(3).copied().collect(), heal: 0, evade: 0, combo: 1, gone, reply, st: *st };
+            let mut mv = Move { kind: Kind::Charge, w, t: o, ts: c.ts, commit: ci as u32, n, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: hit.iter().take(3).copied().collect(), heal: 0, evade: 0, combo: 1, gone, reply, st: *st };
             let super_ready = st.meter[w] >= 100;
             // (the move, and its damage before blocks and combos)
             let mut dmg = 0.0;
@@ -433,8 +488,22 @@ impl Fight {
                     st.meter[w] = (st.meter[w] + 3).min(100);
                 }
                 // a wipe-out: none of the files the other fought over (at least KO_MIN of them
-                // held this round) still last touched by them
-                if st.held[o] == 0 && st.peak[o] >= KO_MIN {
+                // held this round) still last touched by them. In the arena it eliminates (and
+                // anyone else it left with nothing goes out with them)
+                if st.n > 2 {
+                    for j in 0..st.n {
+                        if j != w && !st.out[j] && st.held[j] == 0 && st.peak[j] >= KO_MIN {
+                            st.out[j] = true;
+                            st.hp[j] = 0;
+                            st.rounds[w] += 1;
+                            st.score[w] += 1000;
+                            if j == o {
+                                mv.ko = true;
+                                mv.perfect = st.hp[w] == HP;
+                            }
+                        }
+                    }
+                } else if st.held[o] == 0 && st.peak[o] >= KO_MIN {
                     mv.ko = true;
                     st.hp[o] = 0;
                     st.rounds[w] += 1;
@@ -458,17 +527,26 @@ impl Fight {
             if quiet && mv.kind != Kind::Charge {
                 st.score[w] += commit_points;
             }
+            // (a finishing blow isn't got out of the way of: they go down)
+            if mv.ko {
+                mv.evade = 0;
+            }
             mv.st = *st;
             let ko = mv.ko;
             if !(self.quiet && mv.kind == Kind::Charge) {
                 self.moves.push(mv);
             }
-            if ko {
+            if st.n > 2 {
+                // (the arena: the last one standing has won)
+                if (0..st.n).filter(|&j| !st.out[j]).count() <= 1 {
+                    self.finish();
+                }
+            } else if ko {
                 // (the next round: each starts from what they hold now)
                 self.chain = None;
                 st.round += 1;
                 st.peak = st.held;
-                st.hp = [HP, HP];
+                st.hp = [HP; MAX_FIGHTERS];
                 self.moves.push(Move::marker(Kind::Round, c.ts, *st));
             }
         } else {
@@ -479,7 +557,7 @@ impl Fight {
                 self.st.ground = ground;
                 self.st.held = held;
                 self.st.peak = held;
-                self.st.hp = [HP, HP];
+                self.st.hp = [HP; MAX_FIGHTERS];
             } else if ci >= self.from && !self.over {
                 // (a third author: the ground shifts under them)
                 let held = self.holdings();
@@ -501,13 +579,13 @@ impl Fight {
             for &(p, _) in &c.changes {
                 self.played[k].insert(p);
                 if let Some((who, _)) = self.owner[p as usize] {
-                    if who == self.fighters[1 - k] {
-                        self.played[1 - k].insert(p);
+                    if let Some(j) = self.fighters.iter().position(|&f| f == who).filter(|&j| j != k) {
+                        self.played[j].insert(p);
                     }
                 }
             }
             let (_, before) = self.holdings();
-            for j in 0..2 {
+            for j in 0..self.fighters.len() {
                 self.st.peak[j] = self.st.peak[j].max(before[j]);
             }
         }
@@ -518,21 +596,27 @@ impl Fight {
 
     /// The ground (every file in either fighter's stake) and each one's hold on their stake: how
     /// many of those files they're still the last to have touched.
-    fn holdings(&self) -> (u32, [u32; 2]) {
-        let mut held = [0u32; 2];
-        for k in 0..2 {
+    fn holdings(&self) -> (u32, [u32; MAX_FIGHTERS]) {
+        let mut held = [0u32; MAX_FIGHTERS];
+        for k in 0..self.fighters.len() {
             held[k] = self.played[k].iter().filter(|&&p| self.owner[p as usize].is_some_and(|(who, _)| who == self.fighters[k])).count() as u32;
         }
-        let ground = (self.played[0].len() + self.played[1].iter().filter(|p| !self.played[0].contains(p)).count()) as u32;
-        (ground, held)
+        let mut all: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for p in &self.played {
+            all.extend(p.iter().copied());
+        }
+        (all.len() as u32, held)
     }
 
     /// Health from the ground: each fighter's hold on it against the most they've held this round
     /// (full while they've held none).
-    fn hold(st: &mut State, (ground, held): (u32, [u32; 2])) {
+    fn hold(st: &mut State, (ground, held): (u32, [u32; MAX_FIGHTERS])) {
         st.ground = ground;
         st.held = held;
-        for k in 0..2 {
+        for k in 0..st.n {
+            if st.out[k] {
+                continue;
+            }
             st.peak[k] = st.peak[k].max(held[k]);
             st.hp[k] = if st.peak[k] == 0 {
                 HP
@@ -551,6 +635,27 @@ impl Fight {
         }
         self.over = true;
         let st = self.st;
+        let ts = self.moves.iter().rev().map(|m| m.ts).find(|t| !t.is_nan()).unwrap_or(f64::NAN);
+        if st.n > 2 {
+            // the arena: the last one standing; else, of those still in, the most files held (their
+            // health), then points
+            let alive: Vec<usize> = (0..st.n).filter(|&k| !st.out[k]).collect();
+            let mut m = Move::marker(Kind::Final, ts, st);
+            if alive.len() == 1 {
+                m.winner = alive[0] as i32;
+                m.by_rounds = true;
+            } else {
+                let key = |k: usize| (st.hp[k], st.score[k]);
+                let best = alive.iter().copied().max_by_key(|&k| key(k)).unwrap_or(0);
+                let tied = alive.iter().filter(|&&k| key(k) == key(best)).count() > 1;
+                m.winner = if tied { -1 } else { best as i32 };
+                m.by_health = alive.iter().filter(|&&k| st.hp[k] == st.hp[best]).count() == 1;
+            }
+            // (the one who went out last, or the runner-up: shown going down)
+            m.t = self.moves.iter().rev().find(|x| x.ko).map(|x| x.t).unwrap_or_else(|| alive.iter().copied().find(|&k| k as i32 != m.winner).unwrap_or(0));
+            self.moves.push(m);
+            return;
+        }
         let by_rounds = st.rounds[0] != st.rounds[1];
         let by_health = !by_rounds && st.hp[0] != st.hp[1];
         let winner = if by_rounds {
@@ -562,7 +667,6 @@ impl Fight {
         } else {
             -1
         };
-        let ts = self.moves.iter().rev().map(|m| m.ts).find(|t| !t.is_nan()).unwrap_or(f64::NAN);
         let mut m = Move::marker(Kind::Final, ts, st);
         m.winner = winner;
         m.by_rounds = by_rounds;
@@ -575,8 +679,8 @@ impl Fight {
     }
 
     /// Each fighter's numbers for the end card, in git's terms, over the moves so far.
-    pub fn stats(&self) -> [Stats; 2] {
-        let mut out = [Stats::default(); 2];
+    pub fn stats(&self) -> Vec<Stats> {
+        let mut out = vec![Stats::default(); self.fighters.len()];
         for m in &self.moves {
             if m.commit == u32::MAX {
                 continue;
@@ -603,12 +707,10 @@ impl Fight {
                     st.fastest_reply = m.reply;
                 }
             }
-            if m.ko {
-                st.wipe_outs += 1;
-            }
         }
-        for k in 0..2 {
+        for k in 0..self.fighters.len() {
             out[k].commits = self.st.commits[k];
+            out[k].wipe_outs = self.st.rounds[k];
             out[k].held = self.st.held[k];
             out[k].stake = self.played[k].len() as u32;
         }
@@ -685,6 +787,117 @@ pub const EPISODE_MIN: u32 = 3;
 fn churn(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     matches!(name, "Cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "Gemfile.lock" | "poetry.lock" | "composer.lock" | "go.sum" | "Pipfile.lock" | "flake.lock" | "bun.lockb" | "uv.lock")
+}
+
+/// A battle in the history: three or more authors overwriting each other's work (over the same
+/// files, or with each other within the week), no pause over EPISODE_GAP_S, each of at least three both hitting and being hit. The arena
+/// fights it out between the most involved (up to MAX_FIGHTERS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Battle {
+    /// the authors in the ring, most involved first
+    pub cast: Vec<u32>,
+    /// how many authors took part in all
+    pub authors: u32,
+    pub from: usize,
+    pub until: usize,
+    pub start: f64,
+    pub end: f64,
+    pub exchanges: u32,
+    /// each of the cast's overwrites of the others' work
+    pub hits: Vec<u32>,
+    /// the files most fought over, and how often
+    pub files: Vec<(u32, u32)>,
+}
+
+/// A battle needs at least this many exchanges.
+pub const BATTLE_MIN: u32 = 6;
+
+/// The battles in a history (see Battle), in the order they started.
+pub fn find_battles(h: &History) -> Vec<Battle> {
+    struct Open {
+        b: Battle,
+        files: HashMap<u32, u32>,
+        /// each author's (hits, been hit, first seen)
+        people: HashMap<u32, (u32, u32, usize)>,
+    }
+    let close = |o: Open, done: &mut Vec<Battle>| {
+        let both = o.people.values().filter(|p| p.0 > 0 && p.1 > 0).count();
+        if o.b.exchanges < BATTLE_MIN || both < 3 {
+            return;
+        }
+        let mut people: Vec<(u32, (u32, u32, usize))> = o.people.into_iter().collect();
+        people.sort_by(|x, y| (y.1 .0 + y.1 .1).cmp(&(x.1 .0 + x.1 .1)).then(x.1 .2.cmp(&y.1 .2)));
+        let mut b = o.b;
+        b.authors = people.len() as u32;
+        people.truncate(MAX_FIGHTERS);
+        b.cast = people.iter().map(|p| p.0).collect();
+        b.hits = people.iter().map(|p| p.1 .0).collect();
+        let mut f: Vec<(u32, u32)> = o.files.into_iter().collect();
+        f.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+        f.truncate(5);
+        b.files = f;
+        done.push(b);
+    };
+    let mut owner: Vec<Option<u32>> = vec![None; h.paths.len()];
+    let mut open: Vec<Open> = Vec::new();
+    let mut done: Vec<Battle> = Vec::new();
+    for (ci, c) in h.commits.iter().enumerate() {
+        // (battles gone quiet are over)
+        let mut i = 0;
+        while i < open.len() {
+            if c.ts - open[i].b.end > EPISODE_GAP_S {
+                close(open.remove(i), &mut done);
+            } else {
+                i += 1;
+            }
+        }
+        let mut victims: Vec<(u32, Vec<u32>)> = Vec::new();
+        for &(p, act) in &c.changes {
+            if act == 0 || churn(&h.paths[p as usize]) {
+                continue;
+            }
+            if let Some(y) = owner[p as usize] {
+                if y != c.author {
+                    match victims.iter_mut().find(|v| v.0 == y) {
+                        Some(v) => v.1.push(p),
+                        None => victims.push((y, vec![p])),
+                    }
+                }
+            }
+        }
+        for (y, paths) in victims {
+            // (the battle it belongs to: one over any of these files, or one either of them was
+            // in within the week)
+            let at = open.iter().position(|o| paths.iter().any(|p| o.files.contains_key(p)) || ((o.people.contains_key(&c.author) || o.people.contains_key(&y)) && c.ts - o.b.end <= 7.0 * 86400.0));
+            let o = match at {
+                Some(i) => &mut open[i],
+                None => {
+                    open.push(Open {
+                        b: Battle { cast: Vec::new(), authors: 0, from: ci, until: ci + 1, start: c.ts, end: c.ts, exchanges: 0, hits: Vec::new(), files: Vec::new() },
+                        files: HashMap::new(),
+                        people: HashMap::new(),
+                    });
+                    open.last_mut().unwrap()
+                }
+            };
+            o.b.until = ci + 1;
+            o.b.end = c.ts;
+            o.b.exchanges += 1;
+            o.people.entry(c.author).or_insert((0, 0, ci)).0 += 1;
+            o.people.entry(y).or_insert((0, 0, ci)).1 += 1;
+            for p in paths {
+                *o.files.entry(p).or_insert(0) += 1;
+            }
+        }
+        for &(p, act) in &c.changes {
+            owner[p as usize] = if act == 2 { None } else { Some(c.author) };
+        }
+    }
+    for o in open {
+        close(o, &mut done);
+    }
+    done.sort_by(|x, y| x.from.cmp(&y.from));
+    done
 }
 
 pub fn find_fights(h: &History) -> Vec<Episode> {
@@ -932,12 +1145,12 @@ pub struct Scene {
     /// the human fighters' skinned bodies (made for their looks), the bones that deform them
     /// (BONE_SLOTS a fighter), and their draws: (whose body, its placing, colour and glow; p.w is
     /// the first of its bones)
-    pub skin_meshes: [Option<std::rc::Rc<SkinMesh>>; 2],
+    pub skin_meshes: [Option<std::rc::Rc<SkinMesh>>; MAX_FIGHTERS],
     pub bones: Vec<M4>,
     pub skins: Vec<(usize, Part)>,
     /// each fighter's simulated cloth sheets as a mesh this frame (in their own space), drawn as
     /// skins 2 and 3
-    pub cloth: [(Vec<SkinVert>, Vec<u32>); 2],
+    pub cloth: [(Vec<SkinVert>, Vec<u32>); MAX_FIGHTERS],
     right: V3,
     up: V3,
 }
@@ -1371,11 +1584,40 @@ fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
     b
 }
 
-fn rig(k: usize, x: f32, pose: &Pose, o: &Opts, height: f32) -> Rig {
-    let face = if k == 0 { 1.0 } else { -1.0 };
-    let mut place = if o.mirror { sc(&I4, 1.0, -1.0, 1.0) } else { I4 };
-    place = tr(&place, x, 0.0, 0.0);
-    place = sc(&place, face, 1.0, 1.0); // (local +x is forward)
+/// Where a fighter stands and which way they face: on the floor at (x, z), turned `yaw` about the
+/// vertical, and `flip`ped to face −x (as a pair fight's right-hand fighter always has been: a
+/// mirror image, so the two square up). Local +x is forward.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub x: f32,
+    pub z: f32,
+    pub yaw: f32,
+    pub flip: bool,
+}
+
+impl Spot {
+    /// A pair fight's place: fighter 0 facing +x, fighter 1 facing −x, along x.
+    pub fn lane(k: usize, x: f32) -> Spot {
+        Spot { x, z: 0.0, yaw: 0.0, flip: k == 1 }
+    }
+    /// Standing at (x, z), facing the way (dx, dz).
+    pub fn facing(x: f32, z: f32, dx: f32, dz: f32) -> Spot {
+        let flip = dx < 0.0;
+        let yaw = if flip { dz.atan2(-dx) } else { (-dz).atan2(dx) };
+        Spot { x, z, yaw, flip }
+    }
+    pub fn place(&self) -> M4 {
+        sc(&ry(&tr(&I4, self.x, 0.0, self.z), self.yaw), if self.flip { -1.0 } else { 1.0 }, 1.0, 1.0)
+    }
+    /// the way they face, on the floor (x, z)
+    pub fn forward(&self) -> [f32; 2] {
+        let f = if self.flip { -1.0 } else { 1.0 };
+        [f * self.yaw.cos(), -f * self.yaw.sin()]
+    }
+}
+
+fn rig(spot: &Spot, pose: &Pose, o: &Opts, height: f32) -> Rig {
+    let place = if o.mirror { mul(&sc(&I4, 1.0, -1.0, 1.0), &spot.place()) } else { spot.place() };
     let local = rig_bones(pose, o.time, height);
     let w = |i: usize| mul(&place, &local[i]);
     Rig {
@@ -1503,14 +1745,14 @@ fn occluders(b: &[M4; BONES], height: f32) -> [[f32; 4]; 8] {
     ]
 }
 
-fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &Look) {
-    let r = rig(k, x, pose, o, if look.elite { 1.05 } else { look.height });
+fn draw_fighter(s: &mut Scene, k: usize, spot: &Spot, pose: &Pose, o: &Opts, look: &Look) {
+    let r = rig(spot, pose, o, if look.elite { 1.05 } else { look.height });
     let dim = if o.mirror { 0.55 } else { 1.0 };
     if !look.elite && !look.robot {
         // the skinned body: its bones (pose × bind pose⁻¹), and a draw of it where they stand
         if let Some(mesh) = s.skin_meshes[k].clone() {
-            if s.bones.len() < 2 * BONE_SLOTS {
-                s.bones.resize(2 * BONE_SLOTS, I4);
+            if s.bones.len() < BONE_TOTAL {
+                s.bones.resize(BONE_TOTAL, I4);
             }
             for i in 0..BONES {
                 s.bones[k * BONE_SLOTS + i] = mul(&r.local[i], &mesh.bind_inv[i]);
@@ -2126,7 +2368,9 @@ pub struct Game {
     yaw: f32,
     dist: f32,
     /// each fighter's walk: its phase, where they were last frame, how much they're walking
-    walk: [(f32, f32, f32); 2],
+    walk: [(f32, f32, f32); MAX_FIGHTERS],
+    /// (and where on the floor's depth they were last frame)
+    last_z: [f32; MAX_FIGHTERS],
     /// the last frame's real seconds
     last_dt: f32,
     /// which room they fight in (see ROOMS)
@@ -2134,14 +2378,27 @@ pub struct Game {
     /// the fights found in the history (see find_fights), as of `episodes_at` commits
     pub episodes: Vec<Episode>,
     episodes_at: usize,
-    /// the two fighters' looks: the fight's, or the players picked before it starts
-    looks: [Look; 2],
+    /// the fighters' looks: the fight's, or the players picked before it starts
+    looks: [Look; MAX_FIGHTERS],
     /// bodies made lately, for the looks shown (pointing along the list of fights shows many)
     bodies: Vec<std::rc::Rc<SkinMesh>>,
     /// each fighter's simulated cloth and hair
-    cloth: [Cloth; 2],
+    cloth: [Cloth; MAX_FIGHTERS],
+    /// the arena's battles found in the history (see find_battles), as of `battles_at` commits
+    pub battles: Vec<Battle>,
+    battles_at: usize,
+    /// the arena: who's in the left and right lanes (the two at it), each fighter's place on the
+    /// ring's floor as they walk between the lanes and the ropes, and the move that was shown
+    lanes: [usize; 2],
+    anchor: [[f32; 2]; MAX_FIGHTERS],
+    anchor_at: usize,
     pub scene: Scene,
 }
+
+/// Where the arena's fighters wait their turn: against the ropes at the back of the ring.
+const ROPES: [[f32; 2]; 2] = [[-1.95, -1.55], [1.95, -1.55]];
+/// Each fighter's place when a fight starts: the two lanes, then the ropes.
+const START_ANCHORS: [[f32; 2]; MAX_FIGHTERS] = [[-GAP, 0.0], [GAP, 0.0], ROPES[0], ROPES[1]];
 
 impl Default for Game {
     fn default() -> Self {
@@ -2165,7 +2422,7 @@ pub struct Hud<'a> {
 
 impl Game {
     pub fn new() -> Game {
-        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0)], last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: LOOKS, bodies: Vec::new(), cloth: [Cloth::default(), Cloth::default()], scene: Scene::default() }
+        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0), (0.0, ROPES[0][0], 0.0), (0.0, ROPES[1][0], 0.0)], last_z: [0.0, 0.0, ROPES[0][1], ROPES[1][1]], last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: [LOOKS[0], LOOKS[1], LOOKS[0], LOOKS[1]], bodies: Vec::new(), cloth: Default::default(), battles: Vec::new(), battles_at: usize::MAX, lanes: [0, 1], anchor: START_ANCHORS, anchor_at: usize::MAX, scene: Scene::default() }
     }
 
     pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
@@ -2194,7 +2451,8 @@ impl Game {
         if a == b {
             return false;
         }
-        self.looks = [self.look_of(self.hist.author(a), 0), self.look_of(self.hist.author(b), 1)];
+        self.looks[0] = self.look_of(self.hist.author(a), 0);
+        self.looks[1] = self.look_of(self.hist.author(b), 1);
         let mut f = Fight::new(a, b);
         f.catch_up(&self.hist);
         if self.done {
@@ -2220,7 +2478,8 @@ impl Game {
     pub fn start_episode(&mut self, i: usize) -> bool {
         self.fights();
         let Some(e) = self.episodes.get(i).cloned() else { return false };
-        self.looks = [self.look_of(self.hist.author(e.a), 0), self.look_of(self.hist.author(e.b), 1)];
+        self.looks[0] = self.look_of(self.hist.author(e.a), 0);
+        self.looks[1] = self.look_of(self.hist.author(e.b), 1);
         let mut f = Fight::window(e.a, e.b, e.from, e.until);
         f.catch_up(&self.hist);
         self.fight = Some(f);
@@ -2228,6 +2487,49 @@ impl Game {
         self.clock = 0.0;
         self.playing = true;
         true
+    }
+
+    /// The arena's battles found in the history so far (found again only when it has grown).
+    pub fn battles(&mut self) -> &[Battle] {
+        if self.battles_at != self.hist.len() {
+            self.battles = find_battles(&self.hist);
+            self.battles_at = self.hist.len();
+        }
+        &self.battles
+    }
+
+    /// Replays battle `i` (of `battles()`) in the arena: its stretch of the history, its cast in
+    /// the ring (the first two in the lanes, the rest at the ropes).
+    pub fn start_battle(&mut self, i: usize) -> bool {
+        self.battles();
+        let Some(b) = self.battles.get(i).cloned() else { return false };
+        for (k, &a) in b.cast.iter().enumerate() {
+            self.looks[k] = self.look_of(self.hist.author(a), k);
+        }
+        let mut f = Fight::window_cast(b.cast.clone(), b.from, b.until);
+        f.catch_up(&self.hist);
+        self.fight = Some(f);
+        self.cur = 0;
+        self.clock = 0.0;
+        self.playing = true;
+        self.lanes = [0, 1];
+        self.anchor = START_ANCHORS;
+        self.anchor_at = usize::MAX;
+        true
+    }
+
+    /// The arena: who takes the lanes for this move (the mover and whom it's aimed at; the final
+    /// bell: the winner and the last one down), whoever stands further left on the left.
+    fn arena_lanes(&mut self, mv: Option<&Move>) -> [usize; 2] {
+        let n = self.fight.as_ref().map_or(2, |f| f.fighters.len());
+        let (a, b) = match mv {
+            Some(m) if m.commit != u32::MAX => (m.w, m.t),
+            Some(m) if m.kind == Kind::Final => (if m.winner >= 0 { m.winner as usize } else { m.t }, m.t),
+            _ => (self.lanes[0], self.lanes[1]),
+        };
+        let b = if a == b { (1..n).map(|d| (a + d) % n).find(|&k| self.lanes.contains(&k)).unwrap_or((a + 1) % n) } else { b };
+        self.lanes = if self.anchor[a][0] <= self.anchor[b][0] { [a, b] } else { [b, a] };
+        self.lanes
     }
 
     /// A contributor's fighter here: their own look, and for an AI or a bot near the top of this
@@ -2245,7 +2547,8 @@ impl Game {
     /// Shows two players (by name) in the arena before their fight starts.
     pub fn preview(&mut self, a: &str, b: &str) {
         if self.fight.is_none() {
-            self.looks = [self.look_of(a, 0), self.look_of(b, 1)];
+            self.looks[0] = self.look_of(a, 0);
+            self.looks[1] = self.look_of(b, 1);
         }
     }
 
@@ -2318,6 +2621,28 @@ impl Game {
         let time = self.time as f32;
         let mv = self.fight.as_ref().map(|f| f.moves[self.cur].clone());
         let prev_mv = self.fight.as_ref().and_then(|f| self.cur.checked_sub(1).map(|i| f.moves[i].clone()));
+        // (the arena: the two at it fight in the left and right lanes, as a pair fight's two do,
+        // their move seen as if they were fighters 0 and 1; the rest wait at the ropes)
+        let n = self.fight.as_ref().map_or(2, |f| f.fighters.len());
+        let arena = n > 2;
+        let lanes = if arena { self.arena_lanes(mv.as_ref()) } else { [0, 1] };
+        let out_now = mv.as_ref().map_or([false; MAX_FIGHTERS], |m| m.st.out);
+        let in_lanes = |m: Move| -> Move {
+            if !arena {
+                return m;
+            }
+            let slot = |k: usize| lanes.iter().position(|&l| l == k);
+            let mut v = m.clone();
+            v.w = slot(m.w).unwrap_or(0);
+            v.t = 1 - v.w;
+            v.winner = if m.winner >= 0 { slot(m.winner as usize).map_or(-1, |s| s as i32) } else { -1 };
+            if slot(m.w).is_none() || slot(m.t).is_none() {
+                v.ko = false;
+            }
+            v
+        };
+        let mv = mv.map(in_lanes);
+        let prev_mv = prev_mv.map(in_lanes);
         // (the final scene's camera and light: the winner, and how far in it is)
         let mut focus: Option<(usize, f32)> = None;
         let s = self.clock as f32;
@@ -2588,21 +2913,102 @@ impl Game {
             pose[k][SHR] += f * 0.18 * dip;
         }
 
+        // where each fighter is drawn, and how: a pair fight's two in their lanes; the arena's two at
+        // it in the lanes (walking there from wherever they were), the rest against the ropes,
+        // facing the action, bobbing on their toes; those eliminated, gone
+        let dt = self.last_dt.max(0.0);
+        let mut spots = [Spot::lane(0, -GAP); MAX_FIGHTERS];
+        let mut rpose = [STANCE; MAX_FIGHTERS];
+        let (mut rglow, mut rflash) = ([0f32; MAX_FIGHTERS], [0f32; MAX_FIGHTERS]);
+        let mut shown = [false; MAX_FIGHTERS];
+        if !arena {
+            for k in 0..2 {
+                spots[k] = Spot::lane(k, x[k]);
+                rpose[k] = pose[k];
+                rglow[k] = glow[k];
+                rflash[k] = flash[k];
+                shown[k] = true;
+            }
+        } else {
+            // (a jump along the fight (the scrubber): everyone straight to their places)
+            let jump = self.anchor_at == usize::MAX || (self.cur != self.anchor_at && self.cur != self.anchor_at + 1);
+            self.anchor_at = self.cur;
+            let lane_x = |s: usize| if s == 0 { -GAP } else { GAP };
+            let mid = (x[0] + x[1]) / 2.0;
+            let mut waiting = 0;
+            for k in 0..n {
+                let slot = lanes.iter().position(|&l| l == k);
+                if slot.is_none() && out_now[k] {
+                    continue;
+                }
+                let target = match slot {
+                    Some(s) => [lane_x(s), 0.0],
+                    None => {
+                        waiting += 1;
+                        ROPES[(waiting - 1).min(ROPES.len() - 1)]
+                    }
+                };
+                let a = &mut self.anchor[k];
+                if jump {
+                    *a = target;
+                } else {
+                    let (dx, dz) = (target[0] - a[0], target[1] - a[1]);
+                    let d = (dx * dx + dz * dz).sqrt();
+                    let step = (2.6 * dt).min(d);
+                    if d > 1e-4 {
+                        a[0] += dx / d * step;
+                        a[1] += dz / d * step;
+                    }
+                }
+                shown[k] = true;
+                match slot {
+                    Some(s) => {
+                        let sx = a[0] + (x[s] - lane_x(s));
+                        spots[k] = Spot { x: sx, z: a[1], yaw: 0.0, flip: s == 1 };
+                        rpose[k] = pose[s];
+                        rglow[k] = glow[s];
+                        rflash[k] = flash[s];
+                    }
+                    None => {
+                        // (at the ropes: facing the two at it, bobbing, now and then a fist up)
+                        spots[k] = Spot::facing(a[0], a[1], mid - a[0], -a[1]);
+                        let ph = time * 1.3 + k as f32 * 1.9;
+                        let mut p = STANCE;
+                        p[CROUCH] += 0.06 + 0.05 * (ph * 2.0).sin();
+                        p[TWIST] += 0.12 * (ph * 0.7).sin();
+                        p[LEAN] += 0.05 * (ph * 1.1).sin();
+                        if cheer > 0.4 && (ph * 0.5).sin() > 0.3 {
+                            p[SHR] = 2.6;
+                            p[ELR] = 0.3;
+                        }
+                        rpose[k] = p;
+                    }
+                }
+            }
+            // (the effects follow the two at it where they really are)
+            for s in 0..2 {
+                x[s] = spots[lanes[s]].x;
+            }
+        }
+
         // the footwork: wherever a fighter moves on their feet, they walk (forwards or back), the
         // cycle running with the distance covered so the feet don't skate; not while knocked
         // back, falling or in the air; a jump in place (the scrubber) resets it
-        let dt = self.last_dt.max(0.0);
-        for k in 0..2 {
-            let face = if k == 0 { 1.0 } else { -1.0 };
+        for k in (0..MAX_FIGHTERS).filter(|&k| shown[k]) {
+            let sp = spots[k];
             let w = &mut self.walk[k];
-            let dx = x[k] - w.1;
-            w.1 = x[k];
-            let teleport = dx.abs() > 0.6;
-            let on_feet = pose[k][FALL] == 0.0 && pose[k][Y] < 0.05 && pose[k][LEAN] > -0.3 && flash[k] < 0.05;
+            let (dx, dz) = (sp.x - w.1, sp.z - self.last_z[k]);
+            w.1 = sp.x;
+            self.last_z[k] = sp.z;
+            let d = (dx * dx + dz * dz).sqrt();
+            let teleport = d > 0.6;
+            let p = &mut rpose[k];
+            let on_feet = p[FALL] == 0.0 && p[Y] < 0.05 && p[LEAN] > -0.3 && rflash[k] < 0.05;
+            let f = sp.forward();
             if !teleport && on_feet {
-                w.0 += dx * face / STRIDE * PI;
+                w.0 += (dx * f[0] + dz * f[1]) / STRIDE * PI;
             }
-            let speed = if dt > 0.0 && !teleport { dx.abs() / dt } else { 0.0 };
+            let speed = if dt > 0.0 && !teleport { d / dt } else { 0.0 };
             let target = if on_feet { (speed / 1.2).min(1.0) } else { 0.0 };
             // (it eases in and out over a few frames)
             w.2 += (target - w.2) * (1.0 - (-dt * 16.0).exp());
@@ -2611,21 +3017,23 @@ impl Game {
             }
             let (phase, amount) = (w.0, w.2);
             // (the rig bobs to the draw's time, `time + k × 1.7`: the feet must agree)
-            footwork(&mut pose[k], phase, if on_feet { amount } else { 0.0 }, time + k as f32 * 1.7);
+            footwork(p, phase, if on_feet { amount } else { 0.0 }, time + k as f32 * 1.7);
         }
 
         // the camera: low, following the fighters, shaking on hits
         let mid = (x[0] + x[1]) / 2.0;
         let span = (x[1] - x[0]).abs();
-        let mut want = (4.6 + span * 1.05).max(5.8) - punch * 1.6;
+        let mut want = (4.6 + span * 1.05).max(if arena { 8.4 } else { 5.8 }) - punch * 1.6;
         if let Some((_, k)) = focus {
-            want += (4.4 - want) * k;
+            // (in closer; in the ring, not so close the ropes cross the picture)
+            want += (if arena { 5.6 } else { 4.4 } - want) * k;
         }
         self.dist += (want - self.dist) * if punch > 0.0 { 0.35 } else { 0.08 };
         let sway = (time * 0.23).sin() * 0.06;
-        let mut at_ = [mid * 0.8 + (time * 90.0).sin() * shake, 1.12 + (time * 77.0).cos() * shake, 0.0];
+        // (the arena: the whole ring in the picture, from a little above the ropes)
+        let mut at_ = [mid * if arena { 0.45 } else { 0.8 } + (time * 90.0).sin() * shake, 1.12 + (time * 77.0).cos() * shake, if arena { -0.4 } else { 0.0 }];
         let mut yaw = self.yaw + sway;
-        let mut lift = 0.42;
+        let mut lift = if arena { 1.25 } else { 0.42 };
         if let Some((wi, k)) = focus {
             // (the final scene: round to the winner's front, low, looking up at them, drifting)
             let front = if wi == 0 { 0.8 } else { -0.8 };
@@ -2633,7 +3041,7 @@ impl Game {
             at_[0] += (x[wi] - at_[0]) * k;
             at_[1] += (1.2 - at_[1]) * k;
             yaw += (front + drift - yaw) * k;
-            lift += (-0.12 - lift) * k;
+            lift += (if arena { 0.55 } else { -0.12 } - lift) * k;
             // (the winner on the left third of a wide picture, the stats coming up on the right; on
             // a tall one (a phone held upright) in the middle, the stats below them)
             let side = if asp >= 1.0 { 0.95 } else { 0.0 };
@@ -2653,9 +3061,9 @@ impl Game {
 
         // (each human fighter's body, made when their look changes)
         sc_.skins.clear();
-        for k in 0..2 {
+        for k in 0..MAX_FIGHTERS {
             let look = &self.looks[k];
-            if look.robot || look.elite {
+            if !shown[k] || look.robot || look.elite {
                 sc_.skin_meshes[k] = None;
             } else if sc_.skin_meshes[k].as_ref().map(|m| m.key) != Some(look_key(look)) {
                 // (from the cache of bodies made lately, else made now)
@@ -2721,35 +3129,45 @@ impl Game {
             }
         }
         sc_.env.ground[3] = time;
-        for k in 0..2 {
-            let o = Opts { glow: glow[k], flash: flash[k], time: time + k as f32 * 1.7, mirror: false };
-            draw_fighter(sc_, k, x[k], &pose[k], &o, &self.looks[k]);
-            draw_fighter(sc_, k, x[k], &pose[k], &Opts { mirror: true, ..o }, &self.looks[k]);
+        for k in (0..MAX_FIGHTERS).filter(|&k| shown[k]) {
+            let o = Opts { glow: rglow[k], flash: rflash[k], time: time + k as f32 * 1.7, mirror: false };
+            draw_fighter(sc_, k, &spots[k], &rpose[k], &o, &self.looks[k]);
+            draw_fighter(sc_, k, &spots[k], &rpose[k], &Opts { mirror: true, ..o }, &self.looks[k]);
         }
         // the cloth and the hair: simulated in the world from the bones as posed, then drawn
-        if sc_.bones.len() < 2 * BONE_SLOTS {
-            sc_.bones.resize(2 * BONE_SLOTS, I4);
+        if sc_.bones.len() < BONE_TOTAL {
+            sc_.bones.resize(BONE_TOTAL, I4);
         }
-        sc_.bones[31] = I4; // (the cloth's vertices are placed already: an identity bone)
-        for k in 0..2 {
+        sc_.bones[IDENTITY_BONE] = I4; // (the cloth's vertices are placed already: an identity bone)
+        // (the floor's occlusion: eight spheres a fighter for two, four (hips to head) for more)
+        let per = if arena { 4 } else { 8 };
+        for k in 0..MAX_FIGHTERS {
+            if !shown[k] {
+                sc_.cloth[k].1.clear();
+                continue;
+            }
             let look = &self.looks[k];
             if self.cloth[k].key != look_key(look) {
                 self.cloth[k] = cloth_for(look);
             }
-            let bones = world_bones(k, x[k], &pose[k], time + k as f32 * 1.7, if look.elite { 1.05 } else { look.height });
+            let bones = world_bones(&spots[k], &rpose[k], time + k as f32 * 1.7, if look.elite { 1.05 } else { look.height });
             if self.last_dt > 0.0 || !self.cloth[k].fresh {
                 self.cloth[k].step(&bones, look, self.last_dt);
             }
-            draw_cloth(sc_, k, &self.cloth[k], x[k], glow[k] + flash[k]);
-            sc_.env.occ[k * 8..k * 8 + 8].copy_from_slice(&occluders(&bones, if look.elite { 1.05 } else { look.height }));
+            draw_cloth(sc_, k, &self.cloth[k], &spots[k], rglow[k] + rflash[k]);
+            let balls = occluders(&bones, if look.elite { 1.05 } else { look.height });
+            if (k + 1) * per <= sc_.env.occ.len() {
+                sc_.env.occ[k * per..(k + 1) * per].copy_from_slice(&balls[..per]);
+            }
         }
         // soft shadows under the fighters
-        for k in 0..2 {
-            let f = pose[k][FALL].abs();
+        for k in (0..MAX_FIGHTERS).filter(|&k| shown[k]) {
+            let f = rpose[k][FALL].abs();
             let size = 1.0 + f * 0.9;
-            let off = if k == 0 { -1.0 } else { 1.0 } * f * 0.45;
-            let m = sc(&rx(&at(x[k] + off, 0.006, 0.0), -PI / 2.0), size, 0.75, 1.0);
-            sc_.put(BLEND, QUAD, m, [0.0, 0.0, 0.0, 0.7 / (1.0 + pose[k][Y] * 2.0)], [0.0, DISC, 0.0, 0.0]);
+            // (a fall lies back from the feet: the shadow with it)
+            let fw = spots[k].forward();
+            let m = sc(&rx(&ry(&at(spots[k].x - fw[0] * f * 0.45, 0.006, spots[k].z - fw[1] * f * 0.45), -fw[1].atan2(fw[0])), -PI / 2.0), size, 0.75, 1.0);
+            sc_.put(BLEND, QUAD, m, [0.0, 0.0, 0.0, 0.7 / (1.0 + rpose[k][Y] * 2.0)], [0.0, DISC, 0.0, 0.0]);
         }
         // a super's or a charge's aura: flames rising around the fighter
         if let Some(k) = aura {
@@ -2928,7 +3346,9 @@ fn hash(i: u32) -> f32 {
 // ------------------------------------------------------------ the rooms
 
 /// The rooms to fight in, in the order the page lists them.
-pub const ROOMS: [&str; 6] = ["Server room", "Basement", "Coffee shop", "Bedroom", "Gaming PC", "Rooftop"];
+pub const ROOMS: [&str; 7] = ["Server room", "Basement", "Coffee shop", "Bedroom", "Gaming PC", "Rooftop", "Ring"];
+/// The arena's room: a wrestling ring under the lights, a crowd all round.
+pub const RING: usize = 6;
 
 fn hsv(h: f32, s: f32, v: f32) -> V3 {
     let h = h.rem_euclid(1.0) * 6.0;
@@ -3003,8 +3423,114 @@ fn room(s: &mut Scene, id: usize, t: f32, cheer: f32) {
         2 => coffee_shop(s, t, cheer),
         3 => bedroom(s, t, cheer),
         4 => gaming_pc(s, t, cheer),
-        _ => rooftop(s, t, cheer),
+        5 => rooftop(s, t, cheer),
+        _ => ring(s, t, cheer),
     }
+}
+
+/// The ring: a raised square of canvas, the apron below it, a post at each corner with its
+/// padded turnbuckles, three ropes a side (red, white, blue), steps up at a corner; round it the
+/// barricade, the floor, the crowd in tiers on its feet when it's loud (camera flashes going off),
+/// a lighting rig over the ring, the big screen at the back above the entrance.
+fn ring(s: &mut Scene, t: f32, cheer: f32) {
+    let mut env = Env::new([0.012, 0.012, 0.02], 34.0, [0.15, 1.0, 0.35], [0.95, 0.92, 0.88], [0.06, 0.06, 0.09], [0.02, 0.02, 0.025]);
+    // (the rig's lamps over each corner, and the screen's glow)
+    for (x, z) in [(-3.0f32, -3.0f32), (3.0, -3.0), (-3.0, 3.0), (3.0, 3.0)] {
+        env.light([x, 5.2, z], 9.0, [1.1, 1.05, 0.95]);
+    }
+    env.light([0.0, 5.0, -12.0], 12.0, [0.4, 0.5, 1.2]);
+    s.env = env;
+    const H: f32 = 3.3; // (the posts' distance from the middle: a ring 6.6 across)
+    const DROP: f32 = 1.2; // (how far the ring stands above the arena floor)
+    // the canvas (its own pattern, the floor's variant 6), the apron down to the floor
+    s.put(OPAQUE, QUAD, sc(&rx(&at(0.0, 0.003, 0.0), -PI / 2.0), 2.0 * H + 0.3, 2.0 * H + 0.3, 1.0), [0.82, 0.82, 0.8, 1.0], [0.0, FLOOR, 0.15, 6.0]);
+    bx(s, [0.0, -DROP / 2.0, 0.0], [2.0 * H + 0.4, DROP, 2.0 * H + 0.4], [0.025, 0.025, 0.03], 0.3);
+    for (sx, sz, w, d) in [(0.0f32, H + 0.2, 2.0 * H + 0.42, 0.02f32), (0.0, -H - 0.2, 2.0 * H + 0.42, 0.02), (H + 0.2, 0.0, 0.02, 2.0 * H + 0.42), (-H - 0.2, 0.0, 0.02, 2.0 * H + 0.42)] {
+        bx(s, [sx, -0.12, sz], [w, 0.08, d], [0.1, 0.2, 0.75], 0.5); // (the apron's trim)
+    }
+    // the posts and their turnbuckles: a red corner, a blue one, two neutral
+    let pads = [[0.8, 0.05, 0.04], [0.06, 0.15, 0.8], [0.85, 0.85, 0.85], [0.85, 0.85, 0.85]];
+    for (i, (x, z)) in [(-H, H), (H, -H), (-H, -H), (H, H)].into_iter().enumerate() {
+        cyl(s, [x, 0.45, z], 0.16, 1.9, [0.55, 0.56, 0.6], 1.3);
+        for h in [0.5f32, 0.9, 1.3] {
+            s.lit(SPHERE, sc(&at(x - x.signum() * 0.07, h, z - z.signum() * 0.07), 0.2, 0.26, 0.2), pads[i], 0.0, 0.25);
+        }
+    }
+    // the ropes: red at the bottom, white, blue at the top
+    let ropes = [(0.5f32, [0.75f32, 0.06, 0.05]), (0.9, [0.9, 0.9, 0.9]), (1.3, [0.08, 0.18, 0.8])];
+    for (h, c) in ropes {
+        let sag = 0.03 + 0.02 * cheer * (t * 9.0).sin();
+        for z in [-H, H] {
+            pipe(s, [0.0, h - sag, z], 2.0 * H, 0.045, c, 0.6);
+        }
+        for x in [-H, H] {
+            s.lit(CYL, sc(&rx(&at(x, h - sag, 0.0), PI / 2.0), 0.045, 2.0 * H, 0.045), c, 0.0, 0.6);
+        }
+    }
+    // the steps up, at the near right corner
+    for i in 0..3 {
+        let fi = i as f32;
+        bx(s, [H + 0.75, -DROP + 0.2 + fi * 0.33, H - 0.2 - fi * 0.0], [0.8, 0.4 + fi * 0.0, 0.9 - fi * 0.25], [0.12, 0.12, 0.14], 0.4);
+    }
+    // the arena floor, the barricade round the ring
+    s.put(OPAQUE, QUAD, sc(&rx(&at(0.0, -DROP, -4.0), -PI / 2.0), 60.0, 40.0, 1.0), [0.05, 0.05, 0.06, 1.0], [0.0, FLOOR, 0.3, 3.0]);
+    for (sx, sz, w, d) in [(0.0f32, -7.0f32, 15.0, 0.15f32), (-7.5, 0.0, 0.15, 14.0), (7.5, 0.0, 0.15, 14.0)] {
+        bx(s, [sx, -DROP + 0.55, sz], [w, 1.1, d], [0.08, 0.08, 0.1], 0.6);
+    }
+    // the crowd: rows rising away from the ring (behind and to the sides), on their feet when
+    // it's loud, now and then a camera flash
+    let mut i = 0u32;
+    for row in 0..7 {
+        let rf = row as f32;
+        let (dist, y) = (8.4 + rf * 1.1, -DROP + 0.4 + rf * 0.7);
+        bx(s, [0.0, y - 0.45, -dist], [2.0 * dist + 2.0, 0.9, 1.0], [0.04, 0.04, 0.05], 0.1); // (the tier)
+        for side in 0..3 {
+            let count = if side == 0 { 22 + row * 2 } else { 12 + row };
+            for j in 0..count {
+                i += 1;
+                if hash(i * 7 + 3) < 0.12 {
+                    continue; // (an empty seat)
+                }
+                let f = (j as f32 + 0.5 + (hash(i) - 0.5) * 0.4) / count as f32;
+                let (px, pz) = match side {
+                    0 => (-dist + f * 2.0 * dist, -dist),
+                    1 => (-dist, -dist + f * dist * 1.6),
+                    _ => (dist, -dist + f * dist * 1.6),
+                };
+                let up = cheer * (0.12 + 0.1 * ((t * 7.0 + hash(i + 5) * 20.0).sin().max(0.0)));
+                let shirt = hsv(hash(i + 9), 0.35 + 0.4 * hash(i + 11), 0.18 + 0.35 * hash(i + 13));
+                bx(s, [px, y + 0.25 + up, pz], [0.38, 0.55, 0.28], shirt, 0.05);
+                ell(s, [px, y + 0.65 + up, pz], [0.2, 0.24, 0.2], shade([0.55, 0.4, 0.3], 0.4 + 0.8 * hash(i + 17)), 0.1);
+                if hash(i + ((t * 5.0) as u32) * 131) > 0.9985 {
+                    s.glow([px, y + 0.75 + up, pz + 0.2], 0.6, [1.0, 1.0, 1.0], 0.9);
+                }
+            }
+        }
+    }
+    // the lighting rig over the ring: a square truss, its lamps over each corner
+    for z in [-3.2f32, 3.2] {
+        bx(s, [0.0, 5.6, z], [7.0, 0.25, 0.25], [0.18, 0.18, 0.2], 0.8);
+    }
+    for x in [-3.2f32, 3.2] {
+        bx(s, [x, 5.6, 0.0], [0.25, 0.25, 7.0], [0.18, 0.18, 0.2], 0.8);
+    }
+    for (x, z) in [(-3.0f32, -3.0f32), (3.0, -3.0), (-3.0, 3.0), (3.0, 3.0)] {
+        cyl(s, [x, 5.35, z], 0.32, 0.4, [0.1, 0.1, 0.12], 0.5);
+        lamp(s, CYL, [x, 5.14, z], [0.26, 0.02, 0.26], [3.0, 2.9, 2.6]);
+        s.glow([x, 5.1, z], 1.2, [1.0, 0.95, 0.85], 0.35);
+    }
+    // the big screen over the entrance at the back: a ring of branches merging, pulsing
+    let screen = [0.0, 8.8, -17.0];
+    bx(s, [screen[0], screen[1], screen[2] - 0.2], [9.4, 4.4, 0.3], [0.05, 0.05, 0.06], 0.4);
+    panel(s, [screen[0], screen[1], screen[2] - 0.03], 9.0, 4.0, [0.04, 0.06, 0.16], UNLIT, 0.0);
+    for b in 0..6 {
+        let a = b as f32 / 6.0 * 2.0 * PI + t * 0.4;
+        let p = [screen[0] + a.cos() * 1.3, screen[1] + a.sin() * 1.3, screen[2] + 0.05];
+        s.glow(p, 0.7, hsv(b as f32 / 6.0, 0.7, 1.0), 0.6 + 0.3 * (t * 3.0 + b as f32).sin());
+    }
+    s.glow([screen[0], screen[1], screen[2] + 0.06], 1.4 + cheer * 0.6, [1.0, 0.85, 0.4], 0.8);
+    // the entrance ramp, down to the ring
+    bx(s, [0.0, -DROP + 0.25, -11.5], [2.4, 0.5, 6.0], [0.06, 0.06, 0.08], 0.5);
 }
 
 /// Server room: racks of blinking lights (they panic on the big hits), cold strip lights, a red
@@ -3564,8 +4090,8 @@ mod tests {
         // (ann's stake is her 2 files; bob now holds one of them: half her health)
         assert_eq!(m.dmg, 50);
         assert!(!m.block);
-        assert_eq!(f.state().hp, [50, HP]);
-        assert_eq!(f.state().held, [1, 1]);
+        assert_eq!(f.state().hp[..2], [50, HP]);
+        assert_eq!(f.state().held[..2], [1, 1]);
     }
 
     #[test]
@@ -3688,7 +4214,7 @@ mod tests {
         // (bob holds none of the files he fought over: ann took a.rs back, he deleted b.rs)
         let end = fight.moves.last().unwrap();
         assert!(end.by_health && end.winner == 1);
-        assert_eq!(end.st.held, [0, 1]);
+        assert_eq!(end.st.held[..2], [0, 1]);
     }
 
     #[test]
@@ -3779,7 +4305,7 @@ mod tests {
         let look = cloth_look();
         let mut c = cloth_for(&look);
         assert!(c.strands.len() >= 13 + 2 + 2 && c.sheets.len() == 1);
-        let bones = world_bones(0, 0.0, &STANCE, 0.0, 1.0);
+        let bones = world_bones(&Spot::lane(0, 0.0), &STANCE, 0.0, 1.0);
         for _ in 0..240 {
             c.step(&bones, &look, 1.0 / 60.0);
         }
@@ -3804,7 +4330,7 @@ mod tests {
         assert!(bottom < top - 0.1);
         // moving the fighter swings it; standing still again, it settles
         let before = c.strands[0].pts.last().copied().unwrap();
-        let moved = world_bones(0, 0.3, &STANCE, 0.0, 1.0);
+        let moved = world_bones(&Spot::lane(0, 0.3), &STANCE, 0.0, 1.0);
         for _ in 0..6 {
             c.step(&moved, &look, 1.0 / 60.0);
         }
@@ -3817,7 +4343,7 @@ mod tests {
         let settled = c.strands[0].pts.last().copied().unwrap();
         assert!((settled[0] - before[0] - 0.3).abs() < 0.03, "{} {}", settled[0], before[0]);
         // a jump (the playhead) starts it afresh where they are
-        let far = world_bones(0, 3.0, &STANCE, 0.0, 1.0);
+        let far = world_bones(&Spot::lane(0, 3.0), &STANCE, 0.0, 1.0);
         c.step(&far, &look, 1.0 / 60.0);
         assert!((c.strands[0].pts[0][0] - world(&far[B_HEAD], c.strands[0].rest[0])[0]).abs() < 1e-4);
     }
@@ -3898,6 +4424,99 @@ mod tests {
     }
 
     #[test]
+    fn battles_of_three_or_more_are_found() {
+        // (ann, bob and cat each overwrite each other's work on the same files, a day apart)
+        let day = 86400.0;
+        let mut h = History::default();
+        h.add(0.0, "ann", &[("a.rs", 0), ("b.rs", 0)]);
+        let who = ["bob", "cat", "ann", "cat", "bob", "ann", "cat"];
+        for (i, w) in who.iter().enumerate() {
+            h.add((i + 1) as f64 * day, w, &[(if i % 2 == 0 { "a.rs" } else { "b.rs" }, 1)]);
+        }
+        let b = find_battles(&h);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].cast.len(), 3);
+        assert_eq!(b[0].authors, 3);
+        assert!(b[0].exchanges >= BATTLE_MIN);
+        // (two authors alone: a pair fight, not a battle)
+        let mut h2 = History::default();
+        h2.add(0.0, "ann", &[("a.rs", 0)]);
+        for i in 0..8 {
+            h2.add((i + 1) as f64 * day, if i % 2 == 0 { "bob" } else { "ann" }, &[("a.rs", 1)]);
+        }
+        assert!(find_battles(&h2).is_empty());
+    }
+
+    #[test]
+    fn the_arena_eliminates_until_one_is_left() {
+        // (ann holds a, b, c; bob d, e, f; cat g, h, i. Cat takes all of ann's, then all of bob's)
+        let day = 86400.0;
+        let mut h = History::default();
+        h.add(0.0, "ann", &[("a", 0), ("b", 0), ("c", 0)]);
+        h.add(1.0, "bob", &[("d", 0), ("e", 0), ("f", 0)]);
+        h.add(2.0, "cat", &[("g", 0), ("h", 0), ("i", 0)]);
+        h.add(10.0 * day, "cat", &[("a", 1), ("b", 1), ("c", 1)]);
+        h.add(11.0 * day, "bob", &[("g", 1)]);
+        h.add(12.0 * day, "cat", &[("d", 1), ("e", 1), ("f", 1), ("g", 1)]);
+        h.add(13.0 * day, "ann", &[("a", 1)]);
+        let (ann, bob, cat) = (h.author_index("ann").unwrap(), h.author_index("bob").unwrap(), h.author_index("cat").unwrap());
+        let mut f = Fight::cast(vec![ann, bob, cat]);
+        f.catch_up(&h);
+        assert!(f.arena());
+        // (cat's first blow is aimed at ann and wipes her out: she's eliminated, no new round)
+        let first = f.moves.iter().find(|m| m.w == 2 && m.n > 0).unwrap();
+        assert_eq!(first.t, 0);
+        assert!(first.ko && first.st.out[0]);
+        assert!(!f.moves.iter().any(|m| m.kind == Kind::Round && m.round > 1));
+        // (then bob: the last one standing has won, at once; ann's later commit plays no part)
+        assert!(f.over);
+        let end = f.moves.last().unwrap();
+        assert_eq!(end.kind, Kind::Final);
+        assert_eq!(end.winner, 2);
+        assert!(end.by_rounds);
+        assert_eq!(end.st.out[..3], [true, true, false]);
+        assert_eq!(end.st.rounds[2], 2);
+        let stats = f.stats();
+        assert_eq!(stats.len(), 3);
+        assert_eq!(stats[2].wipe_outs, 2);
+    }
+
+    #[test]
+    fn the_arena_stages_its_cast_in_the_ring() {
+        // (four authors fighting over the same files: drawn in the ring, two at it, two waiting)
+        let day = 86400.0;
+        let mut g = Game::new();
+        g.add_commit(0.0, "ann", &[("a.rs", 0), ("b.rs", 0), ("c.rs", 0), ("d.rs", 0)]);
+        let blows = [("bob", "a.rs"), ("cat", "b.rs"), ("dan", "c.rs"), ("ann", "a.rs"), ("cat", "a.rs"), ("dan", "b.rs"), ("bob", "c.rs"), ("ann", "b.rs"), ("cat", "c.rs"), ("dan", "a.rs")];
+        for (i, (w, p)) in blows.iter().enumerate() {
+            g.add_commit((i + 1) as f64 * day, w, &[(p, 1)]);
+        }
+        g.set_done(true);
+        assert!(!g.battles().is_empty());
+        assert_eq!(g.battles()[0].cast.len(), 4);
+        assert!(g.start_battle(0));
+        g.room = RING;
+        for i in 0..240 {
+            g.advance(1.0 / 30.0);
+            g.build(16.0 / 9.0);
+            assert!(g.scene.parts.iter().all(|p| p.m.iter().all(|v| v.is_finite())));
+            if i == 120 {
+                // (four drawn: humans as skinned bodies (each drawn and reflected), robots in parts)
+                let shown = (0..4).filter(|&k| g.scene.skins.iter().any(|s| s.0 == k) || g.looks[k].robot || g.looks[k].elite).count();
+                assert_eq!(shown, 4);
+            }
+        }
+        // (the ones waiting stand at the ropes, facing in; the two at it in the lanes)
+        let lanes = g.lanes;
+        for k in (0..4).filter(|k| !lanes.contains(k)) {
+            assert!(g.anchor[k][1] < -1.0, "{k} at {:?}", g.anchor[k]);
+        }
+        for k in lanes {
+            assert!(g.anchor[k][1].abs() < 0.5);
+        }
+    }
+
+    #[test]
     fn a_knockdown_falls_lands_and_settles() {
         let start = mix(&STANCE, &pose_of("hit"), 0.8);
         let at = |t: f32| knockdown(t, 0.6, &start);
@@ -3930,7 +4549,7 @@ mod tests {
         let mut f = Fight::new(0, 1);
         f.catch_up(&h);
         f.finish();
-        let [ann, bob] = f.stats();
+        let [ann, bob] = f.stats()[..] else { panic!("two fighters") };
         assert_eq!((ann.commits, bob.commits), (2, 2));
         assert_eq!((ann.overwrites, bob.overwrites), (1, 2));
         assert_eq!((ann.files, bob.files), (1, 4));
@@ -4175,9 +4794,9 @@ mod tests {
         assert!(!g.look_of("dependabot[bot]", 1).elite && g.look_of("dependabot[bot]", 1).robot);
         assert!(!g.look_of("Person 3", 1).elite);
         // every build draws, mirrored or not
-        g.looks = [g.look_of("claude[bot]", 0), g.look_of("dependabot[bot]", 1)];
+        g.looks[0] = g.look_of("claude[bot]", 0); g.looks[1] = g.look_of("dependabot[bot]", 1);
         g.build(1.5);
-        g.looks = [g.look_of("Person 3", 0), g.look_of("Agent Smith", 1)];
+        g.looks[0] = g.look_of("Person 3", 0); g.looks[1] = g.look_of("Agent Smith", 1);
         g.build(1.5);
         assert!(g.scene.parts.iter().all(|p| p.m.iter().all(|v| v.is_finite())));
     }

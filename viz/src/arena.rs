@@ -12,7 +12,7 @@
 //! with `add_commit`, starts a fight, and calls `frame(dt)` from requestAnimationFrame; the HUD
 //! (bars, names, announcer) is HTML over the canvas, from `hud()`.
 
-use gitjourney_core::fighter::{Game, Kind, Part, SkinVert, BONE_SLOTS, MESHES, ROOMS};
+use gitjourney_core::fighter::{Game, Kind, Part, SkinVert, BONE_TOTAL, MAX_FIGHTERS, MESHES, ROOMS};
 use wasm_bindgen::prelude::*;
 
 const SHADER: &str = r#"
@@ -80,7 +80,7 @@ fn vs(i: VI) -> VO {
 }
 
 // the skinned bodies: each vertex follows up to four bones (their pose × their bind pose⁻¹)
-@group(1) @binding(0) var<uniform> bones: array<mat4x4<f32>, 32>;
+@group(1) @binding(0) var<uniform> bones: array<mat4x4<f32>, 72>;
 
 struct SI {
     @location(0) pos: vec3<f32>,
@@ -294,6 +294,9 @@ fn floor_h(q: vec2<f32>, variant: f32, fw: f32) -> f32 {
         return noise(q * 7.0) * 0.12 + noise(q * 31.0) * 0.06 - smoothstep(0.85, 0.95, noise(q * 13.0)) * 0.1;
     } else if (variant < 4.5) {
         return hash2(floor(q * 90.0)) * 0.08 + noise(q * 25.0) * 0.08;
+    } else if (variant > 5.5) {
+        // (canvas: its weave, and the give of the boards under it)
+        return (sin(q.x * 300.0) * sin(q.y * 300.0)) * 0.02 * (1.0 - smoothstep(0.004, 0.01, fw)) + noise(q * 4.0) * 0.04;
     }
     return 0.0;
 }
@@ -416,6 +419,8 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
             rough = mix(0.88, 0.3, smoothstep(0.62, 0.8, noise(q * 0.35 + 9.0)));
         } else if (variant < 4.5) {
             rough = 1.0; // carpet
+        } else if (variant > 5.5) {
+            rough = 0.88; // canvas
         } else {
             rough = 0.06; // black glass
         }
@@ -444,6 +449,13 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
             spec = spec * (0.5 + stain);
         } else if (variant < 4.5) {
             albedo = albedo * (0.8 + 0.35 * hash2(floor(q * 90.0))) * (0.9 + 0.2 * noise(q * 2.0));
+        } else if (variant > 5.5) {
+            // a ring's canvas: worn pale cloth, scuffed darker where they've fought, a centre mark
+            let wear = noise(q * 1.7) * 0.6 + noise(q * 6.0) * 0.4;
+            let scuff = smoothstep(0.55, 0.8, noise(q * 0.9 + 4.0)) * (1.0 - smoothstep(1.5, 3.2, length(q)));
+            let mark = 1.0 - smoothstep(0.02, 0.02 + fwq * 1.5, abs(length(q) - 1.2));
+            albedo = albedo * (0.9 + 0.12 * wear) * (1.0 - 0.25 * scuff);
+            albedo = mix(albedo, vec3<f32>(0.1, 0.18, 0.6), mark * 0.7);
         } else {
             // black glass with an RGB grid
             let g = max(lines(q.x, 1.0, 0.02, fwq), lines(q.y, 1.0, 0.02, fwq));
@@ -717,10 +729,10 @@ pub struct Arena {
     skin_pipeline: wgpu::RenderPipeline,
     bones: wgpu::Buffer,
     bones_group: wgpu::BindGroup,
-    skin_gpu: [Option<(u64, wgpu::Buffer, wgpu::Buffer, u32)>; 2],
+    skin_gpu: [Option<(u64, wgpu::Buffer, wgpu::Buffer, u32)>; MAX_FIGHTERS],
     /// each fighter's simulated cloth: its vertex and index buffers (rewritten every frame), their
     /// sizes, the triangles' count this frame
-    cloth_gpu: [Option<(wgpu::Buffer, wgpu::Buffer, usize, usize, u32)>; 2],
+    cloth_gpu: [Option<(wgpu::Buffer, wgpu::Buffer, usize, usize, u32)>; MAX_FIGHTERS],
     skin_instances: wgpu::Buffer,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -734,6 +746,12 @@ pub struct Arena {
     dpr: f32,
     problem: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
+
+/// The skinned draws a frame: each fighter's body and cloth, each drawn and reflected.
+const SKIN_DRAWS: usize = 4 * MAX_FIGHTERS;
+/// The bones the shader's array holds (BONE_TOTAL of them used; a round size).
+const BONES_IN_SHADER: usize = 72;
+const _: () = assert!(BONE_TOTAL <= BONES_IN_SHADER);
 
 fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
@@ -839,7 +857,7 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
     };
     let pipelines = [pipeline(None, true, "opaque"), pipeline(Some(wgpu::BlendState::ALPHA_BLENDING), false, "blended"), pipeline(Some(additive), false, "glows")];
     // the skinned bodies' pipeline: bones in a second bind group
-    let bones = device.create_buffer(&wgpu::BufferDescriptor { label: Some("bones"), size: (2 * BONE_SLOTS * 64) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let bones = device.create_buffer(&wgpu::BufferDescriptor { label: Some("bones"), size: (BONES_IN_SHADER * 64) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     let bones_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("bones"),
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -872,13 +890,13 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
         multiview: None,
         cache: None,
     });
-    let skin_instances = instance_buffer(&device, 8);
+    let skin_instances = instance_buffer(&device, SKIN_DRAWS);
     let (verts, mesh_ranges) = meshes();
     let vertices = device.create_buffer(&wgpu::BufferDescriptor { label: Some("meshes"), size: (verts.len() * 24) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     queue.write_buffer(&vertices, 0, bytes_of(&verts));
     let capacity = 4096;
     let instances = instance_buffer(&device, capacity);
-    Ok(Arena { game: Game::new(), surface, device, queue, config, pipelines, skin_pipeline, bones, bones_group, skin_gpu: [None, None], cloth_gpu: [None, None], skin_instances, uniforms, bind_group, vertices, mesh_ranges, instances, capacity, samples, targets: None, backend, dpr: 1.0, problem })
+    Ok(Arena { game: Game::new(), surface, device, queue, config, pipelines, skin_pipeline, bones, bones_group, skin_gpu: Default::default(), cloth_gpu: Default::default(), skin_instances, uniforms, bind_group, vertices, mesh_ranges, instances, capacity, samples, targets: None, backend, dpr: 1.0, problem })
 }
 
 #[wasm_bindgen]
@@ -953,6 +971,29 @@ impl Arena {
     pub fn start_fight(&mut self, i: u32) -> bool {
         self.game.start_episode(i as usize)
     }
+    /// The arena's battles in the history: one a line, tab-separated: index, the cast (`|`
+    /// between them, most involved first), how many took part in all, start, end (unix seconds),
+    /// exchanges, each of the cast's hits (`|`), commits in its stretch, the files most fought over
+    /// (`|`).
+    pub fn battles(&mut self) -> String {
+        let n = self.game.battles().len();
+        let mut out = String::with_capacity(n * 100);
+        for (i, b) in self.game.battles.iter().enumerate() {
+            let cast: Vec<&str> = b.cast.iter().map(|&a| self.game.hist.author(a)).collect();
+            let hits: Vec<String> = b.hits.iter().map(|h| h.to_string()).collect();
+            let files: Vec<&str> = b.files.iter().map(|&(p, _)| self.game.hist_path(p)).collect();
+            out.push_str(&format!("{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", cast.join("|"), b.authors, b.start, b.end, b.exchanges, hits.join("|"), b.until - b.from, files.join("|")));
+        }
+        out
+    }
+    /// Replays battle `i` (an index from `battles()`) in the arena.
+    pub fn start_battle(&mut self, i: u32) -> bool {
+        self.game.start_battle(i as usize)
+    }
+    /// The fighters in the fight now (their names, one a line): two, or the arena's cast.
+    pub fn cast(&self) -> String {
+        self.game.fight().map(|f| f.fighters.iter().map(|&a| self.game.hist.author(a)).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+    }
     /// Shows two players in the arena before their fight: each contributor's own fighter.
     pub fn preview(&mut self, p1: &str, p2: &str) {
         self.game.preview(p1, p2);
@@ -1012,6 +1053,13 @@ impl Arena {
         o.extend([h.mv.map_or(0.0, |m| m.heal as f64), h.mv.map_or(1.0, |m| m.combo as f64), h.mv.map_or(0.0, |m| m.evade as f64)]);
         // (then the files each holds, and the most they've held this round: their health)
         o.extend([s.held[0] as f64, s.held[1] as f64, s.peak[0] as f64, s.peak[1] as f64]);
+        // (then the arena's (36 on): how many fight, then each one's health, files held and the
+        // most held, whether they're out, eliminations, commits, score; then the move's target)
+        o.push(s.n as f64);
+        for k in 0..MAX_FIGHTERS {
+            o.extend([s.hp[k] as f64, s.held[k] as f64, s.peak[k] as f64, if s.out[k] { 1.0 } else { 0.0 }, s.rounds[k] as f64, s.commits[k] as f64, s.score[k] as f64]);
+        }
+        o.push(h.mv.map_or(1.0, |m| m.t as f64));
         o
     }
     /// Each fighter's numbers for the end card, in git's terms, as JSON: [{commits, overwrites, …}, {…}].
@@ -1023,8 +1071,7 @@ impl Arena {
                 s.commits, s.overwrites, s.files, s.deleted, s.wipe_outs, s.held, s.stake, s.edit_war, s.fastest_reply, s.best_streak, s.force_pushes, s.rebases, s.reverts, s.undos, s.hotfixes, s.typo_fixes
             )
         };
-        let st = f.stats();
-        format!("[{},{}]", one(&st[0]), one(&st[1]))
+        format!("[{}]", f.stats().iter().map(one).collect::<Vec<_>>().join(","))
     }
     /// Move `i`'s overwritten files (the first few), '\n'-separated.
     pub fn move_files(&self, i: u32) -> String {
@@ -1058,7 +1105,7 @@ impl Arena {
         }
         // the skinned bodies: each fighter's uploaded when their look changes; the bones and the
         // draws every frame
-        for k in 0..2 {
+        for k in 0..MAX_FIGHTERS {
             match &scene.skin_meshes[k] {
                 None => self.skin_gpu[k] = None,
                 Some(mesh) if self.skin_gpu[k].as_ref().map(|g| g.0) != Some(mesh.key) => {
@@ -1071,7 +1118,7 @@ impl Arena {
                 _ => {}
             }
         }
-        for k in 0..2 {
+        for k in 0..MAX_FIGHTERS {
             let (verts, idx) = &scene.cloth[k];
             if idx.is_empty() {
                 if let Some(c) = self.cloth_gpu[k].as_mut() {
@@ -1090,10 +1137,10 @@ impl Arena {
             self.queue.write_buffer(&c.1, 0, bytes_of(idx));
             c.4 = idx.len() as u32;
         }
-        if scene.bones.len() >= 2 * BONE_SLOTS {
-            self.queue.write_buffer(&self.bones, 0, bytes_of(&scene.bones[..2 * BONE_SLOTS]));
+        if scene.bones.len() >= BONE_TOTAL {
+            self.queue.write_buffer(&self.bones, 0, bytes_of(&scene.bones[..BONE_TOTAL]));
         }
-        let skin_parts: Vec<Part> = scene.skins.iter().take(8).map(|s| s.1).collect();
+        let skin_parts: Vec<Part> = scene.skins.iter().take(SKIN_DRAWS).map(|s| s.1).collect();
         if !skin_parts.is_empty() {
             self.queue.write_buffer(&self.skin_instances, 0, bytes_of(&skin_parts));
         }
@@ -1176,11 +1223,11 @@ impl Arena {
                     pass.set_pipeline(&self.skin_pipeline);
                     pass.set_bind_group(1, &self.bones_group, &[]);
                     pass.set_vertex_buffer(1, self.skin_instances.slice(..));
-                    for (j, (slot, _)) in scene.skins.iter().take(8).enumerate() {
-                        let buffers = if *slot < 2 {
+                    for (j, (slot, _)) in scene.skins.iter().take(SKIN_DRAWS).enumerate() {
+                        let buffers = if *slot < MAX_FIGHTERS {
                             self.skin_gpu[*slot].as_ref().map(|g| (&g.1, &g.2, g.3))
                         } else {
-                            self.cloth_gpu[*slot - 2].as_ref().map(|g| (&g.0, &g.1, g.4))
+                            self.cloth_gpu[*slot - MAX_FIGHTERS].as_ref().map(|g| (&g.0, &g.1, g.4))
                         };
                         if let Some((vb, ib, n)) = buffers {
                             if n > 0 {

@@ -6,6 +6,10 @@
 export const CALLS = {
   /** a round starts: a branch of its own */
   round: (n) => ({ text: `git checkout -b round-${n}`, say: `Round ${n}. New branch.` }),
+  /** the arena opens: everyone's branches merged at once */
+  royal: () => ({ text: 'git merge -s octopus', say: 'Battle royal! Octopus merge!' }),
+  /** the arena: someone wiped out is out, their branch deleted */
+  eliminated: (name) => ({ text: `git branch -D ${name}`, say: `${name} is eliminated! Branch deleted!` }),
   /** then they go at it */
   fight: () => ({ text: 'MERGE CONFLICT!', say: 'Merge conflict!' }),
   /** a wipe-out: none of their files left; with all of the winner's still theirs, a clean tree */

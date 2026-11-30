@@ -34,6 +34,12 @@ let resume = null; // the fight to pick up again when the history reloads (the p
 let shownHud = '', shownCaption = -2;
 // the fights found in the history (see core's find_fights), the one playing, when last looked for
 let fights = [], current = null, fightsAt = -1, fightsTime = 0;
+// the arena's battles (3+ contributors: see core's find_battles), and which list the picker shows
+let battles = [], mode = 'pair';
+/** The arena's room (the wrestling ring: core's RING), and its name for the caption. */
+const RING = 6, RING_NAME = 'The ring · battle royal';
+/** Everyone in fight `f`: a pair's two, a battle's cast. */
+const castOf = (f) => f.cast ?? [f.a, f.b];
 
 async function ensureArena() {
   if (arena) return arena;
@@ -130,9 +136,16 @@ function refreshFights(force = false) {
     const [i, a, b, start, end, ex, ha, hb, commits, files] = l.split('\t');
     return { i: +i, a, b, start: +start, end: +end, ex: +ex, hits: [+ha, +hb], commits: +commits, files: files ? files.split('|') : [] };
   });
-  // (the player filter: everyone in a fight, most fights first)
+  battles = arena.battles().split('\n').filter(Boolean).map((l) => {
+    const [i, cast, authors, start, end, ex, hits, commits, files] = l.split('\t');
+    const c = cast.split('|');
+    return { arena: true, i: +i, cast: c, a: c[0], b: c[1], authors: +authors, start: +start, end: +end, ex: +ex, hits: hits.split('|').map(Number), commits: +commits, files: files ? files.split('|') : [] };
+  });
+  el('gf-mode-arena').textContent = `Arena · ${fmt.format(battles.length)}`;
+  el('gf-mode-pair').textContent = `Pair fights · ${fmt.format(fights.length)}`;
+  // (the player filter: everyone in a fight of the list shown, most fights first)
   const count = new Map();
-  for (const f of fights) for (const n of [f.a, f.b]) count.set(n, (count.get(n) ?? 0) + 1);
+  for (const f of listed()) for (const n of castOf(f)) count.set(n, (count.get(n) ?? 0) + 1);
   const who = el('gf-who');
   const keep = who.value;
   const people = [...count].sort((x, y) => y[1] - x[1]);
@@ -149,9 +162,10 @@ function syncVs() {
   const who = el('gf-who').value, vs = el('gf-vs');
   const keep = vs.value;
   const count = new Map();
-  for (const f of fights) {
-    if (who && f.a !== who && f.b !== who) continue;
-    for (const n of who ? [f.a === who ? f.b : f.a] : [f.a, f.b]) count.set(n, (count.get(n) ?? 0) + 1);
+  for (const f of listed()) {
+    const c = castOf(f);
+    if (who && !c.includes(who)) continue;
+    for (const n of c) if (n !== who) count.set(n, (count.get(n) ?? 0) + 1);
   }
   vs.textContent = '';
   vs.append(new Option('anyone', ''));
@@ -161,18 +175,21 @@ function syncVs() {
 
 const SORTS = {
   big: (x, y) => y.ex - x.ex,
-  close: (x, y) => Math.abs(x.hits[0] - x.hits[1]) / x.ex - Math.abs(y.hits[0] - y.hits[1]) / y.ex || y.ex - x.ex,
+  close: (x, y) => (Math.max(...x.hits) - Math.min(...x.hits)) / x.ex - (Math.max(...y.hits) - Math.min(...y.hits)) / y.ex || y.ex - x.ex,
   latest: (x, y) => y.end - x.end,
   earliest: (x, y) => x.start - y.start,
   long: (x, y) => (y.end - y.start) - (x.end - x.start),
 };
 
 /** The fights the picker's filters let through, in its order; and whether any filter is set. */
+/** The list the picker shows: the pair fights, or the arena's battles. */
+const listed = () => (mode === 'arena' ? battles : fights);
+
 function filtered() {
   const who = el('gf-who').value, vs = el('gf-vs').value;
   const file = el('gf-file').value.trim().toLowerCase();
-  const list = fights.filter((f) => (!who || f.a === who || f.b === who)
-    && (!vs || f.a === vs || f.b === vs)
+  const list = listed().filter((f) => (!who || castOf(f).includes(who))
+    && (!vs || castOf(f).includes(vs))
     && (!file || f.files.some((p) => p.toLowerCase().includes(file))))
     .sort(SORTS[el('gf-sort').value] ?? SORTS.big);
   return { list, chosen: !!(who || vs || file) };
@@ -180,7 +197,7 @@ function filtered() {
 
 // ---- the fights watched (in this browser, per repository), and the next one to play
 
-const fightKey = (f) => `${f.a}\u0000${f.b}\u0000${f.start}`;
+const fightKey = (f) => `${castOf(f).join('\u0000')}\u0000${f.start}`;
 const seenKey = () => `gitfighter-seen:${hist.repo}`;
 function seenSet() {
   try { return new Set(JSON.parse(localStorage.getItem(seenKey()) ?? '[]')); } catch { return new Set(); }
@@ -199,15 +216,17 @@ function nextFight() {
   const seen = seenSet();
   const fresh = (f) => f !== current && !seen.has(fightKey(f)) && !(current && fightKey(f) === fightKey(current));
   const { list, chosen } = filtered();
-  if (chosen) {
+  if (chosen && mode === (current?.arena ? 'arena' : 'pair')) {
     const mine = list.find(fresh);
     if (mine) return { f: mine, why: 'from your filter' };
   }
-  let pool = fights.filter(fresh), why = 'not seen yet';
-  if (!pool.length) { pool = fights.filter((f) => !current || fightKey(f) !== fightKey(current)); why = 'a rematch'; }
+  // (the same kind of fight as the one just shown: a pair fight, or the arena)
+  const all = current?.arena ? battles : current ? fights : listed();
+  let pool = all.filter(fresh), why = 'not seen yet';
+  if (!pool.length) { pool = all.filter((f) => !current || fightKey(f) !== fightKey(current)); why = 'a rematch'; }
   if (!pool.length) return null;
   // (how good a fight is: its exchanges, more so when close; a weighted draw)
-  const worth = (f) => f.ex * (1.5 - Math.abs(f.hits[0] - f.hits[1]) / Math.max(1, f.ex));
+  const worth = (f) => f.ex * (1.5 - (Math.max(...f.hits) - Math.min(...f.hits)) / Math.max(1, f.ex));
   const total = pool.reduce((t, f) => t + worth(f), 0);
   let r = Math.random() * total;
   for (const f of pool) { r -= worth(f); if (r <= 0) return { f, why }; }
@@ -232,8 +251,9 @@ function showNext(on) {
     next = { ...pick, start: performance.now() };
     const f = pick.f;
     const days = Math.max(1, Math.round((f.end - f.start) / 86400));
-    box.querySelector('.gf-next-vs .p1').textContent = label(f.a);
-    box.querySelector('.gf-next-vs .p2').textContent = label(f.b);
+    box.querySelector('.gf-next-vs .p1').textContent = f.arena ? castOf(f).map(label).join(' · ') : label(f.a);
+    box.querySelector('.gf-next-vs .p2').textContent = f.arena ? '' : label(f.b);
+    box.querySelector('.gf-next-vs .vs').textContent = f.arena ? '' : ' vs ';
     box.querySelector('.gf-next-meta').textContent = `${fmt.format(f.ex)} exchanges · ${f.hits[0]}–${f.hits[1]} · ${fmtShort(f.start)} (${fmt.format(days)} day${days === 1 ? '' : 's'})`;
     box.querySelector('.gf-next-why').textContent = pick.why;
     box.querySelector('.gf-next-files').textContent = f.files.slice(0, 3).map(base).join(', ');
@@ -267,10 +287,19 @@ function renderFights() {
     const b = document.createElement('button');
     b.type = 'button';
     const days = Math.max(1, Math.round((f.end - f.start) / 86400));
-    b.innerHTML = '<span class="gf-vs"><b class="p1"></b> vs <b class="p2"></b></span><span class="gf-meta2"></span><span class="gf-files"></span>';
-    b.querySelector('.p1').textContent = label(f.a);
-    b.querySelector('.p2').textContent = label(f.b);
-    b.querySelector('.gf-meta2').textContent = `${fmt.format(f.ex)} exchanges · ${f.hits[0]}–${f.hits[1]} · ${fmtShort(f.start)} – ${fmtShort(f.end)} (${fmt.format(days)} day${days === 1 ? '' : 's'})`;
+    b.innerHTML = '<span class="gf-vs"></span><span class="gf-meta2"></span><span class="gf-files"></span>';
+    // (a pair: who vs whom; a battle: its cast, each in their colour, and how many more took part)
+    const vsLine = b.querySelector('.gf-vs');
+    castOf(f).forEach((n, k) => {
+      if (k) vsLine.append(f.arena ? ' · ' : ' vs ');
+      const nb = document.createElement('b');
+      nb.className = `p${(k % 4) + 1}`;
+      nb.textContent = label(n);
+      vsLine.append(nb);
+    });
+    if (f.arena && f.authors > f.cast.length) vsLine.append(` +${f.authors - f.cast.length}`);
+    if (f.arena) b.classList.add('multi');
+    b.querySelector('.gf-meta2').textContent = `${fmt.format(f.ex)} exchanges · ${f.hits.join('–')} · ${fmtShort(f.start)} – ${fmtShort(f.end)} (${fmt.format(days)} day${days === 1 ? '' : 's'})`;
     b.querySelector('.gf-files').textContent = f.files.slice(0, 3).map(base).join(', ');
     b.title = f.files.join('\n');
     b.addEventListener('click', () => startFight(f));
@@ -282,41 +311,47 @@ function renderFights() {
     list.append(li);
   }
   // (before a fight, the arena shows the first listed fight's fighters)
-  if (!fighting && shown[0] && el('gf-name1').textContent === 'Player 1') {
+  if (!fighting && shown[0] && !shown[0].arena && el('gf-name1').textContent === 'Player 1') {
     arena.preview(shown[0].a, shown[0].b);
     el('gf-name1').textContent = label(shown[0].a);
     el('gf-name2').textContent = label(shown[0].b);
   }
   const loading = hist.done ? '' : ` · history loading: ${fmt.format(hist.upTo)} of about ${fmt.format(hist.total || hist.upTo)} commits`;
+  const all = listed(), what = mode === 'arena' ? 'battles' : 'fights';
   el('gf-status').textContent = !hist.upTo ? 'Loading the history…'
-    : !fights.length ? `No fights yet: nobody has overwritten the same work back and forth (3 exchanges, no pause over 3 weeks)${loading}.`
-      : `${fmt.format(shown.length)} of ${fmt.format(fights.length)} fights${shown.length > 100 ? ' (the first 100 shown)' : ''}${loading}`;
+    : !all.length ? (mode === 'arena'
+      ? `No battles yet: three or more contributors overwriting each other's work, each hitting and being hit (6 exchanges, no pause over 3 weeks)${loading}.`
+      : `No fights yet: nobody has overwritten the same work back and forth (3 exchanges, no pause over 3 weeks)${loading}.`)
+      : `${fmt.format(shown.length)} of ${fmt.format(all.length)} ${what}${shown.length > 100 ? ' (the first 100 shown)' : ''}${loading}`;
 }
 
 /** Plays fight `f`. Chosen from the list, it's in the list's scene (or a random one); played on by
  *  itself (`auto`: the countdown, N), in a new random one. */
 function startFight(f, auto = false) {
   if (!arena || !f) return;
+  // (the arena is always fought in the ring)
   const pref = scenePref();
-  applyScene(auto || pref < 0 ? randomScene() : pref);
+  applyScene(f.arena ? RING : auto || pref < 0 || pref === RING ? randomScene() : pref);
   audioStart();
   audioReset();
   pull();
-  if (!arena.start_fight(f.i)) return;
+  if (!(f.arena ? arena.start_battle(f.i) : arena.start_fight(f.i))) return;
   current = f;
   markSeen(f);
   next = null;
   el('gf-next').hidden = true;
-  begin(f.a, f.b);
+  begin(castOf(f));
 }
 
 /** The HUD for a fight just started in the arena. */
-function begin(a, b) {
-  names = [a, b];
+function begin(cast) {
+  names = cast;
   fighting = true;
   shownCaption = -2;
-  el('gf-name1').textContent = label(a);
-  el('gf-name2').textContent = label(b);
+  shownPair = '';
+  el('gf-name1').textContent = label(cast[0]);
+  el('gf-name2').textContent = label(cast[1]);
+  makeRoster(cast);
   el('gf-pick').hidden = true;
   el('gf-controls').hidden = false;
   el('gf-stage').focus({ preventScroll: true });
@@ -333,7 +368,8 @@ function backToPicker() {
   el('gf-card').hidden = true;
   el('gf-stage').classList.remove('gf-ending');
   // (back in the list: in the scene chosen there, if one was)
-  if (scenePref() >= 0 && scenePref() !== scene) applyScene(scenePref());
+  if (mode === 'arena') { if (scene !== RING) applyScene(RING); } else if (scenePref() >= 0 && scenePref() !== scene) applyScene(scenePref());
+  el('gf-roster').hidden = true;
   card = null;
   next = null;
   el('gf-next').hidden = true;
@@ -356,13 +392,63 @@ const fmtDay = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { year:
 const label = (name) => (arena?.is_elite(name) ? `🦾 ${name}` : viz?.is_bot(name) ? `🤖 ${name}` : viz?.is_agent(name) ? `🕶️ ${name}` : name);
 const short = (p) => (p.length > 38 ? '…' + p.slice(-37) : p);
 
+/** The arena's figures from the HUD (see Arena.hud): how many fight, then for fighter k its
+ *  health, files held, most held, whether out, eliminations, commits, score; and the move's target. */
+const arenaN = (h) => h[36] ?? 2;
+const arenaOf = (h, k) => { const a = 37 + 7 * k; return { hp: h[a], held: h[a + 1], most: h[a + 2], out: !!h[a + 3], elims: h[a + 4], commits: h[a + 5], score: h[a + 6] }; };
+const targetOf = (h) => h[65] ?? 1 - h[5];
+
+let shownPair = '';
+/** The arena's roster: everyone in the ring, a small bar each, struck through once eliminated. */
+function makeRoster(cast) {
+  const box = el('gf-roster');
+  box.replaceChildren();
+  box.hidden = cast.length <= 2;
+  cast.forEach((n, k) => {
+    const item = document.createElement('div');
+    item.className = `gf-ro p${k + 1}`;
+    item.innerHTML = '<span class="gf-ro-name"></span><span class="gf-ro-bar"><i></i></span>';
+    item.querySelector('.gf-ro-name').textContent = label(n);
+    box.append(item);
+  });
+}
+
 function showHud(h) {
   const st = h.slice(18);
-  const key = st.join(',');
+  const key = st.join(',') + ',' + h[5];
   if (key === shownHud) return;
   shownHud = key;
   const [hp0, hp1, sc0, sc1, m0, m1, r0, r1, , c0, c1] = st;
   const v = { hp: [hp0, hp1], score: [sc0, sc1], meter: [m0, m1], rounds: [r0, r1], commits: [c0, c1] };
+  const n = arenaN(h);
+  if (n > 2 && fighting) {
+    // the arena: the two bars are the two at it (the mover on the left), the roster everyone
+    // (at the final bell: the winner and the last one down)
+    const pair = KIND[h[4]] === 'final' && h[12] >= 0 ? [h[12], targetOf(h)] : [h[5], targetOf(h)];
+    const pk = pair.join();
+    if (pk !== shownPair) {
+      shownPair = pk;
+      el('gf-name1').textContent = label(names[pair[0]] ?? '');
+      el('gf-name2').textContent = label(names[pair[1]] ?? '');
+    }
+    pair.forEach((k, side) => {
+      const a = arenaOf(h, k), id = side + 1;
+      el(`gf-hp${id}`).style.width = `${a.hp}%`;
+      el(`gf-trail${id}`).style.width = `${a.hp}%`;
+      el(`gf-hp${id}`).classList.toggle('low', a.hp <= 25);
+      el(`gf-meter${id}`).style.width = '0%';
+      el(`gf-score${id}`).textContent = String(a.score).padStart(7, '0');
+      el(`gf-wins${id}`).textContent = a.elims ? '✖'.repeat(Math.min(a.elims, 3)) : '';
+      el(`gf-commits${id}`).textContent = `${fmt.format(a.commits)} commits${a.most ? ` · ${a.held}/${a.most} files` : ''}`;
+    });
+    [...el('gf-roster').children].forEach((item, k) => {
+      const a = arenaOf(h, k);
+      item.querySelector('i').style.width = `${a.out ? 0 : a.hp}%`;
+      item.classList.toggle('out', a.out);
+      item.classList.toggle('on', pair.includes(k));
+    });
+    return;
+  }
   for (const k of [0, 1]) {
     const n = k + 1;
     el(`gf-hp${n}`).style.width = `${v.hp[k]}%`;
@@ -382,6 +468,12 @@ function caption(h) {
   const [i, , , , kind, w, n, dmg, block, , , , winner, byRounds, commit] = h;
   const [heal, combo] = [h[29] ?? 0, h[30] ?? 1];
   const k = KIND[kind];
+  if (k === 'final' && arenaN(h) > 2) {
+    // (the arena: the last one standing; else the most files held, then points)
+    if (winner < 0) return 'Level on files held and points.';
+    const a = arenaOf(h, winner);
+    return byRounds === 1 ? `the last one standing · ${a.elims} eliminated` : byRounds === 2 ? `on files held · ${a.held} of ${a.most}` : `on points · ${fmt.format(a.score)}`;
+  }
   if (k === 'final') {
     const st = h.slice(18);
     const held = (k) => `${h[32 + k] ?? 0} of ${h[34 + k] ?? 0}`;
@@ -391,11 +483,11 @@ function caption(h) {
   if (commit < 0) {
     // (the opening: what the fight is about)
     if (k === 'round' && i === 0 && current) {
-      return `${current.a} vs ${current.b} · ${fmt.format(current.ex)} exchanges over ${current.files.slice(0, 2).map(base).join(', ')} · ${fmtShort(current.start)} – ${fmtShort(current.end)} · ${ROOM_NAMES[scene]}`;
+      return `${castOf(current).join(current.arena ? ' · ' : ' vs ')} · ${fmt.format(current.ex)} exchanges over ${current.files.slice(0, 2).map(base).join(', ')} · ${fmtShort(current.start)} – ${fmtShort(current.end)} · ${scene === RING ? RING_NAME : ROOM_NAMES[scene]}`;
     }
     return '';
   }
-  const who = names[w], foe = names[1 - w];
+  const who = names[w], foe = names[targetOf(h)];
   const msg = msgs[commit] ?? '';
   const said = msg ? `“${msg.length > 90 ? msg.slice(0, 89) + '…' : msg}”` : '';
   if (k === 'charge') return `git commit · ${who} · meter +${METER_PER_COMMIT}  ${said}`;
@@ -413,7 +505,7 @@ function caption(h) {
   const tag = { punch: 'EDIT', kick: 'REFACTOR', sweep: 'git rm', special: 'BIG DIFF', super: 'SQUASH', rebase: 'git rebase', forcepush: 'git push --force', revert: 'git revert' }[k];
   const evade = h[31] ?? 0;
   const how = !block ? '' : evade === 1 ? ` (${foe} ducked)` : evade === 2 ? ` (${foe} jumped it)` : ' (blocked)';
-  const wiped = h[9] ? ` · took the last of ${foe}’s files: WIPED OUT` : '';
+  const wiped = !h[9] ? '' : arenaN(h) > 2 ? ` · took the last of ${foe}’s files: ELIMINATED` : ` · took the last of ${foe}’s files: WIPED OUT`;
   return `${tag} · ${who} ${what} · −${dmg}${how}${combo > 1 ? ` · ${combo} overwrites in a row` : ''}${wiped}  ${said}`;
 }
 
@@ -446,8 +538,9 @@ function announce(h) {
   const k = KIND[kind];
   let text = '', cls = '';
   // (the words are the announcer's, www/fighter-calls.js: the voice says the same)
-  if (k === 'round') { text = s < 1.1 ? CALLS.round(round).text : s < 1.9 ? CALLS.fight().text : ''; cls = s < 1.1 ? 'cmd' : 'go'; }
-  else if (ko && s > dur - KO_EXTRA) { text = CALLS.wipeOut(perfect).text; cls = 'ko'; }
+  const many = arenaN(h) > 2;
+  if (k === 'round') { text = s < 1.1 ? (many ? CALLS.royal() : CALLS.round(round)).text : s < 1.9 ? CALLS.fight().text : ''; cls = s < 1.1 ? 'cmd' : 'go'; }
+  else if (ko && s > dur - KO_EXTRA) { text = (many ? CALLS.eliminated(names[targetOf(h)]) : CALLS.wipeOut(perfect)).text; cls = many ? 'ko cmd' : 'ko'; }
   else if (k === 'final') { text = (winner < 0 ? CALLS.draw() : CALLS.winner(names[winner])).text; cls = s > CARD_AT - 0.4 ? 'win top' : 'win'; }
   else if (k === 'super' && s < 0.6) { text = CALLS.super().text; cls = 'super'; }
   else if (k === 'forcepush' && s < 1.0) { text = CALLS.forcepush().text; cls = 'ko cmd'; }
@@ -492,45 +585,88 @@ function endCard(h) {
   if (!card || card.index !== i) {
     let stats;
     try { stats = JSON.parse(arena.final_stats()); } catch { stats = []; }
-    if (stats.length !== 2) return;
-    // (rows with nothing on either side are left out: no rebases, no row)
-    const rows = CARD_ROWS.filter(([, get, , , minor]) => !minor || get(stats[0]) || get(stats[1]));
+    if (stats.length < 2) return;
+    // (rows with nothing on any side are left out: no rebases, no row)
+    const rows = CARD_ROWS.filter(([, get, , , minor]) => !minor || stats.some((x) => get(x)));
     box.replaceChildren();
     const head = document.createElement('h4');
-    head.textContent = 'FIGHT STATS';
+    head.textContent = stats.length > 2 ? 'BATTLE STATS' : 'FIGHT STATS';
     box.append(head);
-    const names2 = [label(names[0]), label(names[1])];
-    const top = document.createElement('div');
-    top.className = 'gf-row head on';
-    for (const [j, t] of [[0, names2[0]], [-1, 'vs'], [1, names2[1]]]) {
-      const c = document.createElement('span');
-      c.textContent = t;
-      if (j >= 0 && winner >= 0) c.className = j === winner ? 'won' : 'lost';
-      top.append(c);
-    }
-    box.append(top);
-    const made = rows.map(([name, get, extra, lowWins, minor, show]) => {
-      const row = document.createElement('div');
-      row.className = `gf-row${minor ? ' minor' : ''}`;
-      const v = [get(stats[0]), get(stats[1])];
-      const best = v[0] === v[1] ? -1 : (v[0] > v[1]) !== !!lowWins ? 0 : 1;
-      const cells = [0, 1].map((k) => {
+    box.classList.toggle('multi', stats.length > 2);
+    if (stats.length > 2) {
+      // (the arena: a column a fighter, the label first)
+      const cols = `minmax(6.5em, auto) repeat(${stats.length}, minmax(0, 1fr))`;
+      const top = document.createElement('div');
+      top.className = 'gf-row head on';
+      top.style.gridTemplateColumns = cols;
+      top.append(document.createElement('span'));
+      names.forEach((nm, j) => {
         const c = document.createElement('span');
-        const b = document.createElement('b');
-        if (k === best) b.className = 'best';
-        const x = document.createElement('small');
-        x.textContent = extra ? extra(stats[k]) : '';
-        c.append(b, x);
-        return { c, b, x };
+        c.textContent = label(nm);
+        if (winner >= 0) c.className = j === winner ? 'won' : 'lost';
+        top.append(c);
       });
-      const mid = document.createElement('span');
-      mid.textContent = name;
-      row.append(cells[0].c, mid, cells[1].c);
-      box.append(row);
-      return { row, cells, v, show };
-    });
-    card = { index: i, rows: made };
-    box.hidden = false;
+      box.append(top);
+      const made = rows.map(([name, get, extra, lowWins, minor, show]) => {
+        const row = document.createElement('div');
+        row.className = `gf-row${minor ? ' minor' : ''}`;
+        row.style.gridTemplateColumns = cols;
+        const v = stats.map(get);
+        const top2 = lowWins ? Math.min(...v) : Math.max(...v);
+        const best = v.filter((x) => x === top2).length === 1 ? v.indexOf(top2) : -1;
+        const mid = document.createElement('span');
+        mid.textContent = name;
+        row.append(mid);
+        const cells = v.map((_, k) => {
+          const c = document.createElement('span');
+          const b = document.createElement('b');
+          if (k === best) b.className = 'best';
+          const x = document.createElement('small');
+          x.textContent = extra ? extra(stats[k]) : '';
+          c.append(b, x);
+          row.append(c);
+          return { c, b, x };
+        });
+        box.append(row);
+        return { row, cells, v, show };
+      });
+      card = { index: i, rows: made };
+      box.hidden = false;
+    } else {
+      // (a pair fight: their two columns either side of the labels)
+      const names2 = [label(names[0]), label(names[1])];
+      const top = document.createElement('div');
+      top.className = 'gf-row head on';
+      for (const [j, t] of [[0, names2[0]], [-1, 'vs'], [1, names2[1]]]) {
+        const c = document.createElement('span');
+        c.textContent = t;
+        if (j >= 0 && winner >= 0) c.className = j === winner ? 'won' : 'lost';
+        top.append(c);
+      }
+      box.append(top);
+      const made = rows.map(([name, get, extra, lowWins, minor, show]) => {
+        const row = document.createElement('div');
+        row.className = `gf-row${minor ? ' minor' : ''}`;
+        const v = [get(stats[0]), get(stats[1])];
+        const best = v[0] === v[1] ? -1 : (v[0] > v[1]) !== !!lowWins ? 0 : 1;
+        const cells = [0, 1].map((k) => {
+          const c = document.createElement('span');
+          const b = document.createElement('b');
+          if (k === best) b.className = 'best';
+          const x = document.createElement('small');
+          x.textContent = extra ? extra(stats[k]) : '';
+          c.append(b, x);
+          return { c, b, x };
+        });
+        const mid = document.createElement('span');
+        mid.textContent = name;
+        row.append(cells[0].c, mid, cells[1].c);
+        box.append(row);
+        return { row, cells, v, show };
+      });
+      card = { index: i, rows: made };
+      box.hidden = false;
+    }
   }
   const t = s - CARD_AT;
   card.rows.forEach(({ row, cells, v, show }, j) => {
@@ -628,6 +764,19 @@ export function initFighter() {
   }
   el('gf-open').addEventListener('click', open);
   el('gf-next-play').addEventListener('click', playNext);
+  // pair fights or the arena: which list the picker shows
+  const setMode = (m) => {
+    mode = m;
+    el('gf-mode-pair').setAttribute('aria-pressed', String(m === 'pair'));
+    el('gf-mode-arena').setAttribute('aria-pressed', String(m === 'arena'));
+    el('gf-pick').classList.toggle('arena', m === 'arena');
+    // (the arena is the ring: shown behind the list straight away; back to the chosen scene for pairs)
+    if (m === 'arena') applyScene(RING);
+    else if (scene === RING) applyScene(scenePref() >= 0 ? scenePref() : randomScene());
+    refreshFights(true);
+  };
+  el('gf-mode-pair').addEventListener('click', () => setMode('pair'));
+  el('gf-mode-arena').addEventListener('click', () => setMode('arena'));
   el('gf-next-cancel').addEventListener('click', cancelNext);
   el('gf-who').addEventListener('change', () => { syncVs(); renderFights(); });
   for (const id of ['gf-vs', 'gf-sort']) el(id).addEventListener('change', renderFights);

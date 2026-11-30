@@ -292,17 +292,15 @@ impl Cloth {
 }
 
 /// The world bones of a fighter (as `rig` places them, without the reflection).
-fn world_bones(k: usize, x: f32, pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
-    let face = if k == 0 { 1.0 } else { -1.0 };
-    let place = sc(&tr(&I4, x, 0.0, 0.0), face, 1.0, 1.0);
+fn world_bones(spot: &Spot, pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
+    let place = spot.place();
     rig_bones(pose, rig_time, height).map(|m| mul(&place, &m))
 }
 
 /// Draws a fighter's simulated cloth: strands as tapered links (hair with the hair's shading), the
 /// sheets as a mesh of their own (in the fighter's space, drawn where they stand and reflected).
-fn draw_cloth(s: &mut Scene, k: usize, cloth: &Cloth, x: f32, glow: f32) {
-    let face = if k == 0 { 1.0 } else { -1.0 };
-    let place = sc(&tr(&I4, x, 0.0, 0.0), face, 1.0, 1.0);
+fn draw_cloth(s: &mut Scene, k: usize, cloth: &Cloth, spot: &Spot, glow: f32) {
+    let place = spot.place();
     let unplace = invert(&place);
     for (mirror, dim) in [(false, 1.0f32), (true, 0.55)] {
         let m = if mirror { sc(&I4, 1.0, -1.0, 1.0) } else { I4 };
@@ -333,8 +331,10 @@ fn draw_cloth(s: &mut Scene, k: usize, cloth: &Cloth, x: f32, glow: f32) {
                 let down = sh.pts[at((r + 1).min(sh.h - 1), c)];
                 let nrm = norm(cross(sub(right, left), sub(down, up)));
                 let lp = world(&unplace, p);
-                let ln = norm([nrm[0] * face, nrm[1], nrm[2]]);
-                verts.push(SkinVert { pos: lp, nor: ln, col: [sh.col[0], sh.col[1], sh.col[2], sh.mat], bones: [31.0, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0] });
+                // (the normal into the fighter's space too: turned back, and flipped if they are)
+                let u = &unplace;
+                let ln = norm([u[0] * nrm[0] + u[4] * nrm[1] + u[8] * nrm[2], u[1] * nrm[0] + u[5] * nrm[1] + u[9] * nrm[2], u[2] * nrm[0] + u[6] * nrm[1] + u[10] * nrm[2]]);
+                verts.push(SkinVert { pos: lp, nor: ln, col: [sh.col[0], sh.col[1], sh.col[2], sh.mat], bones: [IDENTITY_BONE as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0] });
             }
         }
         let cols = if sh.ring { sh.w } else { sh.w - 1 };
@@ -350,7 +350,7 @@ fn draw_cloth(s: &mut Scene, k: usize, cloth: &Cloth, x: f32, glow: f32) {
         for mirror in [false, true] {
             let m = if mirror { mul(&sc(&I4, 1.0, -1.0, 1.0), &place) } else { place };
             let dim = if mirror { 0.55 } else { 1.0 };
-            s.skins.push((2 + k, Part { m, color: [dim, dim, dim, 1.0], p: [glow, 0.0, 0.0, 0.0] }));
+            s.skins.push((MAX_FIGHTERS + k, Part { m, color: [dim, dim, dim, 1.0], p: [glow, 0.0, 0.0, 0.0] }));
         }
     }
 }

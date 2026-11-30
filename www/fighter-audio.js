@@ -267,7 +267,7 @@ export function audioFrame(h, names, robot, speed, playing) {
     if (!next || !playing) { st.impact = st.ko = st.fight = true; return; }
     if (kind === 'round') {
       sfx.bell(t);
-      say(CALLS.round(round).say);
+      say(((h[36] ?? 2) > 2 ? CALLS.royal() : CALLS.round(round)).say);
     } else if (kind === 'final') {
       sfx.fanfare(t);
       cheer(t, 1.4);
@@ -325,7 +325,8 @@ export function audioFrame(h, names, robot, speed, playing) {
     st.ko = true;
     sfx.ko(t);
     cheer(t, 1.5);
-    say(CALLS.wipeOut(perfect).say);
+    // (the arena: the one wiped out is eliminated)
+    say(((h[36] ?? 2) > 2 ? CALLS.eliminated(names[h[65] ?? 1 - w]) : CALLS.wipeOut(perfect)).say);
   }
 }
 

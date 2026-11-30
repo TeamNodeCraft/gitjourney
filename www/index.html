@@ -532,7 +532,7 @@
     .gf-card { pointer-events: auto; display: grid; justify-items: center; gap: 12px; padding: 16px 20px 14px; max-width: calc(100% - 24px); border-radius: 10px;
       background: rgb(8 10 18 / .72); border: 1px solid rgb(255 255 255 / .16); backdrop-filter: blur(6px); color: #fff; box-shadow: 0 10px 40px rgb(0 0 0 / .5); }
     .gf-card-title { font-weight: 900; font-style: italic; text-transform: uppercase; letter-spacing: .06em; font-size: 18px; color: #ffd23f; text-shadow: 0 3px 0 #b3260f; }
-    .gf-finder { width: min(680px, 100%); max-width: 100%; max-height: 100%; min-height: 0; flex: 0 1 auto; box-sizing: border-box; gap: 10px; padding: 12px 16px 10px; grid-template-rows: auto auto minmax(0, 1fr) auto; justify-items: stretch; }
+    .gf-finder { width: min(680px, 100%); max-width: 100%; max-height: 100%; min-height: 0; flex: 0 1 auto; box-sizing: border-box; gap: 10px; padding: 12px 16px 10px; grid-template-rows: auto auto auto minmax(0, 1fr) auto; justify-items: stretch; }
     .gf-finder .gf-card-title { justify-self: center; }
     .gf-filters { display: flex; flex-wrap: wrap; gap: 6px 10px; justify-content: center; }
     .gf-filters label { display: flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: #9aa0b2; }
@@ -545,7 +545,28 @@
       font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: #e8eaf0; background: rgb(255 255 255 / .05); border: 1px solid rgb(255 255 255 / .08); }
     #fight-panel #gf-list button:hover, #fight-panel #gf-list button:focus-visible { background: rgb(255 210 63 / .12); border-color: rgb(255 210 63 / .5); outline: none; }
     .gf-vs { font-weight: 800; font-style: italic; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .gf-vs .p1 { color: #9cc8ff; } .gf-vs .p2 { color: #ffa29a; }
+    .gf-vs .p1 { color: #9cc8ff; } .gf-vs .p2 { color: #ffa29a; } .gf-vs .p3 { color: #9ff0a8; } .gf-vs .p4 { color: #f6d77a; }
+    /* pair fights or the arena: two tabs at the top of the list */
+    .gf-modes { display: flex; justify-content: center; gap: 0; }
+    #fight-panel .gf-modes button { font: 800 italic 12px ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .05em; padding: 6px 14px; cursor: pointer;
+      color: #cfd3dc; background: rgb(20 22 30 / .85); border: 2px solid #f4f4f4; box-shadow: 0 2px 0 #000; }
+    #fight-panel .gf-modes button + button { border-left: 0; }
+    #fight-panel .gf-modes button[aria-pressed="true"] { color: #1a1022; background: linear-gradient(#fff36b, #f0c419 55%, #d99a0b); }
+    #gf-pick.arena #gf-scene-label { display: none; }
+    /* (a battle's cast on a line of its own, its figures under it) */
+    #fight-panel #gf-list button.multi { grid-template-columns: 1fr; }
+    #fight-panel #gf-list button.multi .gf-vs { white-space: normal; }
+    /* the arena's roster: everyone in the ring, under the health bars */
+    #gf-roster { position: absolute; left: 12px; right: 12px; top: 128px; z-index: 2; display: flex; justify-content: center; gap: 10px; pointer-events: none; flex-wrap: wrap; }
+    #gf-roster[hidden] { display: none; }
+    .gf-ro { display: grid; gap: 2px; min-width: 80px; max-width: 150px; font-size: 10px; font-weight: 800; font-style: italic; color: #fff; text-shadow: 0 1px 0 #000; opacity: .75; }
+    .gf-ro.on { opacity: 1; }
+    .gf-ro-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: uppercase; }
+    .gf-ro.p1 .gf-ro-name { color: #9cc8ff; } .gf-ro.p2 .gf-ro-name { color: #ffa29a; } .gf-ro.p3 .gf-ro-name { color: #9ff0a8; } .gf-ro.p4 .gf-ro-name { color: #f6d77a; }
+    .gf-ro-bar { height: 5px; background: rgb(80 10 10 / .8); border: 1px solid #f4f4f4; }
+    .gf-ro-bar i { display: block; height: 100%; background: linear-gradient(#fff36b, #f0c419); transition: width .3s; }
+    .gf-ro.out { opacity: .45; } .gf-ro.out .gf-ro-name { text-decoration: line-through; }
+    #gf-stage.gf-ending #gf-roster { display: none; }
     .gf-meta2 { color: #b9bdc9; font-size: 11px; white-space: nowrap; }
     .gf-files { grid-column: 1 / -1; color: #8b90a0; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     @container (max-width: 560px) { #fight-panel #gf-list button { grid-template-columns: 1fr; } .gf-meta2 { white-space: normal; } }
@@ -887,11 +908,12 @@
               <div class="gf-meter"><i id="gf-meter2"></i></div>
             </div>
           </div>
+          <div id="gf-roster" hidden></div>
           <div id="gf-announce"></div>
           <div id="gf-card" hidden></div>
           <div id="gf-next" hidden role="dialog" aria-label="Next fight">
             <div class="gf-next-head">NEXT FIGHT IN <span class="gf-next-count">10</span><span class="gf-next-why"></span></div>
-            <div class="gf-next-vs"><b class="p1"></b> vs <b class="p2"></b></div>
+            <div class="gf-next-vs"><b class="p1"></b><span class="vs"> vs </span><b class="p2"></b></div>
             <div class="gf-next-meta"></div>
             <div class="gf-next-files"></div>
             <div class="gf-next-bar"><i></i></div>
@@ -904,6 +926,10 @@
           <div id="gf-pick">
             <div class="gf-card gf-finder">
               <div class="gf-card-title">Fights in this history</div>
+              <div class="gf-modes" role="group" aria-label="Kind of fight">
+                <button type="button" id="gf-mode-pair" aria-pressed="true" title="Two contributors overwriting each other's work, back and forth">Pair fights</button>
+                <button type="button" id="gf-mode-arena" aria-pressed="false" title="Three or more contributors at once, in the ring: a battle royal, the last one standing wins">Arena</button>
+              </div>
               <div class="gf-filters">
                 <label><span>Player</span><select id="gf-who" aria-label="Player"><option value="">Everyone</option></select></label>
                 <label><span>vs</span><select id="gf-vs" aria-label="Opponent"><option value="">anyone</option></select></label>
@@ -911,7 +937,7 @@
                 <label><span>Sort</span><select id="gf-sort" aria-label="Sort">
                   <option value="big">most exchanges</option><option value="close">closest</option><option value="latest">latest</option><option value="earliest">earliest</option><option value="long">longest</option>
                 </select></label>
-                <label><span>Scene</span><select id="gf-scene" aria-label="Scene" title="Where the fights you choose are fought (and their music); fights that play on by themselves get a new one at random"></select></label>
+                <label id="gf-scene-label"><span>Scene</span><select id="gf-scene" aria-label="Scene" title="Where the fights you choose are fought (and their music); fights that play on by themselves get a new one at random"></select></label>
               </div>
               <ol id="gf-list"></ol>
               <div id="gf-status"></div>

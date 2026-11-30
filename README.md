@@ -52,6 +52,18 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   exchanges, each side landing one, no pause over 3 weeks (lockfiles don't count). The list shows
   each fight's two authors, exchanges, hits each way, dates and the files fought over; filter it by
   player, opponent or file, and sort it (most exchanges, closest, latest, earliest, longest).
+  The list has two tabs: **Pair fights**, and the **Arena**: battles of three or more contributors
+  overwriting each other's work (over the same files, or with each other within the week), at
+  least 6 exchanges, each of three or more both hitting and being hit. The four most involved
+  fight it out as a battle royal in a wrestling ring (a raised canvas, padded turnbuckles, red,
+  white and blue ropes, the crowd in tiers round it rising when it's loud, camera flashes, a
+  lighting rig, the big screen over the entrance): each commit is a blow at whoever's files it
+  overwrote most, those two meeting in the middle while the others wait at the ropes, walking in
+  when it's their turn; a wipe-out eliminates (`git branch -D`, announced so), and the last one
+  standing wins (else the most files held, then points). The HUD's bars follow the two at it, a
+  roster under them shows everyone (struck through once out), the stats card has a column each,
+  and the announcer opens with `git merge -s octopus`. A battle that plays on by itself is
+  followed by another battle; the arena is always the ring.
   A replay plays just that stretch, with who owns what and the leaderboard as they stood when it
   began; ordinary commits in it neither score nor charge, so the exchanges decide it (wipe-outs,
   then files held, then points). In a scene (chosen in the fight list, or random; a fight that
