@@ -601,7 +601,14 @@ async function loadRange(older, newer, my, depth, sink) {
   const saved = await cacheGet(key);
   if (my !== gen) return;
   if (saved?.commits) { fromCache += saved.commits.length; sink.out.push(...saved.commits); return; }
-  if (saved?.parts) return loadParts(saved, my, depth, sink);
+  // (saved in parts: each a stretch of its own. A part that is this very stretch, or a stretch
+  // already followed in this load, was saved by a version that could write one, and following it
+  // would loop for ever, freezing the page: such an entry is passed over and this stretch asked
+  // for again. An empty part is fine: it's nothing to load)
+  const followed = (sink.ctx.followed ??= new Set());
+  const loops = saved?.parts && (followed.has(key) || saved.parts.some(([a, b]) => a === older && b === newer));
+  followed.add(key);
+  if (saved?.parts && !loops) return loadParts(saved, my, depth, sink);
   if (saved?.list) return loadList(older, newer, my, sink);
   // the patch, read as it streams in: each commit into the sink (and on to the picture) as soon
   // as it is whole
@@ -624,6 +631,13 @@ async function loadRange(older, newer, my, depth, sink) {
         const one = { sha: c.sha, ts: Number.isNaN(c.ts) ? d.ts : c.ts, author: c.author || d.author, msg: mimeWords(c.msg).replace(/^\[PATCH[^\]]*\]\s*/, '').trim(), paths: d.paths ? d.paths.split('\n') : [], actions: d.actions ?? [] };
         got.push(one); sink.out.push(one); feedSoon();
         from = one.sha;
+      }
+      // (everything up to `newer` came (before the cut, or the one big commit by itself): that's
+      // the whole stretch, kept as it is, not as parts: the second would be empty and the first
+      // this very stretch, a loop for whoever loads it from this device later)
+      if (from === newer) {
+        cachePut(key, { commits: got });
+        return;
       }
       if (from) {
         cachePut(`range2:${repo.toLowerCase()}:${older}...${from}`, { commits: got });
