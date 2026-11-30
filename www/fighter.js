@@ -506,7 +506,7 @@ function caption(h) {
   const evade = h[31] ?? 0;
   const how = !block ? '' : evade === 1 ? ` (${foe} ducked)` : evade === 2 ? ` (${foe} jumped it)` : ' (blocked)';
   const wiped = !h[9] ? '' : arenaN(h) > 2 ? ` · took the last of ${foe}’s files: ELIMINATED` : ` · took the last of ${foe}’s files: WIPED OUT`;
-  return `${tag} · ${who} ${what} · −${dmg}${how}${combo > 1 ? ` · ${combo} overwrites in a row` : ''}${wiped}  ${said}`;
+  return `${tag} · ${who} ${what}${dmg ? ` · −${dmg}` : ''}${how}${combo > 1 ? ` · ${combo} overwrites in a row` : ''}${wiped}  ${said}`;
 }
 
 /** "owner/repo" when the history is GitHub's (a local folder has no upstream to link to). */

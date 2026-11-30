@@ -290,6 +290,14 @@ pub struct Fight {
     quiet: bool,
     /// the files each fighter has committed to (those both have are the contested ground)
     played: Vec<std::collections::HashSet<u32>>,
+    /// (kept as ownership changes, not counted again each commit: a long history stays quick)
+    /// for each file in play, which fighters have it at stake (a bit each); how many are in play;
+    /// how many of their stake each holds
+    stake_of: HashMap<u32, u8>,
+    ground: u32,
+    held: [u32; MAX_FIGHTERS],
+    /// whom each fighter last fought (the arena: a blow that hits no one's files aims there)
+    last_foe: [Option<usize>; MAX_FIGHTERS],
 }
 
 impl Fight {
@@ -302,7 +310,7 @@ impl Fight {
     pub fn cast(fighters: Vec<u32>) -> Fight {
         let n = fighters.len().clamp(2, MAX_FIGHTERS);
         let st = State { n, ..State::default() };
-        Fight { played: vec![Default::default(); n], fighters, owner: Vec::new(), counts: Vec::new(), st, moves: vec![Move::marker(Kind::Round, f64::NAN, st)], over: false, stepped: 0, subjects: HashMap::new(), chain: None, from: 0, until: usize::MAX, quiet: false }
+        Fight { played: vec![Default::default(); n], stake_of: HashMap::new(), ground: 0, held: [0; MAX_FIGHTERS], last_foe: [None; MAX_FIGHTERS], fighters, owner: Vec::new(), counts: Vec::new(), st, moves: vec![Move::marker(Kind::Round, f64::NAN, st)], over: false, stepped: 0, subjects: HashMap::new(), chain: None, from: 0, until: usize::MAX, quiet: false }
     }
 
     /// The arena: more than two fighting at once.
@@ -355,7 +363,7 @@ impl Fight {
                         best = (hits, j);
                     }
                 }
-                let last = self.moves.iter().rev().find(|m| m.commit != u32::MAX && (m.w == w || m.t == w)).map(|m| if m.w == w { m.t } else { m.w });
+                let last = self.last_foe[w];
                 let reverted = reverted_author.and_then(|a| self.fighters.iter().position(|&f| f == a)).filter(|&j| j != w && !self.st.out[j]);
                 if best.0 > 0 {
                     best.1
@@ -533,6 +541,10 @@ impl Fight {
             }
             mv.st = *st;
             let ko = mv.ko;
+            if mv.kind.attack() {
+                self.last_foe[w] = Some(o);
+                self.last_foe[o] = Some(w);
+            }
             if !(self.quiet && mv.kind == Kind::Charge) {
                 self.moves.push(mv);
             }
@@ -577,35 +589,56 @@ impl Fight {
         let k = self.fighters.iter().position(|&f| f == c.author);
         if let (Some(k), true) = (k, in_fight) {
             for &(p, _) in &c.changes {
-                self.played[k].insert(p);
+                self.add_stake(k, p);
                 if let Some((who, _)) = self.owner[p as usize] {
                     if let Some(j) = self.fighters.iter().position(|&f| f == who).filter(|&j| j != k) {
-                        self.played[j].insert(p);
+                        self.add_stake(j, p);
                     }
                 }
             }
-            let (_, before) = self.holdings();
             for j in 0..self.fighters.len() {
-                self.st.peak[j] = self.st.peak[j].max(before[j]);
+                self.st.peak[j] = self.st.peak[j].max(self.held[j]);
             }
         }
         for &(p, act) in &c.changes {
-            self.owner[p as usize] = if act == 2 { None } else { Some((c.author, c.ts)) };
+            let new = if act == 2 { None } else { Some((c.author, c.ts)) };
+            // (the files held follow the change of hands)
+            if let Some(&mask) = self.stake_of.get(&p) {
+                let (was, now) = (self.owner[p as usize].map(|o| o.0), new.map(|o| o.0));
+                if was != now {
+                    for j in (0..self.fighters.len()).filter(|&j| mask & (1 << j) != 0) {
+                        if was == Some(self.fighters[j]) {
+                            self.held[j] -= 1;
+                        }
+                        if now == Some(self.fighters[j]) {
+                            self.held[j] += 1;
+                        }
+                    }
+                }
+            }
+            self.owner[p as usize] = new;
+        }
+    }
+
+    /// File `p` joins fighter `j`'s stake (counted as held if it's theirs now).
+    fn add_stake(&mut self, j: usize, p: u32) {
+        if !self.played[j].insert(p) {
+            return;
+        }
+        let mask = self.stake_of.entry(p).or_insert(0);
+        if *mask == 0 {
+            self.ground += 1;
+        }
+        *mask |= 1 << j;
+        if self.owner[p as usize].is_some_and(|(who, _)| who == self.fighters[j]) {
+            self.held[j] += 1;
         }
     }
 
     /// The ground (every file in either fighter's stake) and each one's hold on their stake: how
     /// many of those files they're still the last to have touched.
     fn holdings(&self) -> (u32, [u32; MAX_FIGHTERS]) {
-        let mut held = [0u32; MAX_FIGHTERS];
-        for k in 0..self.fighters.len() {
-            held[k] = self.played[k].iter().filter(|&&p| self.owner[p as usize].is_some_and(|(who, _)| who == self.fighters[k])).count() as u32;
-        }
-        let mut all: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        for p in &self.played {
-            all.extend(p.iter().copied());
-        }
-        (all.len() as u32, held)
+        (self.ground, self.held)
     }
 
     /// Health from the ground: each fighter's hold on it against the most they've held this round
@@ -779,6 +812,9 @@ pub struct Episode {
 pub const EPISODE_GAP_S: f64 = 21.0 * 86400.0;
 /// the fewest exchanges that make a fight (each side landing at least one)
 pub const EPISODE_MIN: u32 = 3;
+/// A pair fight's most exchanges: a longer run carries on as their next fight (a busy repository
+/// gives many fights a few minutes long, not one that lasts an hour).
+pub const EPISODE_MAX: u32 = 60;
 
 /// The fights in a history, oldest first: each run of exchanges between the same two authors
 /// (one changing or deleting files the other touched last) with no pause over three weeks,
@@ -789,8 +825,8 @@ fn churn(path: &str) -> bool {
     matches!(name, "Cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "Gemfile.lock" | "poetry.lock" | "composer.lock" | "go.sum" | "Pipfile.lock" | "flake.lock" | "bun.lockb" | "uv.lock")
 }
 
-/// A battle in the history: three or more authors overwriting each other's work (over the same
-/// files, or with each other within the week), no pause over EPISODE_GAP_S, each of at least three both hitting and being hit. The arena
+/// A battle in the history: three or more authors overwriting each other's work in the same area of
+/// the code (a folder, see `area`), no pause over EPISODE_GAP_S, at most BATTLE_MAX exchanges, each of at least three both hitting and being hit. The arena
 /// fights it out between the most involved (up to MAX_FIGHTERS).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Battle {
@@ -809,13 +845,29 @@ pub struct Battle {
     pub files: Vec<(u32, u32)>,
 }
 
-/// A battle needs at least this many exchanges.
+/// A battle needs at least this many exchanges, and has at most this many (a longer one carries on
+/// as the next battle).
 pub const BATTLE_MIN: u32 = 6;
+pub const BATTLE_MAX: u32 = 120;
+
+/// The area of the code a file is in, for battles: its folder (the top two levels of it).
+fn area(path: &str) -> &str {
+    let mut cut = 0;
+    for (n, (i, _)) in path.match_indices('/').enumerate() {
+        if n >= 2 {
+            break;
+        }
+        cut = i;
+    }
+    &path[..cut]
+}
 
 /// The battles in a history (see Battle), in the order they started.
 pub fn find_battles(h: &History) -> Vec<Battle> {
     struct Open {
         b: Battle,
+        /// the area it's fought over
+        area: String,
         files: HashMap<u32, u32>,
         /// each author's (hits, been hit, first seen)
         people: HashMap<u32, (u32, u32, usize)>,
@@ -842,10 +894,10 @@ pub fn find_battles(h: &History) -> Vec<Battle> {
     let mut open: Vec<Open> = Vec::new();
     let mut done: Vec<Battle> = Vec::new();
     for (ci, c) in h.commits.iter().enumerate() {
-        // (battles gone quiet are over)
+        // (battles gone quiet, or long enough, are over)
         let mut i = 0;
         while i < open.len() {
-            if c.ts - open[i].b.end > EPISODE_GAP_S {
+            if c.ts - open[i].b.end > EPISODE_GAP_S || open[i].b.exchanges >= BATTLE_MAX {
                 close(open.remove(i), &mut done);
             } else {
                 i += 1;
@@ -866,14 +918,15 @@ pub fn find_battles(h: &History) -> Vec<Battle> {
             }
         }
         for (y, paths) in victims {
-            // (the battle it belongs to: one over any of these files, or one either of them was
-            // in within the week)
-            let at = open.iter().position(|o| paths.iter().any(|p| o.files.contains_key(p)) || ((o.people.contains_key(&c.author) || o.people.contains_key(&y)) && c.ts - o.b.end <= 7.0 * 86400.0));
+            // (the battle it belongs to: the one over this area of the code)
+            let here = area(&h.paths[paths[0] as usize]);
+            let at = open.iter().position(|o| o.area == here);
             let o = match at {
                 Some(i) => &mut open[i],
                 None => {
                     open.push(Open {
                         b: Battle { cast: Vec::new(), authors: 0, from: ci, until: ci + 1, start: c.ts, end: c.ts, exchanges: 0, hits: Vec::new(), files: Vec::new() },
+                        area: here.to_string(),
                         files: HashMap::new(),
                         people: HashMap::new(),
                     });
@@ -936,7 +989,7 @@ pub fn find_fights(h: &History) -> Vec<Episode> {
         }
         for (y, paths) in victims {
             let key = (c.author.min(y), c.author.max(y));
-            if open.get(&key).is_some_and(|o| c.ts - o.e.end > EPISODE_GAP_S) {
+            if open.get(&key).is_some_and(|o| c.ts - o.e.end > EPISODE_GAP_S || o.e.exchanges >= EPISODE_MAX) {
                 close(open.remove(&key).unwrap(), &mut done);
             }
             let o = open.entry(key).or_insert_with(|| Open {
@@ -4421,6 +4474,40 @@ mod tests {
         look.outfit = 2;
         let m = human_mesh(&look);
         assert!(m.verts.iter().filter(|v| v.col[3].floor() == M_KNIT).count() > 500);
+    }
+
+    #[test]
+    fn files_held_are_kept_as_a_recount_would_find_them() {
+        // (a random history of four authors and a third party over a few files: the counts kept as
+        // ownership changes must match counting afresh, commit after commit)
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut h = History::default();
+        let who = ["ann", "bob", "cat", "dan", "eve"];
+        let files: Vec<String> = (0..12).map(|i| format!("f{i}.rs")).collect();
+        for i in 0..400 {
+            let n = 1 + (rnd() % 3) as usize;
+            let ch: Vec<(&str, u8)> = (0..n).map(|_| (files[(rnd() % 12) as usize].as_str(), (rnd() % 3) as u8)).collect();
+            h.add(i as f64 * 3600.0, who[(rnd() % 5) as usize], &ch);
+        }
+        let cast: Vec<u32> = who[..4].iter().map(|w| h.author_index(w).unwrap()).collect();
+        for fighters in [cast[..2].to_vec(), cast.clone()] {
+            let mut f = Fight::cast(fighters.clone());
+            for ci in 0..h.commits.len() {
+                f.step(&h, ci);
+                for k in 0..fighters.len() {
+                    let recount = f.played[k].iter().filter(|&&p| f.owner[p as usize].is_some_and(|(o, _)| o == fighters[k])).count() as u32;
+                    assert_eq!(f.held[k], recount, "fighter {k} after commit {ci}");
+                }
+                let all: std::collections::HashSet<u32> = f.played.iter().flat_map(|p| p.iter().copied()).collect();
+                assert_eq!(f.ground, all.len() as u32);
+            }
+        }
     }
 
     #[test]
