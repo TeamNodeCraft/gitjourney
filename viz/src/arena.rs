@@ -44,6 +44,8 @@ struct VO {
     @location(2) color: vec4<f32>,
     @location(3) @interpolate(flat) p: vec4<f32>,
     @location(4) l: vec3<f32>,
+    /// (the surface's normal in its own space: a fabric's pattern is laid on by it)
+    @location(5) bn: vec3<f32>,
 };
 
 @vertex
@@ -67,6 +69,7 @@ fn vs(i: VI) -> VO {
     o.color = i.color;
     o.p = i.p;
     o.l = pos;
+    o.bn = i.nor;
     return o;
 }
 
@@ -111,9 +114,16 @@ fn vs_skin(i: SI) -> VO {
     if (code > 0.5 && code < 1.5) { mode = 6.0; spec = 0.4; }
     else if (code > 1.5 && code < 2.5) { mode = 8.0; spec = 0.5; }
     else if (code > 2.5 && code < 3.5) { spec = 0.45; }
-    else if (code > 3.5) { spec = 0.08; }
-    o.p = vec4<f32>(i.p.x, mode, spec, 0.0);
-    o.l = lp.xyz;
+    else if (code > 3.5 && code < 4.5) { spec = 0.08; }
+    else if (code > 4.5 && code < 5.5) { spec = 0.12; }
+    else if (code > 5.5 && code < 6.5) { spec = 0.04; }
+    else if (code > 6.5) { spec = 0.07; }
+    // (fabrics: mode 9, the fabric in p.w)
+    if (code < 0.5 || code > 2.5) { mode = 9.0; }
+    o.p = vec4<f32>(i.p.x, mode, spec, code);
+    // (the bind pose's position and normal: the pattern stays on the cloth as it moves)
+    o.l = i.pos;
+    o.bn = i.nor;
     return o;
 }
 
@@ -259,6 +269,7 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
     let fq = fwidth(i.w.xz);
     let fwq = max(fq.x, fq.y);
     let fwa = max(length(fwidth(i.w.xy)), length(fwidth(i.w.zy)));
+    let fwl = length(fwidth(i.l));
     let v = normalize(u.eye.xyz - i.w);
     let dist = length(u.eye.xyz - i.w);
     var n = normalize(i.n);
@@ -352,8 +363,64 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
             albedo = albedo * (1.0 + 0.4 * hash2(floor(a / 0.7))) * (1.0 - 0.6 * edge);
         }
     }
+    var sheen = 0.0;
+    if (mode > 8.5) {
+        // fabric: its weave (faded out where it would be finer than a pixel), folds, mottling
+        let code = i.p.w;
+        let fine = 1.0 - smoothstep(0.004, 0.01, fwl);
+        let an = pow(abs(normalize(i.bn)), vec3<f32>(4.0));
+        let wsum = an.x + an.y + an.z + 1e-5;
+        var weave = 0.0;
+        var fleck = 0.0;
+        for (var ax = 0; ax < 3; ax++) {
+            var uv: vec2<f32>;
+            var wgt: f32;
+            if (ax == 0) { uv = i.l.zy; wgt = an.x; } else if (ax == 1) { uv = i.l.xz; wgt = an.y; } else { uv = i.l.xy; wgt = an.z; }
+            var f = 0.0;
+            var fl = 0.0;
+            if (code < 0.5) {
+                // cotton canvas: a plain weave, and slubs (thicker threads)
+                f = sin(uv.x * 620.0) * sin(uv.y * 620.0) * 0.6 + (noise(vec2<f32>(uv.x * 30.0, uv.y * 220.0)) - 0.5) * 0.7;
+            } else if (code > 4.5 && code < 5.5) {
+                // denim: a steep twill of blue warp over white weft; flecks
+                f = sin((uv.x * 2.2 + uv.y) * 420.0);
+                fl = step(0.9, hash2(floor(uv * vec2<f32>(320.0, 110.0))));
+            } else if (code > 6.5) {
+                // cotton twill
+                f = sin((uv.x + uv.y) * 520.0) * 0.8;
+            } else if (code > 5.5) {
+                // knit jersey: the ribs of its wales, and their loops
+                f = sin(uv.x * 520.0) * 0.75 + sin(uv.y * 900.0 + abs(sin(uv.x * 260.0)) * 3.0) * 0.25;
+            } else if (code > 3.5) {
+                // wool: herringbone
+                let band = select(-1.0, 1.0, fract(uv.x * 22.0) < 0.5);
+                f = sin((uv.x * band + uv.y) * 420.0) * 0.7;
+            }
+            weave += f * wgt;
+            fleck += fl * wgt;
+        }
+        weave /= wsum;
+        fleck /= wsum;
+        // (folds: soft, larger than the weave, and the cloth's mottling)
+        let fold = noise(vec2<f32>(i.l.x * 13.0 + i.l.y * 4.0, i.l.z * 13.0 + i.l.y * 9.0)) * 0.65 + noise(vec2<f32>(i.l.y * 30.0, i.l.x * 22.0 + i.l.z * 22.0)) * 0.35;
+        let mottle = noise(i.l.xy * 70.0 + i.l.zz * 50.0);
+        // (creases: dark lines where folds meet)
+        let crease = 1.0 - smoothstep(0.0, 0.07, abs(noise(vec2<f32>(i.l.x * 9.0 + i.l.y * 2.0, i.l.z * 9.0 + i.l.y * 6.0)) - 0.5));
+        var k = (0.84 + 0.32 * fold) * (0.94 + 0.12 * mottle) * (1.0 + 0.22 * weave * fine) * (1.0 - 0.28 * crease);
+        if (code > 4.5 && code < 5.5) {
+            // (denim fades where it's worn: the fronts of the thighs, the knees)
+            let wear = smoothstep(0.45, 0.85, noise(vec2<f32>(i.l.y * 7.0, i.l.z * 7.0 + i.l.x * 3.0)));
+            albedo = mix(albedo, albedo * 1.8 + vec3<f32>(0.05, 0.06, 0.09), wear * 0.5);
+            albedo = mix(albedo, vec3<f32>(0.75, 0.76, 0.78), fleck * 0.18 * fine);
+        }
+        albedo = albedo * k;
+        n = normalize(n + (vec3<f32>(noise(i.l.xy * 26.0), noise(i.l.yz * 26.0), noise(i.l.zx * 26.0)) - 0.5) * 0.35);
+        if (code > 2.5 && code < 3.5) {
+            sheen = 1.0; // (satin, nylon: a sheen along the cloth)
+        }
+    }
     var c: vec3<f32>;
-    if (mode > 7.5) {
+    if (mode > 7.5 && mode < 8.5) {
         // hair: fine strands down its fall, and a sheen across them (Kajiya-Kay)
         let streak = noise(vec2<f32>(atan2(i.l.z, i.l.x) * 46.0 + i.l.y * 3.0, i.l.y * 5.0)) * 0.6 + noise(vec2<f32>(atan2(i.l.z, i.l.x) * 140.0, i.l.y * 11.0)) * 0.4;
         let hair_albedo = albedo * (0.62 + 0.6 * streak);
@@ -366,10 +433,16 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
         albedo = hair_albedo;
     } else if (mode > 5.5 && mode < 6.5) {
         c = skin(i.w, n, v, albedo, spec);
-    } else if (mode > 6.5) {
+    } else if (mode > 6.5 && mode < 7.5) {
         c = metal(i.w, n, v, albedo, spec);
     } else {
         c = shade(i.w, n, v, albedo, spec);
+    }
+    if (sheen > 0.0) {
+        let along = normalize(vec3<f32>(0.0, 1.0, 0.0) - n * n.y + vec3<f32>(0.0001, 0.0, 0.0));
+        let hk = normalize(u.key_dir.xyz + v);
+        let th = dot(along, hk);
+        c += u.key.rgb * pow(sqrt(max(1.0 - th * th, 0.0)), 24.0) * 0.35 * (albedo + vec3<f32>(0.2));
     }
     c += albedo * i.p.x + extra;
     c = fogged(c, dist);

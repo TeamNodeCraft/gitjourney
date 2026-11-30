@@ -3392,6 +3392,28 @@ mod tests {
     }
 
     #[test]
+    fn nothing_of_the_body_is_left_under_its_clothes() {
+        // a hoodie and jeans cover the torso and the legs: those body triangles aren't drawn, so
+        // nothing can cut through the clothes at a bend
+        let mut look = look_for("Mia Chen", 0);
+        look.outfit = 3;
+        look.robot = false;
+        look.agent = false;
+        let m = human_mesh(&look);
+        let drawn: std::collections::BTreeSet<u32> = m.indices.iter().copied().collect();
+        let bind = bind_pose();
+        // (a point inside the thigh, under the jeans: no drawn skin vertex near it)
+        let thigh = world(&bind[B_THIGH[0]], [0.0, -0.2, 0.0]);
+        let near_skin = drawn.iter().filter(|&&i| {
+            let v = &m.verts[i as usize];
+            v.col[3] == M_SKIN && len3(sub(v.pos, thigh)) < 0.15
+        }).count();
+        assert_eq!(near_skin, 0);
+        // (the hands and the face still are)
+        assert!(drawn.iter().any(|&i| m.verts[i as usize].col[3] == M_SKIN && m.verts[i as usize].bones[0] as usize == B_HEAD));
+    }
+
+    #[test]
     fn feet_lie_flat_unless_raised() {
         let flat = |p: &Pose| {
             let b = rig_bones(p, 0.0, 1.0);

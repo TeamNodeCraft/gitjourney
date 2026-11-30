@@ -72,7 +72,12 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   hair, beards) blended by their signed distances and meshed (surface nets, the head finer); the
   sections overlap at the shoulders and hips rather than webbing. The body is bare; garments are
   surfaces of their own over it (trousers, shorts and their waistband, tops, sleeves), a little
-  larger and cut where the skin shows (a neckline, the gi's V, a tank top's armholes); every
+  larger and cut where the skin shows (a neckline, the gi's V, a tank top's armholes); the body
+  under a garment isn't drawn at all, so nothing cuts through at a bend. Each fabric is shaded as
+  itself, its pattern laid on the cloth (it moves with it) and faded where it'd be finer than a
+  pixel: cotton canvas for a gi, denim (twill, flecks, worn fading) for jeans, knit ribs for a
+  tank top or a hoodie, cotton twill for cargo trousers, satin's sheen for trunks and tracksuits,
+  wool herringbone for a suit; all with folds and creases. Every
   vertex, body and garment, is weighted to its nearest bones and the GPU deforms it from the same
   skeleton the poses and the IK drive, so the clothes bend with it. Hair has its own shading
   (strands along its fall, a sheen across them); short styles are just that, on the head; long

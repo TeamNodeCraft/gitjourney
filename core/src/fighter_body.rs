@@ -48,12 +48,17 @@ pub struct SkinMesh {
     pub key: u64,
 }
 
-// the surface's materials (the shader's table): cloth, skin, hair, shiny cloth, wool
+// the surface's materials (the shader's table): cotton canvas (a gi), skin, hair, satin or nylon
+// (trunks, a tracksuit), wool (a suit), denim, knit jersey (a tank top, a hoodie), cotton twill
+// (cargo trousers)
 const M_CLOTH: f32 = 0.0;
 const M_SKIN: f32 = 1.0;
 const M_HAIR: f32 = 2.0;
 const M_SHINY: f32 = 3.0;
 const M_WOOL: f32 = 4.0;
+const M_DENIM: f32 = 5.0;
+const M_KNIT: f32 = 6.0;
+const M_TWILL: f32 = 7.0;
 
 #[derive(Clone, Copy, Debug)]
 enum Shape {
@@ -368,10 +373,12 @@ struct SectionSpec {
     cuts: Parts,
     cell: f32,
     soft: f32,
+    /// a garment (over the body; the body under it isn't drawn)
+    garment: bool,
 }
 
 fn section(parts: Parts, cell: f32, soft: f32) -> SectionSpec {
-    SectionSpec { parts, cuts: Vec::new(), cell, soft }
+    SectionSpec { parts, cuts: Vec::new(), cell, soft, garment: false }
 }
 
 /// A human's body for their look, in sections (see the top of this file): first the body itself,
@@ -494,7 +501,8 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
     let (top, top_m, bottom, bottom_m) = match outfit {
         99 => ([0.014, 0.014, 0.017], M_WOOL, [0.014, 0.014, 0.017], M_WOOL),
         0 | 1 => (look.gi, M_CLOTH, look.gi, M_CLOTH),
-        2 | 3 => (look.top, M_CLOTH, look.bottom, M_CLOTH),
+        2 => (look.top, M_KNIT, look.bottom, M_TWILL),
+        3 => (look.top, M_KNIT, look.bottom, M_DENIM),
         4 => (skin, s, look.bottom, M_SHINY),
         _ => (look.gi, M_SHINY, look.gi, M_SHINY),
     };
@@ -516,13 +524,13 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
             p.push(blob(th, [0.022, -0.18, 0.0], [tw0 * 0.9 * b, 0.32, tw0 * 0.86 * b], bottom, bottom_m));
             p.push(limb_shape(sh, 0.0, end, sw0 * b, sw1 * b, bottom, bottom_m));
         }
-        out.push(section(p, 0.013, 0.03));
+        out.push(SectionSpec { garment: true, ..section(p, 0.013, 0.03) });
     }
     let mut seat = vec![blob(B_HIP, [0.0, 0.03, 0.0], [0.3 * b, 0.26, 0.405 * b], bottom, bottom_m)];
     if outfit == 4 {
-        seat.push(blob(B_HIP, [0.0, 0.1, 0.0], [0.305 * b, 0.07, 0.41 * b], trim, M_CLOTH)); // (the waistband)
+        seat.push(blob(B_HIP, [0.0, 0.1, 0.0], [0.305 * b, 0.07, 0.41 * b], trim, M_KNIT)); // (the waistband)
     }
-    out.push(section(seat, 0.013, 0.03));
+    out.push(SectionSpec { garment: true, ..section(seat, 0.013, 0.03) });
     // the top: the torso and shoulders, sleeves as the outfit has them, cut at the neck (and
     // open at the chest for a gi, for a suit's shirt and tie; armholes for a tank top)
     if outfit != 4 {
@@ -556,7 +564,7 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
             5 => p.push(blob(B_TORSO, [0.02, 0.67, 0.0], [0.2, 0.07, 0.22], top, top_m)), // (the collar)
             _ => {}
         }
-        out.push(SectionSpec { parts: p, cuts, cell: 0.013, soft: 0.03 });
+        out.push(SectionSpec { parts: p, cuts, cell: 0.013, soft: 0.03, garment: true });
         let sleeves = match outfit {
             99 | 3 | 5 => 2,
             1 => 1,
@@ -571,7 +579,7 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
                 } else {
                     p.push(limb_shape(fo, 0.0, -0.08, 0.15 * b, 0.145 * b, top, top_m));
                 }
-                out.push(section(p, 0.012, 0.025));
+                out.push(SectionSpec { garment: true, ..section(p, 0.012, 0.025) });
             }
         }
     }
@@ -602,8 +610,27 @@ pub fn human_mesh(look: &Look) -> SkinMesh {
         let (c, r) = bound(&shape);
         Prim { bone, shape, col, mat, inv: bind_inv[bone], centre: world(&bind[bone], c), radius: r }
     };
-    for sec in human_sections(look) {
-        Section { prims: sec.parts.into_iter().map(prim).collect(), cuts: sec.cuts.into_iter().map(prim).collect(), cell: sec.cell, soft: sec.soft }.mesh(&mut out);
+    let (mut body, mut garments) = (Vec::new(), Vec::new());
+    for spec in human_sections(look) {
+        let sec = Section { prims: spec.parts.into_iter().map(prim).collect(), cuts: spec.cuts.into_iter().map(prim).collect(), cell: spec.cell, soft: spec.soft };
+        if spec.garment { garments.push(sec) } else { body.push(sec) }
+    }
+    for sec in &body {
+        sec.mesh(&mut out);
+    }
+    // (the body where a garment covers it isn't drawn: nothing under the clothes to cut through
+    // them at a bend; a triangle stays if any of its corners is uncovered, so the skin meets the
+    // hems)
+    let covered: Vec<bool> = out.verts.iter().map(|v| garments.iter().any(|g| g.field(v.pos) < -0.006)).collect();
+    let mut kept = Vec::with_capacity(out.indices.len());
+    for t in out.indices.chunks(3) {
+        if !t.iter().all(|&i| covered[i as usize]) {
+            kept.extend_from_slice(t);
+        }
+    }
+    out.indices = kept;
+    for sec in &garments {
+        sec.mesh(&mut out);
     }
     SkinMesh { verts: out.verts, indices: out.indices, bind_inv, key: look_key(look) }
 }
