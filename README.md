@@ -47,15 +47,21 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
     path); Chrome and Edge keep the folders opened, so `file://name` (typed, or a bookmark)
     opens one again, the browser asking for permission when it must. Elsewhere it opens the
     picker.
-- **gitFighter** (`www/fighter.js`): pick two authors, Player 1 and Player 2, and they fight through
-  the history in a WebGL2 arena, early-arcade style. Each of their commits is a move: changing or
-  deleting files the other touched last is an attack (a punch, a kick from 3 files, a blast from 8,
-  a sweep when it is mostly deletions), harder for whoever is higher on the leaderboard at that
-  moment; a file its owner touched in the last 3 days is blocked. Other commits charge the super
-  meter (10 commits), and a full meter makes the next commit a super. Points come from commits and
-  hits; a K.O. wins a round, and the history's end decides on rounds, then points. The rules are
-  plain functions of the history (the same history, the same fight), so the scrubber jumps
-  anywhere. It reads the playback's history, starting its download if needed.
+- **gitFighter**: pick two authors, Player 1 and Player 2, and they fight through the history,
+  early-arcade style, in a room of your choosing: Server room, Basement, Coffee shop, Bedroom,
+  Gaming PC or Rooftop. Each of their commits is a move: changing or deleting files the other
+  touched last is an attack (a punch, a kick from 3 files, a blast from 8, a sweep when it is
+  mostly deletions), harder for whoever is higher on the leaderboard at that moment; a file its
+  owner touched in the last 3 days is blocked. Other commits charge the super meter (10 commits),
+  and a full meter makes the next commit a super. Points come from commits and hits; a K.O. wins
+  a round, and the history's end decides on rounds, then points. Rust throughout:
+  `core/src/fighter.rs` holds the rules (plain functions of the history, tested; the same
+  history gives the same fight, so the scrubber jumps anywhere), the fight's playback and each
+  frame's scene (the fighters' poses, the rooms, the effects), and `viz/src/arena.rs` draws it
+  with wgpu: lit, patterned and tone-mapped, a polished floor showing the fighters'
+  reflections, 4× multisampled. `www/fighter.js` feeds it the playback's history and draws the
+  HUD. `cargo run --release -p gitjourney-core --example fight < log` replays a `git log` (see
+  `core/examples/fight.rs`) through the rules.
 - **Project timeline:** commits per day (7-day average) wherever GitHub's daily data covers the
   view (the last 12 months), else per week (4-week average); lines added and removed, releases,
   and the top authors' weekly lanes. Drag across it to zoom, double-click to zoom out.
@@ -121,10 +127,10 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
 ## Layout
 
 ```
-core/     the processing and the playback simulation: plain Rust, no dependencies
+core/     the processing, the playback simulation and gitFighter: plain Rust, no dependencies
 web/      the tracker's wasm: extern "C" exports over core (no wasm-bindgen)
-viz/      the playback's renderer: wgpu + wasm-bindgen over core::journeyview
-www/      the site: index.html, tracker.js, playback.js, brand/ (the wordmark, light and dark)
+viz/      the playback's and gitFighter's renderers: wgpu + wasm-bindgen over core
+www/      the site: index.html, tracker.js, playback.js, fighter.js, brand/ (the wordmark, light and dark)
 brand-source/   the traced wordmark; scripts/wordmark.py cleans its Journey into www/brand/ and
                 sets git in Baloo 2 ExtraBold (OFL; pass the font with --font)
 scripts/icon.py   cuts the cursive J out of the wordmark: the icon (www/brand/icon*.svg, icon-180.png)

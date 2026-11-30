@@ -8,6 +8,8 @@
 //! are drawn by the page on a 2D canvas above this one, at the positions `labels()` gives.
 
 use wasm_bindgen::prelude::*;
+
+mod arena;
 use gitjourney_core::journeyview::{Action, Instance, Sim};
 
 const SHADER: &str = r#"

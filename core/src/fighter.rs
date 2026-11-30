@@ -1,0 +1,1748 @@
+//! gitFighter: two of a repository's authors fight through its history, early-arcade style.
+//!
+//! The fight is the history replayed: every commit by either fighter is a move. Overwriting the
+//! other's work (changing or deleting a file they touched last) is an attack, harder the more files
+//! it takes and the higher the attacker stands on the leaderboard at that moment; a file its owner
+//! touched in the last 3 days is blocked. Any other commit charges the super meter, and a full meter
+//! makes the next commit a super. Points come from commits and hits; a K.O. wins the round; the
+//! history's end decides on rounds, then points.
+//!
+//! [`Fight`] is the rules (plain functions of the history: the same history, the same fight).
+//! [`Game`] plays a fight back on a clock and builds each frame's [`Scene`]: the arena, the
+//! fighters and the effects as transformed boxes, spheres and quads with a material each, which
+//! viz/ draws with wgpu. Nothing here knows about the web or the GPU.
+
+use std::collections::HashMap;
+use std::f32::consts::PI;
+
+pub const HP: i32 = 100;
+const BLOCK_S: f64 = 3.0 * 86400.0;
+pub const METER_PER_COMMIT: i32 = 10;
+
+/// JavaScript's Math.round for the non-negative numbers here (half up)
+fn round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+// ------------------------------------------------------------ the history
+
+/// The history as it has come in, oldest first: authors and paths interned.
+#[derive(Default)]
+pub struct History {
+    authors: Vec<String>,
+    author_ix: HashMap<String, u32>,
+    paths: Vec<String>,
+    path_ix: HashMap<String, u32>,
+    commits: Vec<Commit>,
+    counts: Vec<u32>,
+}
+
+struct Commit {
+    ts: f64,
+    author: u32,
+    /// (path, action: 0 added, 1 modified, 2 removed)
+    changes: Vec<(u32, u8)>,
+}
+
+impl History {
+    pub fn add(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
+        let a = match self.author_ix.get(author) {
+            Some(&a) => a,
+            None => {
+                let a = self.authors.len() as u32;
+                self.authors.push(author.to_string());
+                self.author_ix.insert(author.to_string(), a);
+                self.counts.push(0);
+                a
+            }
+        };
+        self.counts[a as usize] += 1;
+        let changes = changes
+            .iter()
+            .filter(|(p, _)| !p.is_empty())
+            .map(|&(p, act)| {
+                let id = match self.path_ix.get(p) {
+                    Some(&id) => id,
+                    None => {
+                        let id = self.paths.len() as u32;
+                        self.paths.push(p.to_string());
+                        self.path_ix.insert(p.to_string(), id);
+                        id
+                    }
+                };
+                (id, act)
+            })
+            .collect();
+        self.commits.push(Commit { ts, author: a, changes });
+    }
+    pub fn len(&self) -> usize {
+        self.commits.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.commits.is_empty()
+    }
+    pub fn path(&self, i: u32) -> &str {
+        &self.paths[i as usize]
+    }
+    pub fn author(&self, i: u32) -> &str {
+        &self.authors[i as usize]
+    }
+    pub fn author_index(&self, name: &str) -> Option<u32> {
+        self.author_ix.get(name).copied()
+    }
+    /// The all-time leaderboard so far: (name, commits), most first (ties in order of appearance).
+    pub fn roster(&self, limit: usize) -> Vec<(&str, u32)> {
+        let mut v: Vec<(&str, u32)> = self.authors.iter().map(String::as_str).zip(self.counts.iter().copied()).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.truncate(limit);
+        v
+    }
+}
+
+// ------------------------------------------------------------ the rules
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Round = 0,
+    Charge = 1,
+    Punch = 2,
+    Kick = 3,
+    Sweep = 4,
+    Special = 5,
+    Super = 6,
+    Final = 7,
+}
+
+impl Kind {
+    pub fn dur(self) -> f64 {
+        match self {
+            Kind::Round => 1.9,
+            Kind::Charge => 0.4,
+            Kind::Punch => 0.9,
+            Kind::Kick | Kind::Sweep => 0.95,
+            Kind::Special => 1.2,
+            Kind::Super => 1.5,
+            Kind::Final => 4.0,
+        }
+    }
+    /// where in the move (0..1) the blow lands
+    pub fn impact(self) -> Option<f64> {
+        match self {
+            Kind::Punch => Some(0.45),
+            Kind::Kick => Some(0.48),
+            Kind::Sweep => Some(0.5),
+            Kind::Special | Kind::Super => Some(0.62),
+            _ => None,
+        }
+    }
+}
+
+pub const KO_EXTRA: f64 = 1.8;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct State {
+    pub hp: [i32; 2],
+    pub score: [i64; 2],
+    pub meter: [i32; 2],
+    pub rounds: [u32; 2],
+    pub round: u32,
+    pub hits: [u32; 2],
+    pub commits: [u32; 2],
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State { hp: [HP, HP], score: [0; 2], meter: [0; 2], rounds: [0; 2], round: 1, hits: [0; 2], commits: [0; 2] }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Move {
+    pub kind: Kind,
+    /// who moves (0 or 1)
+    pub w: usize,
+    pub ts: f64,
+    /// the commit's index in the history (u32::MAX for rounds and the final bell)
+    pub commit: u32,
+    /// files of the other's it overwrote
+    pub n: u32,
+    pub dmg: i32,
+    pub block: bool,
+    pub ko: bool,
+    pub perfect: bool,
+    pub round: u32,
+    /// the final bell: 0, 1, or -1 for a draw; and whether rounds decided it (else points)
+    pub winner: i32,
+    pub by_rounds: bool,
+    /// the first few overwritten files
+    pub files: Vec<u32>,
+    /// the state after the move
+    pub st: State,
+}
+
+impl Move {
+    fn marker(kind: Kind, ts: f64, st: State) -> Move {
+        Move { kind, w: 0, ts, commit: u32::MAX, n: 0, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, files: Vec::new(), st }
+    }
+    pub fn dur(&self) -> f64 {
+        self.kind.dur() + if self.ko { KO_EXTRA } else { 0.0 }
+    }
+}
+
+pub struct Fight {
+    pub fighters: [u32; 2],
+    /// per path: who touched it last, and when
+    owner: Vec<Option<(u32, f64)>>,
+    counts: Vec<u32>,
+    st: State,
+    pub moves: Vec<Move>,
+    pub over: bool,
+    /// commits played so far
+    stepped: usize,
+}
+
+impl Fight {
+    pub fn new(a: u32, b: u32) -> Fight {
+        Fight { fighters: [a, b], owner: Vec::new(), counts: Vec::new(), st: State::default(), moves: vec![Move::marker(Kind::Round, f64::NAN, State::default())], over: false, stepped: 0 }
+    }
+
+    /// Plays the history's commits not yet played.
+    pub fn catch_up(&mut self, h: &History) {
+        while self.stepped < h.commits.len() {
+            self.step(h, self.stepped);
+            self.stepped += 1;
+        }
+    }
+
+    fn step(&mut self, h: &History, ci: usize) {
+        let c = &h.commits[ci];
+        if self.counts.len() < h.authors.len() {
+            self.counts.resize(h.authors.len(), 0);
+        }
+        if self.owner.len() < h.paths.len() {
+            self.owner.resize(h.paths.len(), None);
+        }
+        self.counts[c.author as usize] += 1;
+        let w = self.fighters.iter().position(|&f| f == c.author);
+        if let (Some(w), false) = (w, self.over) {
+            let o = 1 - w;
+            let foe = self.fighters[o];
+            let (mut hit, mut gone, mut defended) = (Vec::new(), 0u32, false);
+            for &(p, act) in &c.changes {
+                if act == 0 {
+                    continue;
+                }
+                match self.owner[p as usize] {
+                    Some((who, ts)) if who == foe => {
+                        hit.push(p);
+                        if act == 2 {
+                            gone += 1;
+                        }
+                        if c.ts - ts < BLOCK_S {
+                            defended = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mine = self.counts[c.author as usize];
+            let theirs = self.counts.get(foe as usize).copied().unwrap_or(0);
+            let rank = 1 + self.counts.iter().filter(|&&n| n > mine).count();
+            // (higher on the leaderboard, harder hits)
+            let power = 1.0 + if mine > theirs { 0.25 } else { 0.0 } + if rank == 1 { 0.25 } else if rank <= 3 { 0.15 } else if rank <= 10 { 0.05 } else { 0.0 };
+            let st = &mut self.st;
+            st.commits[w] += 1;
+            st.score[w] += round(10.0 * power) as i64;
+            let n = hit.len() as u32;
+            let mut mv = Move { kind: Kind::Charge, w, ts: c.ts, commit: ci as u32, n, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, files: hit.iter().take(3).copied().collect(), st: *st };
+            let super_ready = st.meter[w] >= 100;
+            if n > 0 || super_ready {
+                let mut dmg = if n > 0 { (28f64).min((4.0 + 3.0 * (n as f64).sqrt()) * power) } else { 0.0 };
+                if super_ready {
+                    mv.kind = Kind::Super;
+                    dmg += 12.0 * power;
+                    st.meter[w] = 0;
+                } else if gone > 0 && gone * 2 >= n {
+                    mv.kind = Kind::Sweep;
+                } else if n >= 8 {
+                    mv.kind = Kind::Special;
+                } else if n >= 3 {
+                    mv.kind = Kind::Kick;
+                } else {
+                    mv.kind = Kind::Punch;
+                }
+                if defended && mv.kind != Kind::Super {
+                    mv.block = true;
+                    dmg *= 0.3;
+                }
+                let dmg = (round(dmg) as i32).max(1);
+                mv.dmg = dmg;
+                st.hp[o] = (st.hp[o] - dmg).max(0);
+                st.hits[w] += 1;
+                st.score[w] += dmg as i64 * 10;
+                // (taking a hit builds meter, as in the arcades)
+                st.meter[o] = (st.meter[o] + 4).min(100);
+                if !super_ready {
+                    st.meter[w] = (st.meter[w] + 3).min(100);
+                }
+                if st.hp[o] == 0 {
+                    mv.ko = true;
+                    st.rounds[w] += 1;
+                    mv.perfect = st.hp[w] == HP;
+                    st.score[w] += 1000 + if mv.perfect { 2000 } else { 0 };
+                }
+            } else {
+                st.meter[w] = (st.meter[w] + METER_PER_COMMIT).min(100);
+            }
+            mv.st = *st;
+            let ko = mv.ko;
+            self.moves.push(mv);
+            if ko {
+                st.round += 1;
+                st.hp = [HP, HP];
+                self.moves.push(Move::marker(Kind::Round, c.ts, *st));
+            }
+        }
+        // who touched each file last (everyone's commits count: a third author frees a file)
+        for &(p, act) in &c.changes {
+            self.owner[p as usize] = if act == 2 { None } else { Some((c.author, c.ts)) };
+        }
+    }
+
+    /// The history's end: the winner on rounds, then points.
+    pub fn finish(&mut self) {
+        if self.over {
+            return;
+        }
+        self.over = true;
+        let st = self.st;
+        let by_rounds = st.rounds[0] != st.rounds[1];
+        let winner = if by_rounds {
+            if st.rounds[0] > st.rounds[1] { 0 } else { 1 }
+        } else if st.score[0] != st.score[1] {
+            if st.score[0] > st.score[1] { 0 } else { 1 }
+        } else {
+            -1
+        };
+        let ts = self.moves.iter().rev().map(|m| m.ts).find(|t| !t.is_nan()).unwrap_or(f64::NAN);
+        let mut m = Move::marker(Kind::Final, ts, st);
+        m.winner = winner;
+        m.by_rounds = by_rounds;
+        self.moves.push(m);
+    }
+
+    pub fn state(&self) -> &State {
+        &self.st
+    }
+}
+
+// ------------------------------------------------------------ matrices (column-major)
+
+pub type M4 = [f32; 16];
+const I4: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+
+fn mul(a: &M4, b: &M4) -> M4 {
+    let mut o = [0f32; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+        }
+    }
+    o
+}
+fn tr(m: &M4, x: f32, y: f32, z: f32) -> M4 {
+    let mut t = I4;
+    t[12] = x;
+    t[13] = y;
+    t[14] = z;
+    mul(m, &t)
+}
+fn sc(m: &M4, x: f32, y: f32, z: f32) -> M4 {
+    let mut t = I4;
+    t[0] = x;
+    t[5] = y;
+    t[10] = z;
+    mul(m, &t)
+}
+fn rz(m: &M4, a: f32) -> M4 {
+    let (s, c) = a.sin_cos();
+    let mut t = I4;
+    t[0] = c;
+    t[1] = s;
+    t[4] = -s;
+    t[5] = c;
+    mul(m, &t)
+}
+fn ry(m: &M4, a: f32) -> M4 {
+    let (s, c) = a.sin_cos();
+    let mut t = I4;
+    t[0] = c;
+    t[2] = -s;
+    t[8] = s;
+    t[10] = c;
+    mul(m, &t)
+}
+fn rx(m: &M4, a: f32) -> M4 {
+    let (s, c) = a.sin_cos();
+    let mut t = I4;
+    t[5] = c;
+    t[6] = s;
+    t[9] = -s;
+    t[10] = c;
+    mul(m, &t)
+}
+fn at(x: f32, y: f32, z: f32) -> M4 {
+    tr(&I4, x, y, z)
+}
+fn persp(fovy: f32, asp: f32, n: f32, f: f32) -> M4 {
+    let t = 1.0 / (fovy / 2.0).tan();
+    let mut m = [0f32; 16];
+    m[0] = t / asp;
+    m[5] = t;
+    // (depth 0..1, as wgpu wants)
+    m[10] = f / (n - f);
+    m[11] = -1.0;
+    m[14] = f * n / (n - f);
+    m
+}
+type V3 = [f32; 3];
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn norm(v: V3) -> V3 {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn look_at(e: V3, a: V3) -> (M4, V3, V3) {
+    let z = norm(sub(e, a));
+    let x = norm(cross([0., 1., 0.], z));
+    let y = cross(z, x);
+    let mut m = I4;
+    m[0] = x[0];
+    m[4] = x[1];
+    m[8] = x[2];
+    m[1] = y[0];
+    m[5] = y[1];
+    m[9] = y[2];
+    m[2] = z[0];
+    m[6] = z[1];
+    m[10] = z[2];
+    m[12] = -(x[0] * e[0] + x[1] * e[1] + x[2] * e[2]);
+    m[13] = -(y[0] * e[0] + y[1] * e[1] + y[2] * e[2]);
+    m[14] = -(z[0] * e[0] + z[1] * e[1] + z[2] * e[2]);
+    (m, x, y)
+}
+
+// ------------------------------------------------------------ the scene
+
+/// One shape to draw: its transform, colour (linear, with alpha) and material
+/// (`p`: glow, mode, specular, variant). Modes: 0 lit, 1 floor (variant 0 boards, 1 stone),
+/// 2 unlit, 3 soft disc (a quad, fading to its edge), 4 sky, 5 building (lit windows).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    pub m: M4,
+    pub color: [f32; 4],
+    pub p: [f32; 4],
+}
+
+pub const OPAQUE: usize = 0;
+pub const BLEND: usize = 1;
+pub const ADD: usize = 2;
+pub const CUBE: usize = 0;
+pub const SPHERE: usize = 1;
+pub const QUAD: usize = 2;
+pub const CYL: usize = 3;
+pub const MESHES: usize = 4;
+
+const LIT: f32 = 0.0;
+const FLOOR: f32 = 1.0;
+const UNLIT: f32 = 2.0;
+const DISC: f32 = 3.0;
+const SKY: f32 = 4.0;
+const BUILDING: f32 = 5.0;
+
+/// A room's light, as the shader takes it: fog (rgb, how far it reaches), the key light's
+/// direction (w: a hit's flash) and colour, the ambient from above and below (w: the time), and
+/// up to 8 point lights (position and reach; colour).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Env {
+    pub fog: [f32; 4],
+    pub key_dir: [f32; 4],
+    pub key: [f32; 4],
+    pub sky: [f32; 4],
+    pub ground: [f32; 4],
+    pub lights: [[f32; 4]; 8],
+    pub light_cols: [[f32; 4]; 8],
+}
+
+impl Env {
+    fn new(fog: V3, far: f32, key_dir: V3, key: V3, sky: V3, ground: V3) -> Env {
+        let d = norm(key_dir);
+        Env { fog: [fog[0], fog[1], fog[2], far], key_dir: [d[0], d[1], d[2], 0.0], key: [key[0], key[1], key[2], 0.0], sky: [sky[0], sky[1], sky[2], 0.0], ground: [ground[0], ground[1], ground[2], 0.0], ..Default::default() }
+    }
+    fn light(&mut self, p: V3, reach: f32, c: V3) {
+        if let Some(i) = self.light_cols.iter().position(|l| l[3] == 0.0) {
+            self.lights[i] = [p[0], p[1], p[2], reach];
+            self.light_cols[i] = [c[0], c[1], c[2], 1.0];
+        }
+    }
+}
+
+/// A frame: the parts by pass (opaque, blended, additive) and mesh (cube, sphere, quad), drawn in
+/// that order, and the camera.
+#[derive(Default)]
+pub struct Scene {
+    /// all the parts, each pass's meshes one after another
+    pub parts: Vec<Part>,
+    /// [pass][mesh]: (first, count) in `parts`
+    pub ranges: [[(u32, u32); MESHES]; 3],
+    /// the room's light
+    pub env: Env,
+    pub vp: M4,
+    pub eye: V3,
+    /// a hit's flash (0..1): the light brightens for a moment
+    pub flash: f32,
+    pub time: f32,
+    /// the damage number: clip x, y, its age (0..1; above 1 none) and the damage
+    pub dmg: [f32; 4],
+    buckets: [[Vec<Part>; MESHES]; 3],
+    right: V3,
+    up: V3,
+}
+
+impl Scene {
+    fn put(&mut self, pass: usize, mesh: usize, m: M4, color: [f32; 4], p: [f32; 4]) {
+        self.buckets[pass][mesh].push(Part { m, color, p });
+    }
+    fn lit(&mut self, mesh: usize, m: M4, c: V3, glow: f32, spec: f32) {
+        self.put(OPAQUE, mesh, m, [c[0], c[1], c[2], 1.0], [glow, LIT, spec, 0.0]);
+    }
+    /// a soft glowing disc facing the camera
+    fn glow(&mut self, p: V3, size: f32, c: V3, alpha: f32) {
+        let (r, u) = (self.right, self.up);
+        let m = [r[0] * size, r[1] * size, r[2] * size, 0., u[0] * size, u[1] * size, u[2] * size, 0., 0., 0., size, 0., p[0], p[1], p[2], 1.];
+        self.put(ADD, QUAD, m, [c[0], c[1], c[2], alpha], [0., DISC, 0., 0.]);
+    }
+    fn finish(&mut self) {
+        self.parts.clear();
+        for pass in 0..3 {
+            for mesh in 0..MESHES {
+                let b = &mut self.buckets[pass][mesh];
+                self.ranges[pass][mesh] = (self.parts.len() as u32, b.len() as u32);
+                self.parts.append(b);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ the fighters
+
+const LEAN: usize = 0;
+const Y: usize = 1;
+const CROUCH: usize = 2;
+const FALL: usize = 3;
+const SHL: usize = 4;
+const ELL: usize = 5;
+const SHR: usize = 6;
+const ELR: usize = 7;
+const HIPL: usize = 8;
+const KNL: usize = 9;
+const HIPR: usize = 10;
+const KNR: usize = 11;
+const TWIST: usize = 12;
+type Pose = [f32; 13];
+
+const STANCE: Pose = [0.12, 0.0, 0.08, 0.0, 0.95, 1.75, 0.55, 2.1, 0.4, -0.45, -0.3, -0.3, 0.0];
+
+fn pose_of(name: &str) -> Pose {
+    let mut p = STANCE;
+    let set: &[(usize, f32)] = match name {
+        "punch" => &[(LEAN, 0.32), (SHR, 1.6), (ELR, 0.05), (SHL, 0.6), (ELL, 1.9), (TWIST, -0.35), (HIPL, 0.55), (KNL, -0.5)],
+        "kick" => &[(LEAN, -0.3), (HIPR, 1.6), (KNR, -0.05), (HIPL, -0.1), (KNL, -0.1), (SHL, 0.4), (ELL, 1.4), (SHR, 0.2), (ELR, 1.2), (TWIST, 0.3)],
+        "sweep" => &[(CROUCH, 0.55), (LEAN, 0.35), (HIPR, 1.45), (KNR, -0.05), (HIPL, 1.3), (KNL, -2.3), (SHL, 1.2), (ELL, 1.2), (SHR, 0.2), (ELR, 0.4)],
+        "special" => &[(LEAN, 0.28), (SHL, 1.55), (ELL, 0.1), (SHR, 1.55), (ELR, 0.1), (HIPL, 0.6), (KNL, -0.7), (HIPR, -0.5), (KNR, -0.1), (CROUCH, 0.2)],
+        "windup" => &[(LEAN, -0.1), (SHL, -0.4), (ELL, 1.9), (SHR, -0.5), (ELR, 1.9), (CROUCH, 0.3), (TWIST, 0.5), (HIPL, 0.5), (KNL, -0.7)],
+        "super" => &[(Y, 0.9), (LEAN, -0.15), (SHR, 2.95), (ELR, 0.15), (SHL, 0.6), (ELL, 1.6), (HIPL, 1.0), (KNL, -1.5), (HIPR, 0.2), (KNR, -0.6), (TWIST, -0.4)],
+        "hit" => &[(LEAN, -0.55), (SHL, -0.3), (ELL, 0.6), (SHR, -0.2), (ELR, 0.5), (HIPL, 0.2), (KNL, -0.1), (CROUCH, 0.1)],
+        "block" => &[(LEAN, 0.05), (CROUCH, 0.2), (SHL, 1.95), (ELL, 2.5), (SHR, 1.85), (ELR, 2.6)],
+        "charge" => &[(CROUCH, 0.3), (LEAN, 0.05), (SHL, 0.3), (ELL, 1.3), (SHR, 0.3), (ELR, 1.3), (HIPL, 0.5), (HIPR, -0.5), (KNL, -0.5), (KNR, -0.5)],
+        "ko" => &[(FALL, -1.5), (LEAN, -0.2), (SHL, 2.6), (ELL, 0.2), (SHR, 2.4), (ELR, 0.3), (HIPL, 0.3), (KNL, -0.2), (HIPR, 0.1)],
+        "win" => &[(SHR, 3.0), (ELR, 0.1), (SHL, 0.4), (ELL, 1.7), (LEAN, -0.08), (CROUCH, 0.0), (HIPL, 0.15), (HIPR, -0.15), (KNL, 0.0), (KNR, 0.0)],
+        _ => &[],
+    };
+    for &(i, v) in set {
+        p[i] = v;
+    }
+    p
+}
+
+fn mix(a: &Pose, b: &Pose, t: f32) -> Pose {
+    let mut o = *a;
+    for i in 0..o.len() {
+        o[i] = a[i] + (b[i] - a[i]) * t;
+    }
+    o
+}
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+/// up over a..b, down over b..c
+fn bump(t: f32, a: f32, b: f32, c: f32) -> f32 {
+    if t < a {
+        0.0
+    } else if t < b {
+        ease((t - a) / (b - a))
+    } else if t < c {
+        1.0 - ease((t - b) / (c - b))
+    } else {
+        0.0
+    }
+}
+
+/// a fighter's colours (linear)
+struct Look {
+    gi: V3,
+    trim: V3,
+    accent: V3,
+    skin: V3,
+    hair: V3,
+}
+
+const LOOKS: [Look; 2] = [
+    Look { gi: [0.05, 0.12, 0.42], trim: [0.75, 0.72, 0.62], accent: [0.2, 0.55, 1.0], skin: [0.55, 0.33, 0.22], hair: [0.015, 0.012, 0.012] },
+    Look { gi: [0.48, 0.04, 0.03], trim: [0.85, 0.6, 0.18], accent: [1.0, 0.42, 0.08], skin: [0.68, 0.45, 0.31], hair: [0.32, 0.17, 0.05] },
+];
+/// the players' colours for the HUD and effects (linear)
+pub const COLORS: [V3; 2] = [[0.25, 0.6, 1.0], [1.0, 0.3, 0.2]];
+
+fn shade(c: V3, k: f32) -> V3 {
+    [c[0] * k, c[1] * k, c[2] * k]
+}
+
+/// a sphere stretched along a limb: from the joint `m` down `len`, `w` thick
+fn limb(s: &mut Scene, m: &M4, len: f32, w: f32, d: f32, c: V3, glow: f32, spec: f32) {
+    s.lit(SPHERE, sc(&tr(m, 0.0, -len / 2.0, 0.0), w, len * 1.12, d), c, glow, spec);
+}
+
+struct Opts {
+    glow: f32,
+    flash: f32,
+    time: f32,
+    mirror: bool,
+}
+
+fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts) {
+    let look = &LOOKS[k];
+    let face = if k == 0 { 1.0 } else { -1.0 };
+    let dim = if o.mirror { 0.55 } else { 1.0 };
+    let (gi, trim, accent, skin, hair) = (shade(look.gi, dim), shade(look.trim, dim), shade(look.accent, dim), shade(look.skin, dim), shade(look.hair, dim));
+    let g = o.glow + o.flash;
+    let bob = (o.time * 4.0).sin() * 0.025 * (1.0 - pose[FALL].abs().min(1.0));
+    let hip_y = 0.98 - pose[CROUCH] * 0.5 + pose[Y] + bob;
+    let mut root = if o.mirror { sc(&I4, 1.0, -1.0, 1.0) } else { I4 };
+    root = tr(&root, x, 0.0, 0.0);
+    root = sc(&root, face, 1.0, 1.0); // (local +x is forward)
+    if pose[FALL] != 0.0 {
+        let f = pose[FALL].abs() / 1.5;
+        root = tr(&root, -0.45 * f, 0.1 * f, 0.0);
+        root = rz(&root, -pose[FALL]);
+    }
+    let hip = tr(&root, 0.0, hip_y, 0.0);
+    // legs: baggy trousers, bare feet
+    for (z, h, kn) in [(-0.13, pose[HIPL], pose[KNL]), (0.13, pose[HIPR], pose[KNR])] {
+        let m = rz(&tr(&hip, 0.0, 0.0, z), h);
+        limb(s, &m, 0.46, 0.25, 0.25, gi, g, 0.1);
+        let m2 = rz(&tr(&m, 0.0, -0.44, 0.0), kn);
+        s.lit(SPHERE, sc(&m2, 0.2, 0.2, 0.2), gi, g, 0.1);
+        limb(s, &m2, 0.4, 0.2, 0.21, gi, g, 0.1);
+        s.lit(SPHERE, sc(&tr(&m2, 0.0, -0.38, 0.0), 0.24, 0.1, 0.24), gi, g, 0.1); // (the cuff)
+        s.lit(SPHERE, sc(&tr(&m2, 0.0, -0.44, 0.0), 0.1, 0.1, 0.1), skin, g, 0.3);
+        s.lit(SPHERE, sc(&tr(&m2, 0.08, -0.48, 0.0), 0.28, 0.08, 0.12), skin, g, 0.3);
+    }
+    // body: trousers, belt, the jacket open at the chest
+    let torso = ry(&rz(&hip, -pose[LEAN]), pose[TWIST]);
+    s.lit(SPHERE, sc(&tr(&hip, 0.0, 0.02, 0.0), 0.32, 0.26, 0.44), gi, g, 0.1);
+    s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.17, 0.0), 0.29, 0.32, 0.38), gi, g, 0.1);
+    s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.08, 0.0), 0.32, 0.09, 0.42), [0.02, 0.02, 0.025], g, 0.6);
+    let sway = (o.time * 5.0 + k as f32).sin() * 0.15;
+    for z in [-0.05, 0.05] {
+        s.lit(CUBE, sc(&tr(&rz(&tr(&torso, 0.16, 0.06, z), 0.15 + sway), 0.0, -0.11, 0.0), 0.03, 0.22, 0.05), [0.02, 0.02, 0.025], g, 0.5);
+    }
+    s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.44, 0.0), 0.31, 0.4, 0.52), gi, g, 0.1);
+    s.lit(SPHERE, sc(&tr(&torso, 0.08, 0.48, 0.0), 0.2, 0.26, 0.24), skin, g, 0.35); // (the chest)
+    for z in [-0.09, 0.09] {
+        s.lit(CUBE, sc(&tr(&rz(&tr(&torso, 0.13, 0.46, z), 0.0), 0.0, 0.0, 0.0), 0.04, 0.34, 0.035), trim, g, 0.2); // (the lapels)
+    }
+    // head
+    s.lit(SPHERE, sc(&tr(&torso, 0.01, 0.68, 0.0), 0.13, 0.15, 0.13), skin, g, 0.3);
+    let head = tr(&torso, 0.03, 0.83, 0.0);
+    s.lit(SPHERE, sc(&head, 0.22, 0.26, 0.2), skin, g, 0.3);
+    s.lit(SPHERE, sc(&tr(&head, 0.04, -0.07, 0.0), 0.16, 0.11, 0.15), skin, g, 0.3);
+    s.lit(SPHERE, sc(&tr(&head, -0.025, 0.065, 0.0), 0.235, 0.19, 0.22), hair, g, 0.5);
+    for i in 0..5 {
+        let a = -0.9 + i as f32 * 0.45;
+        let m = rz(&tr(&head, -0.03 - 0.03 * (i as f32 - 2.0).abs(), 0.13, (i as f32 - 2.0) * 0.035), a * 0.6 + 0.4);
+        s.lit(CUBE, sc(&rx(&tr(&m, 0.0, 0.05, 0.0), (i as f32 - 2.0) * 0.25), 0.05, 0.12, 0.05), hair, g, 0.4);
+    }
+    for z in [-0.045f32, 0.045] {
+        s.lit(SPHERE, sc(&tr(&head, 0.095, 0.0, z), 0.03, 0.025, 0.03), [0.01, 0.01, 0.01], 0.0, 1.0);
+        s.lit(CUBE, sc(&rz(&tr(&head, 0.1, 0.035, z), -0.25 * z.signum() * 0.0 + 0.15), 0.02, 0.016, 0.05), hair, g, 0.2);
+    }
+    s.lit(SPHERE, sc(&tr(&head, 0.115, -0.03, 0.0), 0.03, 0.04, 0.025), skin, g, 0.3);
+    // the headband and its tails, flying behind
+    s.lit(SPHERE, sc(&tr(&head, -0.005, 0.045, 0.0), 0.24, 0.055, 0.225), accent, g + 0.25, 0.4);
+    for (i, z) in [-0.03f32, 0.03].into_iter().enumerate() {
+        let wave = (o.time * 9.0 + i as f32 * 1.3).sin() * 0.25;
+        let m = rz(&tr(&head, -0.11, 0.04, z), -1.1 + wave + i as f32 * 0.25);
+        s.lit(CUBE, sc(&tr(&m, 0.0, -0.17, 0.0), 0.02, 0.34, 0.05), accent, g + 0.25, 0.3);
+    }
+    // arms: bare, with taped wrists and gloves
+    for (z, sh, el) in [(-0.3, pose[SHL], pose[ELL]), (0.3, pose[SHR], pose[ELR])] {
+        s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.58, z), 0.22, 0.2, 0.2), gi, g, 0.1);
+        let m = rz(&tr(&torso, 0.0, 0.58, z), sh);
+        limb(s, &m, 0.29, 0.15, 0.15, skin, g, 0.35);
+        let m2 = rz(&tr(&m, 0.0, -0.29, 0.0), el);
+        s.lit(SPHERE, sc(&m2, 0.11, 0.11, 0.11), skin, g, 0.35);
+        limb(s, &m2, 0.26, 0.12, 0.12, skin, g, 0.35);
+        s.lit(SPHERE, sc(&tr(&m2, 0.0, -0.24, 0.0), 0.12, 0.08, 0.12), trim, g, 0.2);
+        s.lit(SPHERE, sc(&tr(&m2, 0.01, -0.33, 0.0), 0.18, 0.17, 0.16), accent, g + 0.15, 0.8);
+    }
+}
+
+// ------------------------------------------------------------ playing a fight
+
+const GAP: f32 = 1.3;
+
+pub struct Game {
+    pub hist: History,
+    fight: Option<Fight>,
+    done: bool,
+    cur: usize,
+    clock: f64,
+    pub playing: bool,
+    pub speed: f64,
+    time: f64,
+    yaw: f32,
+    dist: f32,
+    /// which room they fight in (see ROOMS)
+    pub room: usize,
+    pub scene: Scene,
+}
+
+impl Default for Game {
+    fn default() -> Self {
+        Game::new()
+    }
+}
+
+/// What the page shows over the picture, for the current moment.
+pub struct Hud<'a> {
+    pub mv: Option<&'a Move>,
+    pub index: usize,
+    pub count: usize,
+    /// seconds into the move
+    pub s: f64,
+    /// the state as shown: before this move until it lands
+    pub st: State,
+    pub over: bool,
+    /// the playhead is at the end of what has come in, and more is coming
+    pub waiting: bool,
+}
+
+impl Game {
+    pub fn new() -> Game {
+        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 2.0, time: 0.0, yaw: 0.0, dist: 7.0, room: 0, scene: Scene::default() }
+    }
+
+    pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
+        self.hist.add(ts, author, changes);
+        if let Some(f) = self.fight.as_mut() {
+            f.catch_up(&self.hist);
+        }
+    }
+
+    /// The whole history is in: the fight can end.
+    pub fn set_done(&mut self, done: bool) {
+        self.done = done;
+        if let (true, Some(f)) = (done, self.fight.as_mut()) {
+            f.catch_up(&self.hist);
+            f.finish();
+        }
+    }
+
+    /// A fight between two authors (by name); false if either isn't in the history.
+    pub fn start(&mut self, a: &str, b: &str) -> bool {
+        let (Some(a), Some(b)) = (self.hist.author_index(a), self.hist.author_index(b)) else { return false };
+        if a == b {
+            return false;
+        }
+        let mut f = Fight::new(a, b);
+        f.catch_up(&self.hist);
+        if self.done {
+            f.finish();
+        }
+        self.fight = Some(f);
+        self.cur = 0;
+        self.clock = 0.0;
+        self.playing = true;
+        true
+    }
+
+    pub fn stop(&mut self) {
+        self.fight = None;
+        self.playing = false;
+    }
+
+    pub fn hist_path(&self, p: u32) -> &str {
+        self.hist.path(p)
+    }
+
+    pub fn fight(&self) -> Option<&Fight> {
+        self.fight.as_ref()
+    }
+
+    pub fn seek(&mut self, i: usize) {
+        if let Some(f) = &self.fight {
+            self.cur = i.min(f.moves.len().saturating_sub(1));
+            self.clock = 0.0;
+        }
+    }
+
+    /// Play again from the start when the fight is over and shown to its end.
+    pub fn at_final_end(&self) -> bool {
+        self.fight.as_ref().is_some_and(|f| f.over && self.cur + 1 == f.moves.len() && self.clock >= f.moves[self.cur].dur())
+    }
+
+    pub fn orbit(&mut self, dx: f32) {
+        self.yaw = (self.yaw - dx * 0.006).clamp(-1.1, 1.1);
+    }
+    pub fn reset_view(&mut self) {
+        self.yaw = 0.0;
+    }
+
+    pub fn advance(&mut self, dt: f64) {
+        self.time += dt;
+        let Some(f) = &self.fight else { return };
+        if !self.playing || f.moves.is_empty() {
+            return;
+        }
+        self.clock += dt * self.speed;
+        while self.cur < f.moves.len() && self.clock >= f.moves[self.cur].dur() {
+            if self.cur == f.moves.len() - 1 {
+                self.clock = f.moves[self.cur].dur();
+                break;
+            }
+            self.clock -= f.moves[self.cur].dur();
+            self.cur += 1;
+        }
+    }
+
+    pub fn hud(&self) -> Hud<'_> {
+        let Some(f) = &self.fight else {
+            return Hud { mv: None, index: 0, count: 0, s: 0.0, st: State::default(), over: false, waiting: false };
+        };
+        let m = &f.moves[self.cur];
+        let prev = if self.cur > 0 { f.moves[self.cur - 1].st } else { State::default() };
+        let landed = match m.kind.impact() {
+            Some(imp) => self.clock >= imp * m.kind.dur(),
+            None => true,
+        };
+        let at_end = self.cur + 1 == f.moves.len() && self.clock >= m.dur();
+        Hud { mv: Some(m), index: self.cur, count: f.moves.len(), s: self.clock, st: if landed { m.st } else { prev }, over: f.over, waiting: at_end && !f.over }
+    }
+
+    /// Builds this frame's scene for a view of aspect `asp` (width / height).
+    pub fn build(&mut self, asp: f32) {
+        let time = self.time as f32;
+        let mv = self.fight.as_ref().map(|f| f.moves[self.cur].clone());
+        let s = self.clock as f32;
+        let mut x = [-GAP, GAP];
+        let mut pose = [STANCE, STANCE];
+        let (mut glow, mut flash) = ([0f32; 2], [0f32; 2]);
+        let (mut shake, mut light) = (0f32, 0f32);
+        let mut proj: Option<(f32, f32, usize, f32)> = None;
+        let mut sparks: Option<(f32, f32, f32, bool, f32)> = None;
+        let mut dmg = [0.0, 0.0, 2.0, 0.0];
+        let mut cheer = 0f32;
+        let mut aura: Option<usize> = None;
+        if let Some(m) = &mv {
+            if let Some(imp) = m.kind.impact() {
+                let (w, o) = (m.w, 1 - m.w);
+                let face = if w == 0 { 1.0 } else { -1.0 };
+                let d = m.kind.dur() as f32;
+                let imp = imp as f32;
+                // (a hit stops time for a moment, as in the arcades)
+                let s = s - (s - imp * d).clamp(0.0, 0.09) * 0.8;
+                let t = (s / d).min(1.0);
+                let reach = match m.kind {
+                    Kind::Kick => 1.35,
+                    Kind::Sweep => 1.4,
+                    _ => 1.05,
+                };
+                let ranged = m.kind == Kind::Special || (m.kind == Kind::Super && m.n == 0);
+                if !ranged {
+                    x[w] = -face * GAP + (2.0 * face * GAP - face * reach) * bump(t, 0.0, imp * 0.7, 1.0);
+                }
+                let name = match m.kind {
+                    Kind::Punch => "punch",
+                    Kind::Kick => "kick",
+                    Kind::Sweep => "sweep",
+                    Kind::Special => "special",
+                    _ => "super",
+                };
+                let strike = pose_of(name);
+                pose[w] = if m.kind == Kind::Super {
+                    let wind = mix(&STANCE, &pose_of("windup"), bump(t, 0.0, 0.25, imp * 0.8));
+                    mix(&wind, &strike, bump(t, imp * 0.6, imp, 0.95))
+                } else if m.kind == Kind::Special {
+                    let wind = mix(&STANCE, &pose_of("windup"), bump(t, 0.0, imp * 0.35, imp * 0.6));
+                    mix(&wind, &strike, bump(t, imp * 0.45, imp * 0.65, 1.0))
+                } else {
+                    mix(&STANCE, &strike, bump(t, imp * 0.55, imp, (imp + 0.35).min(1.0)))
+                };
+                if m.kind == Kind::Super {
+                    glow[w] = 0.35 + 0.35 * (time * 30.0).sin().abs();
+                    aura = Some(w);
+                }
+                if ranged {
+                    let p = (t - imp * 0.4) / (imp * 0.6);
+                    if p > 0.0 && p < 1.0 {
+                        proj = Some((x[w] + face * 0.75 + (x[o] - x[w] - face * 1.1) * p, 1.42 + pose[w][Y] * 0.5, w, p));
+                    }
+                }
+                if t >= imp {
+                    let after = (t - imp) / (1.0 - imp);
+                    let kb = if m.block { 0.25 } else { 0.5 + m.dmg as f32 / 30.0 };
+                    x[o] += face * kb * ease((after * 2.5).min(1.0)) * if m.ko { 1.0 } else { 1.0 - ease((after * 1.4 - 0.4).max(0.0)) };
+                    pose[o] = if m.block {
+                        mix(&STANCE, &pose_of("block"), bump(t, imp - 0.1, imp + 0.05, 1.0))
+                    } else {
+                        mix(&STANCE, &pose_of("hit"), if m.ko { 1.0 } else { bump(t, imp - 0.01, imp + 0.05, (imp + 0.4).min(1.0)) })
+                    };
+                    flash[o] = if m.block { 0.0 } else { (1.0 - after * 5.0).max(0.0) * 1.5 };
+                    shake = (1.0 - after * 4.0).max(0.0) * if m.block { 0.02 } else { 0.05 + m.dmg as f32 / 350.0 };
+                    light = if m.block { 0.0 } else { (1.0 - after * 6.0).max(0.0) * (0.3 + m.dmg as f32 / 60.0) };
+                    cheer = (1.0 - after).max(0.0) * if m.block { 0.3 } else { 1.0 };
+                    let sa = after * d;
+                    if sa < 0.4 {
+                        let y = match m.kind {
+                            Kind::Sweep => 0.35,
+                            Kind::Kick => 1.2,
+                            _ => 1.45,
+                        };
+                        sparks = Some((x[o] - face * 0.2, y, sa / 0.4, m.block, m.dmg as f32 + (m.ts as f32 % 97.0)));
+                    }
+                    if sa < 0.9 && !m.block {
+                        dmg = [x[o], 0.0, sa / 0.9, m.dmg as f32];
+                    }
+                } else if !ranged && t > imp * 0.5 {
+                    // (the defender braces as the blow comes)
+                    pose[o] = mix(&STANCE, &pose_of("block"), if m.block { bump(t, imp * 0.5, imp, 1.0) } else { 0.0 });
+                }
+                if m.ko && s > d {
+                    let k = ((s - d) / 0.8).min(1.0);
+                    pose[o] = mix(&pose_of("hit"), &pose_of("ko"), ease(k));
+                    x[o] += face * 0.6 * ease(k);
+                    pose[w] = mix(&STANCE, &pose_of("win"), ease(((s - d) / 0.6).min(1.0)));
+                    cheer = 1.0;
+                }
+            } else if m.kind == Kind::Charge {
+                let t = s / Kind::Charge.dur() as f32;
+                pose[m.w] = mix(&STANCE, &pose_of("charge"), bump(t, 0.0, 0.3, 1.0));
+                glow[m.w] = bump(t, 0.0, 0.3, 1.0) * 0.5;
+                aura = Some(m.w);
+            } else if m.kind == Kind::Final && m.winner >= 0 {
+                let wi = m.winner as usize;
+                pose[wi] = mix(&STANCE, &pose_of("win"), ease(s / 0.6));
+                pose[1 - wi] = mix(&STANCE, &pose_of("ko"), ease(s / 0.8));
+                x[1 - wi] += if wi == 0 { 0.4 } else { -0.4 } * ease(s / 0.8);
+                cheer = 1.0;
+            } else if m.kind == Kind::Round && s < 1.0 {
+                // (walking in from the corners)
+                let k = ease(s);
+                x = [-4.0 + (4.0 - GAP) * k, 4.0 - (4.0 - GAP) * k];
+                let step = (s * 14.0).sin();
+                for p in pose.iter_mut() {
+                    p[HIPL] += step * 0.4 * (1.0 - k);
+                    p[HIPR] -= step * 0.4 * (1.0 - k);
+                }
+            }
+        }
+
+        // the camera: low, following the fighters, shaking on hits
+        let mid = (x[0] + x[1]) / 2.0;
+        let span = (x[1] - x[0]).abs();
+        let want = (4.6 + span * 1.05).max(5.8);
+        self.dist += (want - self.dist) * 0.08;
+        let sway = (time * 0.23).sin() * 0.06;
+        let at_ = [mid * 0.8 + (time * 90.0).sin() * shake, 1.12 + (time * 77.0).cos() * shake, 0.0];
+        let yaw = self.yaw + sway;
+        let eye = [at_[0] + yaw.sin() * self.dist, at_[1] + 0.42, at_[2] + yaw.cos() * self.dist];
+        let (view, right, up) = look_at(eye, at_);
+        let fov = if asp < 1.0 { 0.9 } else { 0.62 };
+        let sc_ = &mut self.scene;
+        sc_.vp = mul(&persp(fov, asp, 0.1, 200.0), &view);
+        sc_.eye = eye;
+        sc_.right = right;
+        sc_.up = up;
+        sc_.time = time;
+        sc_.flash = light;
+
+        room(sc_, self.room, time, cheer);
+        sc_.env.key_dir[3] = light;
+        sc_.env.ground[3] = time;
+        for k in 0..2 {
+            let o = Opts { glow: glow[k], flash: flash[k], time: time + k as f32 * 1.7, mirror: false };
+            draw_fighter(sc_, k, x[k], &pose[k], &o);
+            draw_fighter(sc_, k, x[k], &pose[k], &Opts { mirror: true, ..o });
+        }
+        // soft shadows under the fighters
+        for k in 0..2 {
+            let f = pose[k][FALL].abs();
+            let size = 1.0 + f * 0.9;
+            let off = if k == 0 { -1.0 } else { 1.0 } * f * 0.45;
+            let m = sc(&rx(&at(x[k] + off, 0.006, 0.0), -PI / 2.0), size, 0.75, 1.0);
+            sc_.put(BLEND, QUAD, m, [0.0, 0.0, 0.0, 0.7 / (1.0 + pose[k][Y] * 2.0)], [0.0, DISC, 0.0, 0.0]);
+        }
+        // a super's or a charge's aura: flames rising around the fighter
+        if let Some(k) = aura {
+            let c = LOOKS[k].accent;
+            let strength = glow[k].max(0.15);
+            for i in 0..14 {
+                let ph = (time * 1.6 + i as f32 * 0.137).fract();
+                let a = i as f32 * 2.4;
+                let r = 0.35 + 0.1 * (i % 3) as f32;
+                let p = [x[k] + a.cos() * r, 0.1 + ph * 2.0 + pose[k][Y], a.sin() * r * 0.6];
+                sc_.glow(p, 0.5 * (1.0 - ph) + 0.1, c, 0.35 * strength * (1.0 - ph));
+            }
+            sc_.glow([x[k], 1.0 + pose[k][Y], 0.0], 2.4, c, 0.18 * strength);
+        }
+        if let Some((px, py, w, p)) = proj {
+            let c = LOOKS[w].accent;
+            let face = if w == 0 { -1.0 } else { 1.0 };
+            for i in 0..10 {
+                let b = i as f32 * 0.11;
+                sc_.glow([px + face * b, py + (time * 20.0 + i as f32).sin() * 0.03 * i as f32, 0.0], 0.5 - i as f32 * 0.035, c, 0.5 - i as f32 * 0.045);
+            }
+            sc_.glow([px, py, 0.0], 1.3, c, 0.55);
+            sc_.glow([px, py, 0.0], 0.42, [1.0, 1.0, 1.0], 0.95);
+            sc_.lit(SPHERE, rx(&ry(&sc(&at(px, py, 0.0), 0.22, 0.22, 0.22), time * 9.0), time * 7.0), [1.0, 1.0, 1.0], 2.5 + p, 0.0);
+        }
+        if let Some((sx, sy, a, block, seed)) = sparks {
+            let c = if block { [0.5, 0.8, 1.0] } else { [1.0, 0.75, 0.3] };
+            sc_.glow([sx, sy, 0.2], 0.6 + a * 1.8, c, (1.0 - a) * 0.9);
+            sc_.glow([sx, sy, 0.2], 0.35 + a * 0.4, [1.0, 1.0, 1.0], (1.0 - a) * 0.9);
+            let n = if block { 10 } else { 18 };
+            for i in 0..n {
+                let ang = i as f32 / n as f32 * PI * 2.0 + seed;
+                let r = 0.1 + a * (0.6 + ((i * 37) % 7) as f32 / 10.0);
+                let p = [sx + ang.cos() * r * 0.7, sy + ang.sin() * r - a * a * 0.4, (ang * 3.0).sin() * r * 0.5 + 0.2];
+                sc_.glow(p, 0.13 * (1.0 - a) + 0.03, c, 1.0 - a);
+            }
+        }
+        // the damage number: where it is on screen
+        if dmg[2] <= 1.0 {
+            let (wx, wy) = (dmg[0], 2.25 + dmg[2] * 0.5);
+            let m = &sc_.vp;
+            let cx = m[0] * wx + m[4] * wy + m[12];
+            let cy = m[1] * wx + m[5] * wy + m[13];
+            let cw = m[3] * wx + m[7] * wy + m[15];
+            dmg[0] = cx / cw;
+            dmg[1] = cy / cw;
+        }
+        sc_.dmg = dmg;
+        sc_.finish();
+    }
+}
+
+fn hash(i: u32) -> f32 {
+    let mut h = i.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    (h % 10_000) as f32 / 10_000.0
+}
+
+// ------------------------------------------------------------ the rooms
+
+/// The rooms to fight in, in the order the page lists them.
+pub const ROOMS: [&str; 6] = ["Server room", "Basement", "Coffee shop", "Bedroom", "Gaming PC", "Rooftop"];
+
+fn hsv(h: f32, s: f32, v: f32) -> V3 {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [r + m, g + m, b + m]
+}
+
+fn bx(s: &mut Scene, p: V3, d: V3, c: V3, spec: f32) {
+    s.lit(CUBE, sc(&at(p[0], p[1], p[2]), d[0], d[1], d[2]), c, 0.0, spec);
+}
+fn ell(s: &mut Scene, p: V3, d: V3, c: V3, spec: f32) {
+    s.lit(SPHERE, sc(&at(p[0], p[1], p[2]), d[0], d[1], d[2]), c, 0.0, spec);
+}
+/// a cylinder standing up: diameter `w`, height `h`
+fn cyl(s: &mut Scene, p: V3, w: f32, h: f32, c: V3, spec: f32) {
+    s.lit(CYL, sc(&at(p[0], p[1], p[2]), w, h, w), c, 0.0, spec);
+}
+/// a cylinder lying along x
+fn pipe(s: &mut Scene, p: V3, len: f32, w: f32, c: V3, spec: f32) {
+    s.lit(CYL, sc(&rz(&at(p[0], p[1], p[2]), PI / 2.0), w, len, w), c, 0.0, spec);
+}
+/// something that gives light: unlit, its own colour
+fn lamp(s: &mut Scene, mesh: usize, p: V3, d: V3, c: V3) {
+    s.put(OPAQUE, mesh, sc(&at(p[0], p[1], p[2]), d[0], d[1], d[2]), [c[0], c[1], c[2], 1.0], [0.0, UNLIT, 0.0, 0.0]);
+}
+/// a flat panel facing the camera (+z): a screen, a sign, a window
+fn panel(s: &mut Scene, p: V3, w: f32, h: f32, c: V3, mode: f32, variant: f32) {
+    s.put(OPAQUE, QUAD, sc(&at(p[0], p[1], p[2]), w, h, 1.0), [c[0], c[1], c[2], 1.0], [0.0, mode, 0.0, variant]);
+}
+/// a patterned surface (mode 5): 0 town windows, 1 brick, 2 wood panelling, 3 plaster, 4 acoustic panels
+fn wall(s: &mut Scene, p: V3, d: V3, c: V3, pattern: f32) {
+    s.put(OPAQUE, CUBE, sc(&at(p[0], p[1], p[2]), d[0], d[1], d[2]), [c[0], c[1], c[2], 1.0], [0.0, BUILDING, 0.0, pattern]);
+}
+/// the floor the fighters stand on: 0 boards, 1 stone, 2 raised tiles, 3 concrete, 4 carpet, 5 RGB;
+/// below 1 alpha, the fighters' reflections show through
+fn floor(s: &mut Scene, variant: f32, c: V3, alpha: f32, spec: f32) {
+    let pass = if alpha < 1.0 { BLEND } else { OPAQUE };
+    s.put(pass, QUAD, sc(&rx(&at(0.0, 0.0, -1.0), -PI / 2.0), 30.0, 16.0, 1.0), [c[0], c[1], c[2], alpha], [0.0, FLOOR, spec, variant]);
+}
+/// back wall, side walls and ceiling
+fn walls(s: &mut Scene, z: f32, c: V3, pattern: f32, ceiling: V3) {
+    wall(s, [0.0, 3.0, z - 0.25], [30.0, 6.0, 0.5], c, pattern);
+    for x in [-9.5f32, 9.5] {
+        wall(s, [x, 3.0, z + 7.0], [0.5, 6.0, 15.0], c, pattern);
+    }
+    bx(s, [0.0, 5.8, z + 7.0], [30.0, 0.3, 15.0], ceiling, 0.0);
+}
+/// a string of little lights from a to b, sagging
+fn string_lights(s: &mut Scene, a: V3, b: V3, n: usize, sag: f32, t: f32, colour: impl Fn(usize) -> V3) {
+    for i in 0..n {
+        let f = i as f32 / (n - 1) as f32;
+        let p = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f - (f * PI).sin() * sag, a[2] + (b[2] - a[2]) * f];
+        let tw = 0.7 + 0.3 * (t * 3.0 + i as f32 * 1.7).sin();
+        s.glow(p, 0.2, colour(i), 0.75 * tw);
+    }
+}
+
+fn room(s: &mut Scene, id: usize, t: f32, cheer: f32) {
+    match id {
+        0 => server_room(s, t, cheer),
+        1 => basement(s, t, cheer),
+        2 => coffee_shop(s, t, cheer),
+        3 => bedroom(s, t, cheer),
+        4 => gaming_pc(s, t, cheer),
+        _ => rooftop(s, t, cheer),
+    }
+}
+
+/// Server room: racks of blinking lights (they panic on the big hits), cold strip lights, a red
+/// alarm beacon, cables everywhere, and a desk fan doing the cooling.
+fn server_room(s: &mut Scene, t: f32, cheer: f32) {
+    let mut env = Env::new([0.006, 0.016, 0.024], 26.0, [0.3, 1.0, 0.6], [0.22, 0.4, 0.62], [0.05, 0.085, 0.12], [0.012, 0.018, 0.025]);
+    env.light([-3.0, 4.6, 0.5], 8.0, [0.45, 0.75, 1.0]);
+    env.light([3.0, 4.6, 0.5], 8.0, [0.45, 0.75, 1.0]);
+    let beacon = (t * 5.0).sin() * 0.5 + 0.5;
+    env.light([7.2, 3.6, -3.0], 9.0, shade([1.0, 0.08, 0.05], 0.4 + 1.6 * beacon * (0.3 + cheer)));
+    s.env = env;
+    floor(s, 2.0, [0.1, 0.12, 0.14], 0.86, 0.9);
+    walls(s, -6.5, [0.03, 0.04, 0.05], 4.0, [0.03, 0.035, 0.04]);
+    for x in [-3.0f32, 3.0] {
+        lamp(s, CUBE, [x, 5.62, 0.0], [0.25, 0.05, 9.0], [0.75, 0.9, 1.0]);
+    }
+    // the racks, each with its door and its lights
+    for i in 0..16u32 {
+        let x = -9.0 + i as f32 * 1.2;
+        bx(s, [x, 1.3, -4.4], [1.05, 2.6, 1.1], [0.012, 0.014, 0.017], 0.7);
+        bx(s, [x, 1.3, -3.84], [0.9, 2.4, 0.03], [0.035, 0.042, 0.05], 0.4);
+        for r in 0..13u32 {
+            // (a row of vents between the units)
+            bx(s, [x, 0.25 + r as f32 * 0.18, -3.82], [0.8, 0.012, 0.01], [0.01, 0.01, 0.012], 0.0);
+            for c in 0..3u32 {
+                let k = i * 100 + r * 3 + c;
+                let rate = 1.0 + hash(k) * 6.0;
+                let on = hash(k + (t * rate) as u32 * 7919) > 0.35;
+                if !on {
+                    continue;
+                }
+                let panic = cheer > 0.3 && hash(k + 77) < cheer * 0.8;
+                let col = if panic { [1.0, 0.1, 0.05] } else { [[0.2, 1.0, 0.35], [1.0, 0.65, 0.1], [0.25, 0.55, 1.0]][(hash(k + 5) * 3.0) as usize % 3] };
+                s.glow([x - 0.3 + c as f32 * 0.09, 0.32 + r as f32 * 0.18, -3.78], 0.07, col, 0.95);
+            }
+        }
+    }
+    // a "do not unplug" sign on one rack
+    panel(s, [-0.6, 1.9, -3.8], 0.5, 0.3, [0.9, 0.85, 0.2], UNLIT, 0.0);
+    panel(s, [-0.6, 1.9, -3.79], 0.4, 0.06, [0.6, 0.05, 0.02], UNLIT, 0.0);
+    // cable trays and cables, some hanging down into the racks
+    bx(s, [0.0, 3.3, -3.6], [26.0, 0.05, 0.7], [0.14, 0.15, 0.17], 0.8);
+    for (j, c) in [[0.9, 0.7, 0.05], [0.1, 0.3, 0.9], [0.8, 0.1, 0.1], [0.9, 0.9, 0.9]].iter().enumerate() {
+        pipe(s, [0.0, 3.36, -3.85 + j as f32 * 0.15], 26.0, 0.06, *c, 0.4);
+    }
+    for i in 0..16u32 {
+        if hash(i + 33) > 0.5 {
+            let x = -9.0 + i as f32 * 1.2 + 0.3;
+            cyl(s, [x, 2.95, -3.7], 0.05, 0.7, [[0.9, 0.7, 0.05], [0.1, 0.3, 0.9]][(i % 2) as usize], 0.4);
+        }
+    }
+    // the alarm beacon
+    cyl(s, [7.2, 3.6, -3.4], 0.25, 0.3, shade([1.0, 0.1, 0.05], 0.3 + beacon), 0.0);
+    s.glow([7.2, 3.6, -3.2], 1.8, [1.0, 0.1, 0.05], 0.35 * beacon);
+    // the cooling solution: a desk fan on the floor, pointed at the racks
+    let fx = -6.2;
+    cyl(s, [fx, 0.03, -2.2], 0.5, 0.06, [0.85, 0.85, 0.8], 0.6);
+    cyl(s, [fx, 0.45, -2.2], 0.05, 0.8, [0.85, 0.85, 0.8], 0.6);
+    let head = rx(&at(fx, 0.9, -2.25), PI / 2.0);
+    s.lit(CYL, sc(&head, 0.62, 0.12, 0.62), [0.85, 0.85, 0.8], 0.0, 0.6);
+    for b in 0..3 {
+        let m = ry(&at(fx, 0.9, -2.32), 0.0);
+        let m = rz(&m, t * 25.0 + b as f32 * 2.094);
+        s.lit(CUBE, sc(&tr(&m, 0.0, 0.14, 0.0), 0.1, 0.26, 0.01), [0.6, 0.75, 0.9], 0.0, 0.5);
+    }
+}
+
+/// Basement: concrete, brick, a bare bulb swinging on its cord, pipes, the boiler, boxes of old
+/// backups, and the CRT that still runs production.
+fn basement(s: &mut Scene, t: f32, cheer: f32) {
+    let swing = (t * 0.9).sin() * (0.18 + cheer * 0.25);
+    let bulb = [swing.sin() * 1.3, 4.6 - swing.cos() * 1.3, 0.3];
+    let flick = if hash((t * 9.0) as u32) > 0.96 { 0.4 } else { 1.0 };
+    let mut env = Env::new([0.016, 0.011, 0.007], 20.0, [-0.6, 0.8, 0.4], [0.1, 0.13, 0.2], [0.05, 0.04, 0.03], [0.02, 0.014, 0.01]);
+    env.light(bulb, 10.0, shade([1.0, 0.6, 0.28], 1.9 * flick));
+    env.light([3.2, 1.2, -3.6], 3.5, [0.15, 0.8, 0.25]);
+    env.light([-6.0, 0.3, -3.5], 2.5, [0.2, 0.4, 1.0]);
+    s.env = env;
+    floor(s, 3.0, [0.13, 0.12, 0.11], 0.94, 0.35);
+    walls(s, -5.0, [0.3, 0.12, 0.07], 1.0, [0.08, 0.06, 0.04]);
+    // joists
+    for i in 0..14 {
+        bx(s, [-9.0 + i as f32 * 1.4, 5.5, 2.0], [0.18, 0.3, 15.0], [0.22, 0.14, 0.08], 0.1);
+    }
+    // the bulb on its cord
+    let m = rz(&at(0.0, 4.6, 0.3), swing);
+    s.lit(CYL, sc(&tr(&m, 0.0, -0.6, 0.0), 0.02, 1.2, 0.02), [0.02, 0.02, 0.02], 0.0, 0.0);
+    lamp(s, SPHERE, bulb, [0.16, 0.2, 0.16], shade([1.0, 0.8, 0.5], 2.0 * flick));
+    s.glow(bulb, 1.4, [1.0, 0.6, 0.3], 0.5 * flick);
+    // pipes along the wall
+    pipe(s, [0.0, 4.4, -4.55], 30.0, 0.16, [0.55, 0.28, 0.14], 1.2);
+    pipe(s, [0.0, 4.1, -4.6], 30.0, 0.22, [0.3, 0.3, 0.32], 0.6);
+    cyl(s, [-6.0, 2.9, -4.4], 0.16, 2.6, [0.55, 0.28, 0.14], 1.2);
+    // the boiler, its pilot light
+    cyl(s, [-6.0, 1.2, -3.9], 1.2, 2.4, [0.32, 0.3, 0.28], 0.8);
+    cyl(s, [-6.0, 2.45, -3.9], 1.25, 0.1, [0.2, 0.2, 0.2], 0.6);
+    s.glow([-6.0, 0.35, -3.25], 0.3 + (t * 13.0).sin().abs() * 0.08, [0.3, 0.5, 1.0], 0.9);
+    // shelves of old backups
+    for x in [-3.9f32, -2.1] {
+        bx(s, [x, 1.4, -4.5], [0.06, 2.8, 0.5], [0.3, 0.3, 0.32], 0.5);
+    }
+    for (r, y) in [0.3f32, 1.1, 1.9, 2.7].into_iter().enumerate() {
+        bx(s, [-3.0, y, -4.5], [1.9, 0.04, 0.55], [0.3, 0.3, 0.32], 0.5);
+        for b in 0..3 {
+            if hash((r * 3 + b) as u32 + 10) < 0.8 {
+                let h = 0.4 + hash((r * 3 + b) as u32 + 20) * 0.25;
+                let bxp = [-3.6 + b as f32 * 0.6, y + h / 2.0 + 0.02, -4.45];
+                bx(s, bxp, [0.52, h, 0.45], [0.36, 0.22, 0.1], 0.0);
+                panel(s, [bxp[0], bxp[1], -4.22], 0.3, 0.07, [0.7, 0.68, 0.6], LIT, 0.0);
+            }
+        }
+    }
+    // the washing machine, mid-spin
+    bx(s, [6.2, 0.5, -4.3], [0.95, 1.0, 0.9], [0.55, 0.55, 0.52], 0.7);
+    s.lit(SPHERE, sc(&rz(&at(6.2, 0.55, -3.85), t * 6.0), 0.55, 0.55, 0.08), [0.08, 0.1, 0.13], 0.0, 1.5);
+    // the CRT on an old desk, still serving production
+    bx(s, [3.2, 0.75, -4.2], [1.6, 0.08, 0.8], [0.25, 0.16, 0.09], 0.2);
+    for x in [2.5f32, 3.9] {
+        bx(s, [x, 0.36, -4.2], [0.08, 0.72, 0.7], [0.2, 0.13, 0.07], 0.1);
+    }
+    bx(s, [3.2, 1.12, -4.3], [0.62, 0.52, 0.6], [0.45, 0.4, 0.3], 0.3);
+    let glow = 0.75 + 0.1 * (t * 50.0).sin();
+    panel(s, [3.2, 1.14, -3.995], 0.46, 0.34, shade([0.05, 0.35, 0.1], glow), UNLIT, 0.0);
+    for l in 0..6u32 {
+        let w = 0.1 + hash(l + (t * 1.5) as u32 * 13) * 0.25;
+        panel(s, [3.0 + w / 2.0, 1.25 - l as f32 * 0.045, -3.99], w, 0.02, [0.3, 1.0, 0.4], UNLIT, 0.0);
+    }
+    s.glow([3.2, 1.14, -3.9], 1.0, [0.2, 1.0, 0.3], 0.25);
+    // a small window up high, moonlight through it
+    panel(s, [-0.5, 3.6, -4.96], 1.6, 0.6, [1.0, 1.0, 1.0], SKY, 1.0);
+    bx(s, [-0.5, 3.6, -4.97], [1.7, 0.05, 0.06], [0.2, 0.2, 0.2], 0.2);
+}
+
+/// Coffee shop: everyone on a laptop, pendant lamps, the espresso machine, the chalkboard menu
+/// and the city at night through the windows.
+fn coffee_shop(s: &mut Scene, t: f32, cheer: f32) {
+    let mut env = Env::new([0.045, 0.03, 0.02], 30.0, [-0.5, 0.7, 0.6], [0.75, 0.58, 0.42], [0.2, 0.15, 0.1], [0.07, 0.045, 0.025]);
+    for &(x, z) in &[(-5.0f32, -2.4f32), (-2.4, -3.6), (4.6, -3.0), (6.8, -3.0)] {
+        env.light([x, 2.9, z + 0.3], 5.5, [1.2, 0.8, 0.45]);
+    }
+    s.env = env;
+    floor(s, 0.0, [0.3, 0.18, 0.09], 0.88, 0.7);
+    walls(s, -5.0, [0.5, 0.4, 0.3], 3.0, [0.2, 0.14, 0.09]);
+    wall(s, [0.0, 0.6, -4.95], [30.0, 1.2, 0.12], [0.22, 0.11, 0.05], 2.0);
+    // windows onto the city
+    for wx in [-5.2f32, -1.2] {
+        panel(s, [wx, 2.7, -4.97], 2.8, 2.2, [1.0, 1.0, 1.0], SKY, 1.0);
+        for b in 0..6u32 {
+            let bw = 0.3 + hash(b + wx as u32 * 7 + 40) * 0.3;
+            let bh = 0.4 + hash(b + wx as u32 * 7) * 1.1;
+            let bxx = wx - 1.2 + b as f32 * 0.47;
+            panel(s, [bxx, 1.6 + bh / 2.0, -4.965], bw, bh, [0.015, 0.012, 0.03], UNLIT, 0.0);
+            for wdot in 0..4u32 {
+                if hash(b * 11 + wdot + wx as u32) > 0.45 {
+                    panel(s, [bxx - 0.08 + (wdot % 2) as f32 * 0.16, 1.75 + (wdot / 2) as f32 * 0.3, -4.96], 0.06, 0.08, [1.0, 0.75, 0.35], UNLIT, 0.0);
+                }
+            }
+        }
+        bx(s, [wx, 3.82, -4.92], [2.95, 0.1, 0.1], [0.12, 0.06, 0.03], 0.3);
+        bx(s, [wx, 1.58, -4.92], [2.95, 0.1, 0.16], [0.12, 0.06, 0.03], 0.3);
+        bx(s, [wx, 2.7, -4.92], [0.08, 2.3, 0.1], [0.12, 0.06, 0.03], 0.3);
+        bx(s, [wx - 1.45, 2.7, -4.92], [0.1, 2.3, 0.1], [0.12, 0.06, 0.03], 0.3);
+        bx(s, [wx + 1.45, 2.7, -4.92], [0.1, 2.3, 0.1], [0.12, 0.06, 0.03], 0.3);
+    }
+    // the chalkboard menu
+    bx(s, [2.6, 3.0, -4.95], [2.2, 1.4, 0.05], [0.12, 0.06, 0.03], 0.2);
+    panel(s, [2.6, 3.0, -4.92], 2.0, 1.2, [0.025, 0.035, 0.03], LIT, 0.0);
+    for l in 0..7u32 {
+        let w = 0.5 + hash(l + 300) * 0.9;
+        panel(s, [1.75 + w / 2.0, 3.45 - l as f32 * 0.14, -4.915], w, 0.03, [0.55, 0.55, 0.5], UNLIT, 0.0);
+        panel(s, [3.4, 3.45 - l as f32 * 0.14, -4.915], 0.18, 0.03, [0.7, 0.6, 0.3], UNLIT, 0.0);
+    }
+    // the counter: wood, marble, the espresso machine steaming
+    bx(s, [5.6, 0.55, -3.0], [5.0, 1.1, 0.8], [0.22, 0.1, 0.05], 0.3);
+    bx(s, [5.6, 1.13, -3.0], [5.2, 0.06, 0.9], [0.7, 0.68, 0.65], 1.2);
+    bx(s, [6.3, 1.48, -3.1], [0.8, 0.65, 0.5], [0.55, 0.55, 0.58], 1.6);
+    bx(s, [6.3, 1.85, -3.1], [0.7, 0.08, 0.45], [0.15, 0.15, 0.16], 1.0);
+    s.glow([6.05, 1.6, -2.84], 0.12, [1.0, 0.15, 0.05], 0.9);
+    for i in 0..6 {
+        let ph = (t * 0.4 + i as f32 / 6.0).fract();
+        s.glow([6.35 + (ph * 9.0 + i as f32).sin() * 0.06, 1.3 + ph * 1.3, -2.75], 0.25 + ph * 0.4, [0.8, 0.8, 0.8], 0.12 * (1.0 - ph));
+    }
+    for i in 0..4 {
+        cyl(s, [4.6, 1.22 + i as f32 * 0.09, -3.0], 0.16, 0.09, [0.85, 0.83, 0.8], 0.6);
+    }
+    // the pastry case
+    s.put(BLEND, CUBE, sc(&at(4.0, 1.4, -3.0), 1.0, 0.5, 0.6), [0.6, 0.7, 0.75, 0.18], [0.0, LIT, 1.5, 0.0]);
+    for i in 0..4 {
+        ell(s, [3.7 + i as f32 * 0.2, 1.24, -3.0], [0.15, 0.08, 0.15], [0.7, 0.4, 0.15], 0.5);
+    }
+    // tables, laptops, people typing
+    for (k, &(x, z)) in [(-5.0f32, -2.4f32), (-2.4, -3.6), (-7.2, -3.7)].iter().enumerate() {
+        cyl(s, [x, 0.37, z], 0.08, 0.74, [0.1, 0.1, 0.1], 0.6);
+        cyl(s, [x, 0.02, z], 0.5, 0.04, [0.1, 0.1, 0.1], 0.6);
+        cyl(s, [x, 0.76, z], 0.95, 0.04, [0.3, 0.17, 0.08], 0.8);
+        bx(s, [x, 0.795, z + 0.05], [0.36, 0.02, 0.25], [0.6, 0.6, 0.63], 1.2);
+        let lid = rx(&at(x, 0.8, z + 0.18), 0.25);
+        s.lit(CUBE, sc(&tr(&lid, 0.0, 0.12, 0.0), 0.36, 0.24, 0.015), [0.6, 0.6, 0.63], 0.0, 1.2);
+        // (the glowing logo on the lid, facing us)
+        s.glow([x, 0.95, z + 0.24], 0.12, [1.0, 1.0, 1.0], 0.8);
+        // the customer behind it
+        let pz = z - 0.55;
+        let hop = cheer * 0.1 * ((t * 10.0 + k as f32).sin() * 0.5 + 0.5);
+        bx(s, [x, 0.45, pz - 0.05], [0.45, 0.06, 0.45], [0.15, 0.08, 0.04], 0.2);
+        let c = [[0.35, 0.1, 0.1], [0.1, 0.2, 0.3], [0.2, 0.25, 0.12]][k];
+        ell(s, [x, 0.85 + hop, pz], [0.42, 0.62, 0.3], c, 0.1);
+        ell(s, [x, 1.28 + hop, pz + 0.04], [0.2, 0.24, 0.2], [0.5, 0.33, 0.22], 0.2);
+        let typing = (t * 18.0 + k as f32).sin() * 0.02;
+        for side in [-0.14f32, 0.14] {
+            ell(s, [x + side, 0.84 + typing * side.signum(), z - 0.2], [0.09, 0.09, 0.4], c, 0.1);
+        }
+    }
+    // pendant lamps
+    for &(x, z) in &[(-5.0f32, -2.4f32), (-2.4, -3.6), (4.6, -3.0), (6.8, -3.0)] {
+        cyl(s, [x, 4.5, z], 0.02, 2.4, [0.02, 0.02, 0.02], 0.0);
+        cyl(s, [x, 3.15, z], 0.5, 0.3, [0.05, 0.2, 0.12], 0.8);
+        lamp(s, SPHERE, [x, 2.98, z], [0.16, 0.12, 0.16], [2.0, 1.5, 0.9]);
+        s.glow([x, 2.9, z + 0.2], 1.6, [1.0, 0.65, 0.3], 0.25);
+    }
+    // a plant
+    cyl(s, [8.2, 0.35, -4.2], 0.6, 0.7, [0.5, 0.25, 0.15], 0.3);
+    for i in 0..9u32 {
+        let a = i as f32 * 2.4;
+        ell(s, [8.2 + a.cos() * 0.3, 1.0 + hash(i + 70) * 0.8, -4.2 + a.sin() * 0.25], [0.35, 0.5, 0.35], [0.05, 0.2, 0.06], 0.3);
+    }
+}
+
+/// Bedroom, 3 a.m.: the bed, the desk with two monitors of code, energy drinks and a pizza box,
+/// fairy lights, a lava lamp, and the moon through the window.
+fn bedroom(s: &mut Scene, t: f32, cheer: f32) {
+    let mut env = Env::new([0.012, 0.01, 0.022], 24.0, [0.4, 0.7, 0.6], [0.2, 0.24, 0.48], [0.08, 0.07, 0.14], [0.035, 0.022, 0.035]);
+    env.light([5.6, 1.7, -3.5], 5.0, [1.6, 1.0, 0.5]);
+    env.light([4.0, 1.4, -3.4], 4.5, shade([0.3, 0.5, 1.0], 1.0 + cheer));
+    env.light([0.0, 3.8, -4.2], 7.0, [0.7, 0.45, 0.25]);
+    env.light([-7.6, 1.1, -3.8], 3.5, [0.9, 0.2, 0.7]);
+    s.env = env;
+    floor(s, 4.0, [0.2, 0.085, 0.13], 1.0, 0.0);
+    walls(s, -5.0, [0.17, 0.14, 0.23], 3.0, [0.1, 0.09, 0.14]);
+    // the window, the moon, curtains
+    panel(s, [-1.4, 2.8, -4.96], 2.2, 1.7, [1.0, 1.0, 1.0], SKY, 2.0);
+    bx(s, [-1.4, 2.8, -4.95], [2.3, 0.06, 0.06], [0.8, 0.8, 0.85], 0.3);
+    bx(s, [-1.4, 2.8, -4.95], [0.06, 1.8, 0.06], [0.8, 0.8, 0.85], 0.3);
+    for x in [-2.8f32, 0.0] {
+        ell(s, [x, 2.6, -4.8], [0.55, 3.2, 0.2], [0.25, 0.08, 0.3], 0.1);
+    }
+    // posters
+    panel(s, [2.2, 3.1, -4.97], 1.0, 1.4, [0.9, 0.3, 0.15], LIT, 0.0);
+    panel(s, [2.2, 3.25, -4.965], 0.6, 0.6, [0.95, 0.8, 0.2], LIT, 0.0);
+    panel(s, [-6.6, 3.2, -4.97], 1.3, 0.9, [0.1, 0.5, 0.6], LIT, 0.0);
+    panel(s, [-6.6, 3.2, -4.965], 0.9, 0.12, [0.95, 0.95, 0.95], UNLIT, 0.0);
+    // the bed
+    bx(s, [-5.2, 0.2, -3.5], [3.0, 0.4, 1.9], [0.18, 0.1, 0.06], 0.3);
+    bx(s, [-6.75, 0.7, -3.5], [0.12, 1.2, 1.9], [0.18, 0.1, 0.06], 0.3);
+    bx(s, [-5.2, 0.52, -3.5], [2.9, 0.25, 1.8], [0.75, 0.72, 0.7], 0.1);
+    ell(s, [-4.7, 0.7, -3.45], [2.3, 0.4, 1.95], [0.08, 0.3, 0.35], 0.1);
+    ell(s, [-6.25, 0.8, -3.5], [0.5, 0.25, 1.1], [0.8, 0.8, 0.82], 0.1);
+    // (a laptop left open on the bed)
+    bx(s, [-4.6, 0.92, -3.3], [0.36, 0.02, 0.25], [0.15, 0.15, 0.17], 0.8);
+    panel(s, [-4.6, 1.05, -3.42], 0.34, 0.22, [0.2, 0.3, 0.6], UNLIT, 0.0);
+    // clothes on the floor
+    for i in 0..5u32 {
+        ell(s, [-2.8 + hash(i) * 1.5, 0.06, -2.6 - hash(i + 9) * 1.2], [0.6, 0.12, 0.45], [[0.3, 0.05, 0.05], [0.1, 0.1, 0.12], [0.5, 0.5, 0.2]][(i % 3) as usize], 0.0);
+    }
+    // the desk, two monitors of code, keyboard, chair
+    bx(s, [4.6, 0.75, -4.0], [2.8, 0.06, 0.9], [0.12, 0.12, 0.13], 0.6);
+    for x in [3.3f32, 5.9] {
+        bx(s, [x, 0.37, -4.0], [0.06, 0.74, 0.8], [0.12, 0.12, 0.13], 0.4);
+    }
+    for (mx, yaw) in [(4.0f32, 0.12f32), (5.25, -0.2)] {
+        let m = ry(&at(mx, 1.38, -4.25), yaw);
+        s.lit(CUBE, sc(&m, 1.1, 0.65, 0.05), [0.02, 0.02, 0.02], 0.0, 0.8);
+        s.put(OPAQUE, QUAD, sc(&tr(&m, 0.0, 0.0, 0.03), 1.0, 0.56, 1.0), [0.03, 0.04, 0.1, 1.0], [0.0, UNLIT, 0.0, 0.0]);
+        let scroll = (t * 2.0) as u32;
+        for l in 0..10u32 {
+            let k = l + scroll + (mx as u32) * 50;
+            let indent = (hash(k + 1) * 3.0).floor() * 0.06;
+            let w = 0.1 + hash(k) * 0.4;
+            let c = [[0.8, 0.4, 0.9], [0.4, 0.8, 1.0], [0.9, 0.8, 0.4], [0.6, 0.9, 0.5]][(hash(k + 2) * 4.0) as usize % 4];
+            s.put(OPAQUE, QUAD, sc(&tr(&m, -0.43 + indent + w / 2.0, 0.23 - l as f32 * 0.05, 0.035), w, 0.022, 1.0), [c[0], c[1], c[2], 1.0], [0.0, UNLIT, 0.0, 0.0]);
+        }
+        s.lit(CUBE, sc(&tr(&m, 0.0, -0.45, 0.0), 0.08, 0.3, 0.08), [0.02, 0.02, 0.02], 0.0, 0.5);
+    }
+    s.glow([4.6, 1.4, -3.9], 2.5, [0.3, 0.45, 1.0], 0.12 + cheer * 0.1);
+    bx(s, [4.6, 0.8, -3.75], [0.9, 0.03, 0.28], [0.05, 0.05, 0.06], 0.4);
+    bx(s, [4.6, 0.5, -2.9], [0.6, 0.08, 0.6], [0.1, 0.1, 0.12], 0.3);
+    bx(s, [4.6, 0.95, -2.62], [0.6, 0.85, 0.08], [0.1, 0.1, 0.12], 0.3);
+    // the desk lamp
+    cyl(s, [5.7, 0.8, -4.2], 0.3, 0.04, [0.1, 0.1, 0.1], 0.6);
+    let arm = rz(&at(5.7, 0.8, -4.2), 0.35);
+    s.lit(CYL, sc(&tr(&arm, 0.0, 0.4, 0.0), 0.04, 0.8, 0.04), [0.1, 0.1, 0.1], 0.0, 0.6);
+    lamp(s, SPHERE, [5.56, 1.55, -4.0], [0.22, 0.12, 0.22], [2.0, 1.3, 0.7]);
+    s.glow([5.56, 1.5, -3.95], 1.6, [1.0, 0.6, 0.3], 0.3);
+    // energy drinks, the pizza box
+    for i in 0..5u32 {
+        let (x, y, z) = if i < 3 { (3.5 + i as f32 * 0.18, 0.86, -3.7) } else { (2.6 + i as f32 * 0.3, 0.08, -3.3) };
+        cyl(s, [x, y, z], 0.1, 0.17, [0.1, 0.6, 0.15], 1.0);
+    }
+    bx(s, [1.4, 0.04, -2.5], [0.7, 0.06, 0.7], [0.6, 0.45, 0.25], 0.0);
+    // fairy lights along the wall
+    string_lights(s, [-8.5, 4.6, -4.7], [8.5, 4.6, -4.7], 40, 0.5, t, |_| [1.0, 0.7, 0.35]);
+    // the lava lamp
+    cyl(s, [-7.6, 0.2, -4.2], 0.32, 0.4, [0.5, 0.5, 0.55], 1.2);
+    s.put(BLEND, SPHERE, sc(&at(-7.6, 0.85, -4.2), 0.3, 0.9, 0.3), [0.9, 0.2, 0.6, 0.35], [0.4, LIT, 1.5, 0.0]);
+    for i in 0..3 {
+        let y = 0.6 + ((t * 0.3 + i as f32 * 0.33).fract() * 0.5);
+        lamp(s, SPHERE, [-7.6, y, -4.2], [0.1, 0.13, 0.1], [1.4, 0.4, 0.3]);
+    }
+    s.glow([-7.6, 0.85, -4.0], 1.4, [0.9, 0.2, 0.7], 0.3);
+}
+
+/// Gaming PC: RGB on everything (more on the big hits), a tower with a glass side and spinning
+/// fans, an ultrawide monitor, and a gaming chair.
+fn gaming_pc(s: &mut Scene, t: f32, cheer: f32) {
+    let boost = 1.0 + cheer * 1.5;
+    let mut env = Env::new([0.008, 0.004, 0.016], 24.0, [0.3, 0.8, 0.6], [0.1, 0.08, 0.16], [0.04, 0.03, 0.07], [0.02, 0.01, 0.03]);
+    for (i, p) in [[-6.5f32, 2.0, -3.0], [6.5, 2.0, -3.0], [-3.0, 4.2, 0.5], [3.0, 4.2, 0.5]].iter().enumerate() {
+        env.light(*p, 7.5, shade(hsv(t * 0.12 + i as f32 * 0.25, 0.9, 1.0), 1.3 * boost));
+    }
+    env.light([-4.8, 1.4, -3.4], 3.0, shade(hsv(t * 0.2, 0.8, 1.0), 1.2 * boost));
+    s.env = env;
+    floor(s, 5.0, [0.015, 0.015, 0.02], 0.72, 1.4);
+    walls(s, -5.0, [0.03, 0.025, 0.045], 4.0, [0.02, 0.02, 0.03]);
+    // LED strips: along the floor and the ceiling, rainbow, running
+    for (y, z) in [(0.05f32, -4.7f32), (5.55, -4.7)] {
+        for i in 0..60 {
+            let x = -15.0 + i as f32 * 0.5;
+            s.glow([x, y, z], 0.45, hsv(i as f32 / 30.0 - t * 0.3 * boost, 0.9, 1.0), 0.45 * boost.min(1.6));
+        }
+    }
+    // the tower: black case, glass side, fans, the GPU, RAM
+    let (cx, cy, cz) = (-4.8f32, 1.45f32, -3.9f32);
+    // (the case: back, top, bottom and ends; open at the front, where the glass is)
+    let shell = [0.015, 0.015, 0.018];
+    bx(s, [cx, cy, cz - 0.6], [2.6, 2.8, 0.1], [0.04, 0.04, 0.05], 0.3);
+    bx(s, [cx, cy + 1.36, cz], [2.6, 0.08, 1.3], shell, 1.2);
+    bx(s, [cx, cy - 1.36, cz], [2.6, 0.08, 1.3], shell, 1.2);
+    bx(s, [cx - 1.26, cy, cz], [0.08, 2.8, 1.3], shell, 1.2);
+    bx(s, [cx + 1.26, cy, cz], [0.08, 2.8, 1.3], shell, 1.2);
+    bx(s, [cx - 0.2, cy - 0.95, cz - 0.1], [2.4, 0.7, 1.0], [0.03, 0.03, 0.035], 0.5); // (the PSU shroud)
+    for (j, fy) in [0.55f32, 1.45, 2.35].into_iter().enumerate() {
+        let fx = cx + 0.85;
+        cyl(s, [fx, fy, cz + 0.62], 0.22, 0.04, [0.05, 0.05, 0.05], 0.5);
+        for i in 0..14 {
+            let a = i as f32 / 14.0 * PI * 2.0 + t * 3.0;
+            s.glow([fx + a.cos() * 0.33, fy + a.sin() * 0.33, cz + 0.62], 0.16, hsv(i as f32 / 14.0 + t * 0.4 + j as f32 * 0.1, 0.9, 1.0), 0.8 * boost.min(1.6));
+        }
+        for b in 0..5 {
+            let m = rz(&at(fx, fy, cz + 0.6), t * 20.0 + b as f32 * 1.2566);
+            s.lit(CUBE, sc(&tr(&m, 0.0, 0.15, 0.0), 0.1, 0.25, 0.01), [0.08, 0.08, 0.1], 0.3, 0.4);
+        }
+    }
+    bx(s, [cx - 0.35, 1.2, cz + 0.62], [1.4, 0.25, 0.12], [0.08, 0.08, 0.09], 1.0);
+    lamp(s, CUBE, [cx - 0.35, 1.33, cz + 0.69], [1.3, 0.025, 0.02], hsv(t * 0.3, 0.9, 1.2));
+    for i in 0..4 {
+        lamp(s, CUBE, [cx - 0.2 + i as f32 * 0.08, 2.2, cz + 0.62], [0.035, 0.5, 0.04], hsv(t * 0.5 + i as f32 * 0.1, 0.9, 1.2));
+    }
+    cyl(s, [cx - 0.7, 2.2, cz + 0.65], 0.35, 0.06, [0.05, 0.05, 0.05], 1.0);
+    s.glow([cx - 0.7, 2.2, cz + 0.7], 0.35, hsv(t * 0.25 + 0.5, 0.9, 1.0), 0.9);
+    // (the glass)
+    s.put(BLEND, QUAD, sc(&at(cx, cy, cz + 0.66), 2.5, 2.7, 1.0), [0.15, 0.15, 0.22, 0.22], [0.0, LIT, 2.0, 0.0]);
+    // the desk, the ultrawide, the keyboard
+    bx(s, [4.5, 0.75, -3.6], [3.4, 0.08, 1.0], [0.02, 0.02, 0.025], 1.0);
+    for x in [3.0f32, 6.0] {
+        bx(s, [x, 0.37, -3.6], [0.1, 0.74, 0.9], [0.02, 0.02, 0.025], 0.6);
+    }
+    for i in 0..14 {
+        s.glow([3.0 + i as f32 * 0.23, 0.7, -3.08], 0.3, hsv(i as f32 / 14.0 - t * 0.4, 0.9, 1.0), 0.5);
+    }
+    bx(s, [4.5, 1.55, -3.95], [2.7, 0.85, 0.06], [0.01, 0.01, 0.012], 1.0);
+    let scr = hsv(0.7 + (t * 0.05).sin() * 0.08, 0.7, 0.5);
+    panel(s, [4.5, 1.55, -3.915], 2.55, 0.75, scr, UNLIT, 0.0);
+    // (on the monitor: two little fighters, of course)
+    for (k, fx) in [(0usize, 4.1f32), (1, 4.9)] {
+        let hop = ((t * 6.0 + k as f32 * 3.0).sin() * 0.5 + 0.5) * 0.05;
+        panel(s, [fx, 1.48 + hop, -3.91], 0.12, 0.3, COLORS[k], UNLIT, 0.0);
+    }
+    panel(s, [4.5, 1.32, -3.912], 2.4, 0.04, [0.2, 0.9, 0.4], UNLIT, 0.0);
+    s.glow([4.5, 1.55, -3.8], 3.0, scr, 0.18);
+    bx(s, [4.4, 0.8, -3.35], [1.1, 0.03, 0.32], [0.02, 0.02, 0.02], 0.8);
+    for r in 0..3 {
+        for c in 0..12 {
+            s.glow([3.9 + c as f32 * 0.09, 0.82, -3.45 + r as f32 * 0.09], 0.06, hsv(c as f32 / 12.0 + t * 0.6, 0.9, 1.0), 0.9);
+        }
+    }
+    // the gaming chair
+    bx(s, [4.5, 0.5, -2.6], [0.65, 0.12, 0.65], [0.5, 0.03, 0.03], 0.6);
+    bx(s, [4.5, 1.2, -2.3], [0.62, 1.3, 0.12], [0.03, 0.03, 0.03], 0.6);
+    bx(s, [4.5, 1.2, -2.29], [0.2, 1.2, 0.12], [0.5, 0.03, 0.03], 0.6);
+    cyl(s, [4.5, 0.25, -2.6], 0.08, 0.5, [0.1, 0.1, 0.1], 1.0);
+}
+
+/// Rooftop, deploying on a Friday at dusk: the sky, mountains, the town lit up, a crowd behind
+/// the rail, lanterns, and the wooden stage.
+fn rooftop(s: &mut Scene, t: f32, cheer: f32) {
+    let mut env = Env::new([0.16, 0.07, 0.09], 140.0, [-0.4, 0.6, 0.7], [0.9, 0.55, 0.36], [0.11, 0.08, 0.17], [0.06, 0.03, 0.025]);
+    for &(px, pz) in &[(-6.4f32, -2.7f32), (6.4, -2.7), (-6.4, 2.7), (6.4, 2.7)] {
+        env.light([px, 2.3, pz], 5.0, [1.4, 0.45, 0.15]);
+    }
+    s.env = env;
+    // the sky, far behind everything
+    s.put(OPAQUE, QUAD, sc(&at(0.0, 12.0, -90.0), 420.0, 160.0, 1.0), [1.0; 4], [0.0, SKY, 0.0, 0.0]);
+    // mountains: dark, hazed
+    for i in 0..9 {
+        let x = -70.0 + i as f32 * 17.0 + hash(i) * 8.0;
+        let h = 10.0 + hash(i + 40) * 14.0;
+        let m = sc(&rz(&at(x, -2.0, -60.0 - hash(i + 7) * 10.0), PI / 4.0), h, h, 4.0);
+        s.lit(CUBE, m, [0.05, 0.035, 0.07], 0.0, 0.0);
+    }
+    // the town: buildings with lit windows, some pagoda roofs, a few neon signs
+    for i in 0..46 {
+        let fi = i as f32;
+        let x = -46.0 + fi * 2.05 + hash(i) * 1.2;
+        if x.abs() < 7.0 && hash(i + 3) < 0.6 {
+            continue;
+        }
+        let z = -17.0 - hash(i + 100) * 14.0;
+        let w = 1.3 + hash(i + 200) * 1.6;
+        let h = 2.5 + hash(i + 300) * hash(i + 301) * 13.0;
+        wall(s, [x, h / 2.0 - 0.4, z], [w, h, w], [0.06, 0.045, 0.08], 0.0);
+        if hash(i + 400) > 0.55 {
+            s.lit(CUBE, sc(&at(x, h - 0.3, z), w * 1.5, 0.18, w * 1.5), [0.09, 0.03, 0.03], 0.0, 0.2);
+            s.lit(CUBE, sc(&at(x, h + 0.05, z), w * 0.8, 0.5, w * 0.8), [0.07, 0.04, 0.06], 0.0, 0.0);
+        }
+        if hash(i + 500) > 0.72 {
+            let c = [[1.0, 0.2, 0.5], [0.2, 0.9, 1.0], [1.0, 0.6, 0.1]][(i % 3) as usize];
+            let on = if (t * 1.3 + fi).sin() > -0.8 { 1.0 } else { 0.2 };
+            let y = 1.5 + hash(i + 600) * (h - 2.0).max(0.5);
+            s.put(ADD, QUAD, sc(&at(x, y, z + w / 2.0 + 0.05), w * 0.7, 0.35, 1.0), [c[0], c[1], c[2], 0.9 * on], [0.0, UNLIT, 0.0, 0.0]);
+            s.glow([x, y, z + w / 2.0 + 0.3], 2.2, c, 0.12 * on);
+        }
+    }
+    // the ground: stone, and a low wall behind the crowd
+    s.put(OPAQUE, QUAD, sc(&rx(&at(0.0, -0.4, -10.0), -PI / 2.0), 160.0, 60.0, 1.0), [0.09, 0.07, 0.07, 1.0], [0.0, FLOOR, 0.2, 1.0]);
+    bx(s, [0.0, 0.15, -5.6], [30.0, 1.1, 0.5], [0.16, 0.12, 0.11], 0.1);
+    bx(s, [0.0, 0.75, -5.6], [30.4, 0.12, 0.7], [0.12, 0.05, 0.04], 0.3);
+    // the crowd: silhouettes that jump on the big hits
+    for i in 0..34u32 {
+        let fi = i as f32;
+        let x = -12.5 + fi * 0.75 + hash(i + 900) * 0.3;
+        let z = -3.9 - hash(i + 901) * 1.1;
+        let hop = (cheer * (0.12 + hash(i + 902) * 0.2)) * ((t * 11.0 + fi * 1.7).sin() * 0.5 + 0.5);
+        let idle = (t * 1.5 + fi).sin() * 0.02;
+        let tall = 0.85 + hash(i + 903) * 0.3;
+        let c = [[0.12, 0.08, 0.1], [0.08, 0.1, 0.14], [0.14, 0.1, 0.06], [0.1, 0.12, 0.08]][(i % 4) as usize];
+        let base = -0.4 + hop + idle;
+        ell(s, [x, base + 0.55 * tall, z], [0.42, 0.95 * tall, 0.3], c, 0.1);
+        ell(s, [x, base + 1.12 * tall, z], [0.22, 0.25, 0.22], [0.3, 0.2, 0.15], 0.1);
+        if cheer > 0.4 && hash(i + 904) > 0.4 {
+            for side in [-1.0f32, 1.0] {
+                let m = rz(&at(x, base + 0.9 * tall, z), side * (2.6 + (t * 12.0 + fi).sin() * 0.25));
+                s.lit(SPHERE, sc(&tr(&m, 0.0, -0.25, 0.0), 0.09, 0.55, 0.09), c, 0.0, 0.1);
+            }
+        }
+    }
+    // the stage: its sides (no top: its floor, drawn blended, lets the reflections through)
+    let (w, d, h) = (14.0, 6.0, 0.4);
+    bx(s, [0.0, -h / 2.0, d / 2.0], [w, h, 0.08], [0.16, 0.09, 0.06], 0.2);
+    bx(s, [0.0, -h / 2.0, -d / 2.0], [w, h, 0.08], [0.16, 0.09, 0.06], 0.2);
+    for sx in [-1.0f32, 1.0] {
+        bx(s, [sx * w / 2.0, -h / 2.0, 0.0], [0.08, h, d], [0.16, 0.09, 0.06], 0.2);
+    }
+    s.lit(CUBE, sc(&at(0.0, -0.02, d / 2.0 + 0.04), w + 0.1, 0.05, 0.05), [0.8, 0.5, 0.15], 0.15, 1.0);
+    s.put(BLEND, QUAD, sc(&rx(&at(0.0, 0.0, 0.0), -PI / 2.0), w, d, 1.0), [0.32, 0.16, 0.08, 0.82], [0.0, FLOOR, 0.9, 0.0]);
+    // lanterns on posts, and a string of lights between them
+    for (i, &(px, pz)) in [(-6.4f32, -2.7f32), (6.4, -2.7), (-6.4, 2.7), (6.4, 2.7)].iter().enumerate() {
+        bx(s, [px, 1.1, pz], [0.14, 3.0, 0.14], [0.08, 0.04, 0.03], 0.3);
+        bx(s, [px, 2.62, pz], [0.5, 0.06, 0.5], [0.1, 0.05, 0.03], 0.3);
+        let flick = 0.85 + 0.15 * (t * 7.0 + i as f32 * 2.0).sin() * (t * 3.1 + i as f32).sin();
+        let m = rz(&at(px, 2.6, pz), (t * 1.2 + i as f32).sin() * 0.06);
+        s.lit(SPHERE, sc(&tr(&m, 0.0, -0.3, 0.0), 0.38, 0.48, 0.38), [0.9, 0.18, 0.06], 1.6 * flick, 0.0);
+        s.lit(CUBE, sc(&tr(&m, 0.0, -0.05, 0.0), 0.22, 0.05, 0.22), [0.15, 0.1, 0.02], 0.0, 0.8);
+        s.lit(CUBE, sc(&tr(&m, 0.0, -0.56, 0.0), 0.22, 0.05, 0.22), [0.15, 0.1, 0.02], 0.0, 0.8);
+        s.glow([px, 2.3, pz + 0.2], 2.8, [1.0, 0.35, 0.1], 0.32 * flick);
+        s.glow([px, 2.3, pz + 0.2], 0.9, [1.0, 0.7, 0.4], 0.45 * flick);
+    }
+    string_lights(s, [-6.4, 2.45, -2.7], [6.4, 2.45, -2.7], 25, 0.55, t, |i| [[1.0, 0.8, 0.4], [1.0, 0.4, 0.3], [0.5, 0.8, 1.0]][i % 3]);
+    // the players' banners behind them
+    for (k, bxx) in [(0usize, -3.6f32), (1, 3.6)] {
+        let wave = (t * 1.7 + k as f32).sin() * 0.05;
+        bx(s, [bxx, 3.4, -3.3], [1.7, 0.06, 0.06], [0.1, 0.06, 0.03], 0.4);
+        let m = rx(&at(bxx, 3.4, -3.3), wave);
+        s.lit(CUBE, sc(&tr(&m, 0.0, -0.9, 0.0), 1.4, 1.8, 0.03), LOOKS[k].gi, 0.15, 0.1);
+        s.lit(SPHERE, sc(&tr(&m, 0.0, -0.75, 0.03), 0.6, 0.6, 0.02), LOOKS[k].trim, 0.3, 0.2);
+        s.lit(SPHERE, sc(&tr(&m, 0.0, -0.75, 0.04), 0.3, 0.3, 0.02), LOOKS[k].accent, 0.8, 0.2);
+    }
+    // embers drifting up in the warm air
+    for i in 0..48u32 {
+        let ph = (t * (0.06 + hash(i) * 0.08) + hash(i + 50)).fract();
+        let x = -9.0 + hash(i + 100) * 18.0 + (t * 0.7 + i as f32).sin() * 0.4;
+        let z = -4.5 + hash(i + 150) * 6.5;
+        s.glow([x, ph * 6.0, z], 0.06 + hash(i + 200) * 0.05, [1.0, 0.5, 0.15], (1.0 - ph) * (ph * 8.0).min(1.0) * 0.9);
+    }
+}
+
+// ------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hist(commits: &[(f64, &str, &[(&str, u8)])]) -> History {
+        let mut h = History::default();
+        for &(ts, a, ch) in commits {
+            h.add(ts, a, ch);
+        }
+        h
+    }
+
+    #[test]
+    fn overwriting_is_an_attack() {
+        let day = 86400.0;
+        let h = hist(&[
+            (0.0, "ann", &[("a.rs", 0), ("b.rs", 0)]),
+            (10.0 * day, "bob", &[("a.rs", 1)]),
+        ]);
+        let mut f = Fight::new(h.author_index("ann").unwrap(), h.author_index("bob").unwrap());
+        f.catch_up(&h);
+        let m = &f.moves[2];
+        assert_eq!(m.kind, Kind::Punch);
+        assert_eq!(m.w, 1);
+        assert_eq!(m.n, 1);
+        // 1 file: (4 + 3) × power; bob is level with ann (not ahead) and joint first: 1.25
+        assert_eq!(m.dmg, 9);
+        assert!(!m.block);
+        assert_eq!(f.state().hp, [HP - 9, HP]);
+    }
+
+    #[test]
+    fn recent_work_is_blocked() {
+        let h = hist(&[(0.0, "ann", &[("a.rs", 0)]), (3600.0, "bob", &[("a.rs", 1)])]);
+        let mut f = Fight::new(0, 1);
+        f.catch_up(&h);
+        assert!(f.moves[2].block);
+        assert!(f.moves[2].dmg < 9);
+    }
+
+    #[test]
+    fn deletions_sweep_and_a_full_meter_is_a_super() {
+        let day = 86400.0;
+        let mut c: Vec<(f64, &str, &[(&str, u8)])> = vec![(0.0, "ann", &[("a.rs", 0), ("b.rs", 0)])];
+        c.push((10.0 * day, "bob", &[("a.rs", 2), ("b.rs", 2)]));
+        for i in 0..10 {
+            c.push((11.0 * day + i as f64, "ann", &[("c.rs", 1)]));
+        }
+        c.push((12.0 * day, "ann", &[("d.rs", 0)]));
+        let h = hist(&c);
+        let mut f = Fight::new(0, 1);
+        f.catch_up(&h);
+        assert_eq!(f.moves[2].kind, Kind::Sweep);
+        // (10 from her first commit, 4 from the hit, then 10 a commit: full after the 9th)
+        let sup = f.moves.iter().position(|m| m.kind == Kind::Super).unwrap();
+        assert_eq!(sup, 2 + 10);
+        assert_eq!(f.moves[sup].n, 0);
+        assert_eq!(f.moves[sup].st.meter[0], 0);
+        assert_eq!(f.moves.last().unwrap().kind, Kind::Charge);
+    }
+
+    #[test]
+    fn a_knockout_starts_a_new_round_and_the_end_decides() {
+        let mut h = History::default();
+        h.add(0.0, "bob", &[("x", 0)]);
+        for i in 0..200 {
+            h.add(1.0 + i as f64, "ann", &[("y", 1)]);
+        }
+        let mut f = Fight::new(0, 1);
+        f.catch_up(&h);
+        f.finish();
+        let kos = f.moves.iter().filter(|m| m.ko).count();
+        assert!(kos >= 1);
+        assert!(f.moves.iter().any(|m| m.kind == Kind::Round && m.round == 2));
+        let end = f.moves.last().unwrap();
+        assert_eq!(end.kind, Kind::Final);
+        assert_eq!(end.winner, 1);
+        assert!(end.by_rounds);
+    }
+
+    #[test]
+    fn the_game_plays_and_builds_a_scene() {
+        let mut g = Game::new();
+        g.add_commit(0.0, "ann", &[("a.rs", 0)]);
+        g.add_commit(9e5, "bob", &[("a.rs", 1)]);
+        assert!(g.start("ann", "bob"));
+        g.set_done(true);
+        for _ in 0..200 {
+            g.advance(0.05);
+            g.build(16.0 / 9.0);
+            assert!(g.scene.parts.iter().all(|p| p.m.iter().all(|v| v.is_finite())));
+        }
+        assert!(g.at_final_end());
+        assert!(g.scene.parts.len() > 200);
+        for r in 0..ROOMS.len() {
+            g.room = r;
+            g.build(1.0);
+            assert!(g.scene.parts.iter().all(|p| p.m.iter().chain(p.color.iter()).all(|v| v.is_finite())), "room {r}");
+        }
+    }
+}

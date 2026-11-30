@@ -3,5 +3,6 @@
 //! web: the same code runs natively (and under relax) and, compiled to wasm, in the browser.
 
 pub mod activity;
+pub mod fighter;
 pub mod journeyview;
 pub mod timeline;

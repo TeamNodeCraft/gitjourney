@@ -170,12 +170,23 @@ export function playbackTokenChanged() {
   if (deps) showCost();
 }
 
+let vizReady = null;
+/** The renderers' wasm (the playback's and gitFighter's), fetched and started once: two inits at
+ *  the same moment would each start their own instance and break the other's callbacks. */
+export function loadViz() {
+  vizReady ??= (async () => {
+    const m = await import('./viz/gitjourney_viz.js');
+    await m.default();
+    return m;
+  })().catch((e) => { vizReady = null; throw e; });
+  return vizReady;
+}
+
 async function ensurePlayer() {
   if (player) return player;
   if (!creating) {
     creating = (async () => {
-      viz = await import('./viz/gitjourney_viz.js');
-      await viz.default();
+      viz = await loadViz();
       const canvas = $('#play-canvas');
       sizeCanvas();
       const p = await viz.create_player(canvas);
@@ -2526,12 +2537,12 @@ function drawScrub() {
 // ------------------------------------------------------------ for gitFighter
 
 /** The history as far as it has come in, oldest first: what the renderer has been given (gitFighter
- *  replays it). `gen` changes with another repository. */
+ *  replays it; `paths` '\n'-separated, as the renderers take them). `gen` changes with another repository. */
 export function fightHistory(from = 0) {
   const out = [];
   for (let i = from; i < fedLog.length; i++) {
     const c = fedLog[i];
-    out.push({ sha: c.sha, ts: c.ts, author: c.author, msg: c.msg ?? '', paths: c.paths ? c.paths.split('\n') : [], actions: c.actions ?? [] });
+    out.push({ sha: c.sha, ts: c.ts, author: c.author, msg: c.msg ?? '', paths: c.paths ?? '', actions: c.actions ?? [] });
   }
   const done = mapped && feedAt < 0 && fed >= plan.length && plan.length > 0;
   return { gen, repo, commits: out, upTo: fedLog.length, done, total: Math.max(listing.total, plan.length) };

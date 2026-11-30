@@ -1,0 +1,672 @@
+//! gitFighter's renderer: gitjourney_core::fighter::Game drawn with wgpu (WebGPU, or WebGL2).
+//!
+//! Each frame the game builds its scene (boxes, spheres, cylinders and quads, each with a transform,
+//! a colour and a material) and this draws it: one instanced draw per pass and mesh, opaque first,
+//! then the blended (the polished floor over the fighters' reflections, shadows, glass), then the
+//! additive glows. The shader lights each room with its own key light, ambient and point lights,
+//! patterns the floors and walls, paints the sky, and tone-maps (ACES). 4× multisampled.
+//!
+//! The page (www/fighter.js) makes an Arena with `create_arena(canvas)`, feeds it the history
+//! with `add_commit`, starts a fight, and calls `frame(dt)` from requestAnimationFrame; the HUD
+//! (bars, names, announcer) is HTML over the canvas, from `hud()`.
+
+use gitjourney_core::fighter::{Game, Kind, Part, MESHES, ROOMS};
+use wasm_bindgen::prelude::*;
+
+const SHADER: &str = r#"
+struct U {
+    vp: mat4x4<f32>,
+    eye: vec4<f32>,
+    fog: vec4<f32>,
+    key_dir: vec4<f32>,
+    key: vec4<f32>,
+    sky: vec4<f32>,
+    ground: vec4<f32>,
+    lights: array<vec4<f32>, 8>,
+    light_cols: array<vec4<f32>, 8>,
+};
+@group(0) @binding(0) var<uniform> u: U;
+
+struct VI {
+    @location(0) pos: vec3<f32>,
+    @location(1) nor: vec3<f32>,
+    @location(2) m0: vec4<f32>,
+    @location(3) m1: vec4<f32>,
+    @location(4) m2: vec4<f32>,
+    @location(5) m3: vec4<f32>,
+    @location(6) color: vec4<f32>,
+    @location(7) p: vec4<f32>,
+};
+struct VO {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) w: vec3<f32>,
+    @location(1) n: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) @interpolate(flat) p: vec4<f32>,
+    @location(4) l: vec3<f32>,
+};
+
+@vertex
+fn vs(i: VI) -> VO {
+    let m = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
+    let w = m * vec4<f32>(i.pos, 1.0);
+    // (normals by the cofactor matrix: right for stretched spheres and mirrored reflections)
+    let c0 = i.m0.xyz; let c1 = i.m1.xyz; let c2 = i.m2.xyz;
+    let cof = mat3x3<f32>(cross(c1, c2), cross(c2, c0), cross(c0, c1));
+    let det = dot(c0, cross(c1, c2));
+    var o: VO;
+    o.pos = u.vp * w;
+    o.w = w.xyz;
+    o.n = cof * i.nor * select(-1.0, 1.0, det >= 0.0);
+    o.color = i.color;
+    o.p = i.p;
+    o.l = i.pos;
+    return o;
+}
+
+fn hash2(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+fn noise(p: vec2<f32>) -> f32 {
+    let i = floor(p); let f = fract(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash2(i), hash2(i + vec2<f32>(1.0, 0.0)), s.x), mix(hash2(i + vec2<f32>(0.0, 1.0)), hash2(i + vec2<f32>(1.0, 1.0)), s.x), s.y);
+}
+fn hsv(h: f32) -> vec3<f32> {
+    return clamp(abs(fract(h + vec3<f32>(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn aces(x: vec3<f32>) -> vec3<f32> {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn finish(c: vec3<f32>) -> vec3<f32> {
+    return pow(aces(c), vec3<f32>(1.0 / 2.2));
+}
+/// lines `width` wide every `period` along x: 1 on a line, anti-aliased with `fw`
+fn lines(x: f32, period: f32, width: f32, fw: f32) -> f32 {
+    let d = abs(fract(x / period + 0.5) - 0.5) * period;
+    return 1.0 - smoothstep(width * 0.5, width * 0.5 + fw * 1.5, d);
+}
+
+fn shade(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, spec: f32) -> vec3<f32> {
+    let L = u.key_dir.xyz;
+    let ndl = max(dot(n, L), 0.0);
+    let wrap = max((dot(n, L) + 0.35) / 1.35, 0.0);
+    let hemi = mix(u.ground.rgb, u.sky.rgb, n.y * 0.5 + 0.5);
+    var c = albedo * (hemi + u.key.rgb * wrap);
+    let h = normalize(L + v);
+    c += u.key.rgb * pow(max(dot(n, h), 0.0), 48.0) * spec * ndl;
+    for (var i = 0; i < 8; i++) {
+        let lc = u.light_cols[i];
+        let lp = u.lights[i];
+        let d = lp.xyz - w;
+        let dist = length(d);
+        let ld = d / max(dist, 0.0001);
+        let att = pow(clamp(1.0 - dist / max(lp.w, 0.001), 0.0, 1.0), 2.0) * lc.w;
+        let nd = max((dot(n, ld) + 0.2) / 1.2, 0.0);
+        c += albedo * lc.rgb * nd * att;
+        let hh = normalize(ld + v);
+        c += lc.rgb * pow(max(dot(n, hh), 0.0), 48.0) * spec * att;
+    }
+    let fres = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+    c += fres * (u.sky.rgb * 0.9 + vec3<f32>(0.015));
+    c += albedo * u.key_dir.w;
+    return c;
+}
+
+fn fogged(c: vec3<f32>, dist: f32) -> vec3<f32> {
+    return mix(c, u.fog.rgb, 1.0 - exp(-dist / max(u.fog.w, 1.0) * 1.2));
+}
+
+fn sky(d: vec3<f32>, variant: f32) -> vec3<f32> {
+    let h = d.y;
+    let t = u.ground.w;
+    var c: vec3<f32>;
+    if (variant < 0.5) {
+        // dusk
+        c = mix(vec3<f32>(1.0, 0.42, 0.18), vec3<f32>(0.42, 0.12, 0.3), smoothstep(-0.02, 0.22, h));
+        c = mix(c, vec3<f32>(0.035, 0.03, 0.1), smoothstep(0.18, 0.6, h));
+        let sd = max(dot(d, normalize(vec3<f32>(0.15, 0.05, -1.0))), 0.0);
+        c += vec3<f32>(1.0, 0.65, 0.35) * pow(sd, 600.0) * 12.0 + vec3<f32>(1.0, 0.4, 0.2) * pow(sd, 10.0) * 0.5;
+        let cl = noise(vec2<f32>(d.x * 7.0 + t * 0.01, h * 28.0));
+        c = mix(c, vec3<f32>(0.22, 0.07, 0.13), smoothstep(0.55, 0.8, cl) * smoothstep(0.02, 0.12, h) * 0.7);
+    } else {
+        // night, the moon
+        c = mix(vec3<f32>(0.018, 0.022, 0.055), vec3<f32>(0.002, 0.003, 0.012), smoothstep(-0.05, 0.4, h));
+        // (the bedroom's moon sits in its window)
+        let moon = select(vec3<f32>(-0.25, 0.3, -1.0), vec3<f32>(-0.1, 0.15, -1.0), variant > 1.5);
+        let md = max(dot(d, normalize(moon)), 0.0);
+        c += vec3<f32>(1.0, 0.95, 0.8) * smoothstep(0.5, 0.7, pow(md, 1500.0)) * 1.8 + vec3<f32>(0.3, 0.35, 0.6) * pow(md, 60.0) * 0.18;
+    }
+    let star = step(0.996, hash2(floor(d.xy * 420.0))) * smoothstep(0.15, 0.5, h);
+    c += vec3<f32>(star) * (0.6 + 0.4 * sin(t * 3.0 + hash2(floor(d.xy * 420.0)) * 30.0));
+    return c;
+}
+
+@fragment
+fn fs(i: VO) -> @location(0) vec4<f32> {
+    let mode = i.p.y;
+    let variant = i.p.w;
+    // (derivatives before any branching)
+    let fq = fwidth(i.w.xz);
+    let fwq = max(fq.x, fq.y);
+    let fwa = max(length(fwidth(i.w.xy)), length(fwidth(i.w.zy)));
+    let v = normalize(u.eye.xyz - i.w);
+    let dist = length(u.eye.xyz - i.w);
+    var n = normalize(i.n);
+    if (dot(n, v) < 0.0) { n = -n; }
+
+    if (mode > 3.5 && mode < 4.5) {
+        return vec4<f32>(finish(sky(normalize(i.w - u.eye.xyz), variant)), 1.0);
+    }
+    if (mode > 2.5 && mode < 3.5) {
+        // a soft disc: glows (added) and shadows (blended)
+        let k = 1.0 - clamp(length(i.l.xy) * 2.0, 0.0, 1.0);
+        return vec4<f32>(pow(i.color.rgb, vec3<f32>(1.0 / 2.2)), i.color.a * k * k * (3.0 - 2.0 * k));
+    }
+    if (mode > 1.5 && mode < 2.5) {
+        return vec4<f32>(finish(fogged(i.color.rgb, dist * 0.5)), i.color.a);
+    }
+    var albedo = i.color.rgb;
+    var spec = i.p.z;
+    var extra = vec3<f32>(0.0);
+    if (mode > 0.5 && mode < 1.5) {
+        // floors, in world x and z
+        let q = i.w.xz;
+        if (variant < 0.5) {
+            // boards: rows along x, joints staggered
+            let row = floor(q.y / 0.3);
+            let off = hash2(vec2<f32>(row, 3.0)) * 2.0;
+            let board = floor((q.x + off) / 1.8);
+            let tint = 0.75 + 0.5 * hash2(vec2<f32>(row, board));
+            let grain = 0.85 + 0.15 * sin(q.x * 18.0 + noise(q * vec2<f32>(1.5, 12.0)) * 6.0);
+            let gap = max(lines(q.y, 0.3, 0.012, fwq), lines(q.x + off, 1.8, 0.012, fwq));
+            albedo = albedo * tint * grain * (1.0 - 0.75 * gap);
+        } else if (variant < 1.5) {
+            let cell = floor(q / 0.8);
+            albedo = albedo * (0.7 + 0.5 * hash2(cell)) * (1.0 - 0.7 * max(lines(q.x, 0.8, 0.03, fwq), lines(q.y, 0.8, 0.03, fwq)));
+        } else if (variant < 2.5) {
+            // raised floor tiles, some perforated
+            let cell = floor(q / 0.6);
+            let f = fract(q / 0.6);
+            let holes = step(0.6, hash2(cell)) * step(0.55, fract(f.x * 8.0)) * step(0.55, fract(f.y * 8.0)) * step(0.08, f.x) * step(f.x, 0.92) * step(0.08, f.y) * step(f.y, 0.92);
+            albedo = albedo * (0.9 + 0.2 * hash2(cell)) * (1.0 - 0.8 * max(lines(q.x, 0.6, 0.02, fwq), lines(q.y, 0.6, 0.02, fwq))) * (1.0 - 0.6 * holes);
+        } else if (variant < 3.5) {
+            let m = noise(q * 1.3) * 0.6 + noise(q * 7.0) * 0.4;
+            let stain = smoothstep(0.62, 0.8, noise(q * 0.35 + 9.0));
+            albedo = albedo * (0.75 + 0.45 * m) * (1.0 - 0.4 * stain) * (1.0 - 0.5 * max(lines(q.x, 3.0, 0.02, fwq), lines(q.y, 3.0, 0.02, fwq)));
+            spec = spec * (0.5 + stain);
+        } else if (variant < 4.5) {
+            albedo = albedo * (0.8 + 0.35 * hash2(floor(q * 90.0))) * (0.9 + 0.2 * noise(q * 2.0));
+        } else {
+            // black glass with an RGB grid
+            let g = max(lines(q.x, 1.0, 0.02, fwq), lines(q.y, 1.0, 0.02, fwq));
+            extra = hsv(q.x * 0.07 + q.y * 0.03 - u.ground.w * 0.1) * g * 0.6 * exp(-abs(q.y + 1.0) * 0.15);
+        }
+    } else if (mode > 4.5) {
+        // walls: their pattern in the plane they face
+        var a: vec2<f32>;
+        if (abs(n.z) > 0.5) { a = i.w.xy; } else if (abs(n.x) > 0.5) { a = i.w.zy; } else { a = i.w.xz; }
+        let fw = fwa;
+        if (variant < 0.5) {
+            // a town's lit windows
+            if (abs(n.y) < 0.5) {
+                let cell = floor(a / vec2<f32>(0.5, 0.6));
+                let f = fract(a / vec2<f32>(0.5, 0.6));
+                let win = step(0.25, f.x) * step(f.x, 0.75) * step(0.3, f.y) * step(f.y, 0.8);
+                let on = step(0.62, hash2(cell + floor(i.w.z)));
+                extra = vec3<f32>(1.0, 0.7, 0.35) * win * on * (0.7 + 0.6 * hash2(cell * 1.7));
+            }
+        } else if (variant < 1.5) {
+            // brick
+            let row = floor(a.y / 0.16);
+            let bx = a.x / 0.42 + row * 0.5;
+            let mortar = max(lines(a.y, 0.16, 0.014, fw), lines(bx * 0.42, 0.42, 0.014, fw));
+            albedo = mix(albedo * (0.7 + 0.5 * hash2(vec2<f32>(floor(bx), row))) * (0.85 + 0.3 * noise(a * 9.0)), vec3<f32>(0.12, 0.11, 0.1), mortar);
+        } else if (variant < 2.5) {
+            let board = floor(a.x / 0.22);
+            albedo = albedo * (0.8 + 0.35 * hash2(vec2<f32>(board, 1.0))) * (0.9 + 0.1 * sin(a.y * 30.0 + noise(a * 4.0) * 5.0)) * (1.0 - 0.6 * lines(a.x, 0.22, 0.01, fw));
+        } else if (variant < 3.5) {
+            albedo = albedo * (0.92 + 0.12 * noise(a * 3.0) + 0.05 * noise(a * 40.0));
+        } else {
+            // acoustic panels
+            let f = fract(a / 0.7);
+            let edge = 1.0 - smoothstep(0.0, 0.08, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
+            albedo = albedo * (1.0 + 0.4 * hash2(floor(a / 0.7))) * (1.0 - 0.6 * edge);
+        }
+    }
+    var c = shade(i.w, n, v, albedo, spec) + albedo * i.p.x + extra;
+    c = fogged(c, dist);
+    var a = i.color.a;
+    if (a < 1.0 && mode < 0.5) {
+        // glass: more opaque at grazing angles
+        a = mix(a, 0.85, pow(1.0 - max(dot(n, v), 0.0), 4.0));
+    }
+    return vec4<f32>(finish(c), a);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Uniforms {
+    vp: [f32; 16],
+    eye: [f32; 4],
+    env: gitjourney_core::fighter::Env,
+}
+
+fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
+    // (T is a #[repr(C)] struct of f32s here: no padding, any bit pattern valid)
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+fn js_err(e: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&e.to_string())
+}
+
+/// The meshes, one after another in one vertex buffer: (position, normal) per vertex.
+/// Cube and quad are 1 across, the sphere and cylinder 1 across and 1 tall, all centred.
+fn meshes() -> (Vec<[f32; 6]>, [(u32, u32); MESHES]) {
+    let mut v: Vec<[f32; 6]> = Vec::new();
+    let mut ranges = [(0u32, 0u32); MESHES];
+    // cube
+    let start = v.len();
+    for n in [[1.0f32, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+        let (a, b) = if n[0] != 0.0 { ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]) } else if n[1] != 0.0 { ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]) } else { ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]) };
+        let corner = |s: f32, t: f32| [0.5 * (n[0] + s * a[0] + t * b[0]), 0.5 * (n[1] + s * a[1] + t * b[1]), 0.5 * (n[2] + s * a[2] + t * b[2]), n[0], n[1], n[2]];
+        for (s, t) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            v.push(corner(s, t));
+        }
+    }
+    ranges[0] = (start as u32, (v.len() - start) as u32);
+    // sphere
+    let start = v.len();
+    let (lat, lon) = (14, 24);
+    let pt = |i: usize, j: usize| {
+        let th = i as f32 / lat as f32 * std::f32::consts::PI;
+        let ph = j as f32 / lon as f32 * std::f32::consts::TAU;
+        let n = [th.sin() * ph.cos(), th.cos(), th.sin() * ph.sin()];
+        [n[0] * 0.5, n[1] * 0.5, n[2] * 0.5, n[0], n[1], n[2]]
+    };
+    for i in 0..lat {
+        for j in 0..lon {
+            let (a, b, c, d) = (pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1));
+            v.extend([a, b, c, a, c, d]);
+        }
+    }
+    ranges[1] = (start as u32, (v.len() - start) as u32);
+    // quad, in x and y, facing +z
+    let start = v.len();
+    for (s, t) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+        v.push([s, t, 0.0, 0.0, 0.0, 1.0]);
+    }
+    ranges[2] = (start as u32, (v.len() - start) as u32);
+    // cylinder, standing on y, with caps
+    let start = v.len();
+    let seg = 24;
+    for j in 0..seg {
+        let a0 = j as f32 / seg as f32 * std::f32::consts::TAU;
+        let a1 = (j + 1) as f32 / seg as f32 * std::f32::consts::TAU;
+        let (c0, s0, c1, s1) = (a0.cos(), a0.sin(), a1.cos(), a1.sin());
+        let side = |c: f32, s: f32, y: f32| [c * 0.5, y, s * 0.5, c, 0.0, s];
+        v.extend([side(c0, s0, -0.5), side(c1, s1, -0.5), side(c1, s1, 0.5), side(c0, s0, -0.5), side(c1, s1, 0.5), side(c0, s0, 0.5)]);
+        for (y, ny) in [(0.5f32, 1.0f32), (-0.5, -1.0)] {
+            v.extend([[0.0, y, 0.0, 0.0, ny, 0.0], [c0 * 0.5, y, s0 * 0.5, 0.0, ny, 0.0], [c1 * 0.5, y, s1 * 0.5, 0.0, ny, 0.0]]);
+        }
+    }
+    ranges[3] = (start as u32, (v.len() - start) as u32);
+    (v, ranges)
+}
+
+struct Targets {
+    size: (u32, u32),
+    color: Option<wgpu::TextureView>,
+    depth: wgpu::TextureView,
+}
+
+/// The fight and the GPU state that draws it.
+#[wasm_bindgen]
+pub struct Arena {
+    game: Game,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    pipelines: [wgpu::RenderPipeline; 3],
+    uniforms: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    vertices: wgpu::Buffer,
+    mesh_ranges: [(u32, u32); MESHES],
+    instances: wgpu::Buffer,
+    capacity: usize,
+    samples: u32,
+    targets: Option<Targets>,
+    backend: &'static str,
+    dpr: f32,
+    problem: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("parts"),
+        size: (capacity * std::mem::size_of::<Part>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// Sets up wgpu on `canvas` (WebGPU, else WebGL2) and returns an Arena.
+#[wasm_bindgen]
+pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, JsValue> {
+    let (width, height) = (canvas.width().max(1), canvas.height().max(1));
+    let instance = wgpu::util::new_instance_with_webgpu_detection(&wgpu::InstanceDescriptor { backends: wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL, ..Default::default() }).await;
+    let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).map_err(js_err)?;
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: Some(&surface) })
+        .await
+        .ok_or_else(|| JsValue::from_str("no WebGPU or WebGL2 adapter in this browser"))?;
+    let backend = match adapter.get_info().backend {
+        wgpu::Backend::BrowserWebGpu => "WebGPU",
+        wgpu::Backend::Gl => "WebGL2",
+        _ => "GPU",
+    };
+    let (device, queue) = adapter
+        .request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("gitFighter"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        )
+        .await
+        .map_err(js_err)?;
+    let problem = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    {
+        let p = problem.clone();
+        device.on_uncaptured_error(Box::new(move |e| {
+            let mut p = p.lock().unwrap_or_else(|e| e.into_inner());
+            if p.is_none() {
+                *p = Some(format!("GPU error: {e}"));
+            }
+        }));
+        let p = problem.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            *p.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("GPU device lost ({reason:?}): {message}"));
+        });
+    }
+    let caps = surface.get_capabilities(&adapter);
+    // (a non-sRGB target: the shader does its own gamma)
+    let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+    let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) { wgpu::CompositeAlphaMode::Opaque } else { caps.alpha_modes[0] };
+    let config = wgpu::SurfaceConfiguration { usage: wgpu::TextureUsages::RENDER_ATTACHMENT, format, width, height, present_mode: wgpu::PresentMode::Fifo, desired_maximum_frame_latency: 2, alpha_mode, view_formats: vec![] };
+    surface.configure(&device, &config);
+    let depth_format = wgpu::TextureFormat::Depth24Plus;
+    let samples = {
+        let ok = |f: wgpu::TextureFormat| adapter.get_texture_format_features(f).flags.sample_count_supported(4);
+        if ok(format) && ok(depth_format) { 4 } else { 1 }
+    };
+
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gitFighter"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+    let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: Some("uniforms"), size: std::mem::size_of::<Uniforms>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("uniforms"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        }],
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("uniforms"), layout: &layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }] });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gitFighter"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
+    let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+    let part_attrs = wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
+    let pipeline = |blend: Option<wgpu::BlendState>, depth_write: bool, label: &str| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    wgpu::VertexBufferLayout { array_stride: 24, step_mode: wgpu::VertexStepMode::Vertex, attributes: &vertex_attrs },
+                    wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Part>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &part_attrs },
+                ],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: depth_format, depth_write_enabled: depth_write, depth_compare: wgpu::CompareFunction::LessEqual, stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
+            multiview: None,
+            cache: None,
+        })
+    };
+    let additive = wgpu::BlendState {
+        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+    };
+    let pipelines = [pipeline(None, true, "opaque"), pipeline(Some(wgpu::BlendState::ALPHA_BLENDING), false, "blended"), pipeline(Some(additive), false, "glows")];
+    let (verts, mesh_ranges) = meshes();
+    let vertices = device.create_buffer(&wgpu::BufferDescriptor { label: Some("meshes"), size: (verts.len() * 24) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    queue.write_buffer(&vertices, 0, bytes_of(&verts));
+    let capacity = 4096;
+    let instances = instance_buffer(&device, capacity);
+    Ok(Arena { game: Game::new(), surface, device, queue, config, pipelines, uniforms, bind_group, vertices, mesh_ranges, instances, capacity, samples, targets: None, backend, dpr: 1.0, problem })
+}
+
+#[wasm_bindgen]
+impl Arena {
+    pub fn backend(&self) -> String {
+        self.backend.to_string()
+    }
+    /// A lost device or a GPU error, once there has been one.
+    pub fn gpu_problem(&self) -> Option<String> {
+        self.problem.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    /// The canvas's size in device pixels, and the device pixel ratio.
+    pub fn resize(&mut self, width: u32, height: u32, dpr: f32) {
+        self.dpr = dpr.max(0.5);
+        let (w, h) = (width.max(1), height.max(1));
+        if (w, h) != (self.config.width, self.config.height) {
+            self.config.width = w;
+            self.config.height = h;
+            self.surface.configure(&self.device, &self.config);
+        }
+    }
+
+    /// Forgets the history (another repository).
+    pub fn reset(&mut self) {
+        let (room, speed) = (self.game.room, self.game.speed);
+        self.game = Game::new();
+        self.game.room = room;
+        self.game.speed = speed;
+    }
+    /// A commit, oldest first: `paths` separated by '\n', `actions` one per path (0 added, 1
+    /// modified, 2 removed).
+    pub fn add_commit(&mut self, ts: f64, author: &str, paths: &str, actions: &[u8]) {
+        let changes: Vec<(&str, u8)> = paths.split('\n').zip(actions.iter().copied().chain(std::iter::repeat(1))).collect();
+        self.game.add_commit(ts, author, &changes);
+    }
+    pub fn commit_count(&self) -> u32 {
+        self.game.hist.len() as u32
+    }
+    /// The whole history is in.
+    pub fn set_done(&mut self, done: bool) {
+        self.game.set_done(done);
+    }
+    /// The leaderboard so far: "name\tcommits" lines, most first.
+    pub fn roster(&self, limit: u32) -> String {
+        self.game.hist.roster(limit as usize).iter().map(|(n, c)| format!("{n}\t{c}")).collect::<Vec<_>>().join("\n")
+    }
+    pub fn start(&mut self, p1: &str, p2: &str) -> bool {
+        self.game.start(p1, p2)
+    }
+    pub fn stop(&mut self) {
+        self.game.stop();
+    }
+    pub fn set_playing(&mut self, on: bool) {
+        if on && self.game.at_final_end() {
+            self.game.seek(0);
+        }
+        self.game.playing = on;
+    }
+    pub fn playing(&self) -> bool {
+        self.game.playing
+    }
+    pub fn set_speed(&mut self, s: f64) {
+        self.game.speed = s;
+    }
+    pub fn seek(&mut self, i: u32) {
+        self.game.seek(i as usize);
+    }
+    /// The room: an index into `rooms()`.
+    pub fn set_room(&mut self, i: u32) {
+        self.game.room = (i as usize).min(ROOMS.len() - 1);
+    }
+    pub fn rooms(&self) -> String {
+        ROOMS.join("\n")
+    }
+    /// Turns the camera by a drag of `dx` CSS pixels; `reset_view` puts it back.
+    pub fn orbit(&mut self, dx: f32) {
+        self.game.orbit(dx);
+    }
+    pub fn reset_view(&mut self) {
+        self.game.reset_view();
+    }
+
+    /// The moment, for the page's HUD: [move index, moves, seconds into it, its length, kind (0
+    /// round, 1 charge, 2 punch, 3 kick, 4 sweep, 5 special, 6 super, 7 final), who moves, files
+    /// overwritten, damage, blocked, K.O., perfect, the round, winner (-1 a draw), by rounds,
+    /// commit index (-1 none), ts, over, waiting, then the state as shown: hp ×2, score ×2,
+    /// meter ×2, rounds ×2, round, commits ×2].
+    pub fn hud(&self) -> Vec<f64> {
+        let h = self.game.hud();
+        let b = |x: bool| if x { 1.0 } else { 0.0 };
+        let mut o = Vec::with_capacity(32);
+        match h.mv {
+            Some(m) => o.extend([
+                h.index as f64, h.count as f64, h.s, m.dur(), m.kind as u8 as f64, m.w as f64, m.n as f64, m.dmg as f64, b(m.block), b(m.ko), b(m.perfect), m.round as f64, m.winner as f64, b(m.by_rounds),
+                if m.commit == u32::MAX { -1.0 } else { m.commit as f64 }, m.ts,
+            ]),
+            None => o.extend([0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, -1.0, f64::NAN]),
+        }
+        o.extend([b(h.over), b(h.waiting)]);
+        let s = h.st;
+        o.extend([s.hp[0] as f64, s.hp[1] as f64, s.score[0] as f64, s.score[1] as f64, s.meter[0] as f64, s.meter[1] as f64, s.rounds[0] as f64, s.rounds[1] as f64, s.round as f64, s.commits[0] as f64, s.commits[1] as f64]);
+        o
+    }
+    /// Move `i`'s overwritten files (the first few), '\n'-separated.
+    pub fn move_files(&self, i: u32) -> String {
+        let Some(f) = self.game.fight() else { return String::new() };
+        f.moves.get(i as usize).map(|m| m.files.iter().map(|&p| self.game.hist_path(p)).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+    }
+    /// The damage number: [x, y] in CSS pixels, its age (0..1; above 1, none), the damage.
+    pub fn damage(&self) -> Vec<f32> {
+        let d = self.game.scene.dmg;
+        let (w, h) = (self.config.width as f32 / self.dpr, self.config.height as f32 / self.dpr);
+        vec![(d[0] * 0.5 + 0.5) * w, (0.5 - d[1] * 0.5) * h, d[2], d[3]]
+    }
+    pub fn part_count(&self) -> u32 {
+        self.game.scene.parts.len() as u32
+    }
+
+    /// Advances `dt` real seconds and draws.
+    pub fn frame(&mut self, dt: f32) -> Result<(), JsValue> {
+        self.game.advance(dt as f64);
+        let asp = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.game.build(asp);
+        let scene = &self.game.scene;
+        let u = Uniforms { vp: scene.vp, eye: [scene.eye[0], scene.eye[1], scene.eye[2], 1.0], env: scene.env };
+        self.queue.write_buffer(&self.uniforms, 0, bytes_of(&[u]));
+        if scene.parts.len() > self.capacity {
+            self.capacity = scene.parts.len().next_power_of_two();
+            self.instances = instance_buffer(&self.device, self.capacity);
+        }
+        if !scene.parts.is_empty() {
+            self.queue.write_buffer(&self.instances, 0, bytes_of(&scene.parts));
+        }
+        let size = (self.config.width, self.config.height);
+        if self.targets.as_ref().is_none_or(|t| t.size != size) {
+            let tex = |format: wgpu::TextureFormat, label: &str| {
+                self.device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: self.samples,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                    })
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            };
+            let color = (self.samples > 1).then(|| tex(self.config.format, "msaa"));
+            self.targets = Some(Targets { size, color, depth: tex(wgpu::TextureFormat::Depth24Plus, "depth") });
+        }
+        let frame = match self.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+                self.surface.configure(&self.device, &self.config);
+                match self.surface.get_current_texture() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        *self.problem.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("the drawing surface was lost: {e}"));
+                        return Ok(());
+                    }
+                }
+            }
+            Err(e) => return Err(js_err(e)),
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let targets = self.targets.as_ref().expect("made above");
+        let fog = scene.env.fog;
+        // (the clear colour through the shader's tone curve, roughly)
+        let clear = |c: f32| (c.max(0.0) as f64).powf(1.0 / 2.2) * 0.8;
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        {
+            let (view_, resolve) = match &targets.color {
+                Some(ms) => (ms, Some(&view)),
+                None => (&view, None),
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("arena"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: view_,
+                    resolve_target: resolve,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: clear(fog[0]), g: clear(fog[1]), b: clear(fog[2]), a: 1.0 }), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_vertex_buffer(0, self.vertices.slice(..));
+            pass.set_vertex_buffer(1, self.instances.slice(..));
+            for (k, pipeline) in self.pipelines.iter().enumerate() {
+                pass.set_pipeline(pipeline);
+                // (blended: the floor and the flat things first, as they lie under the rest)
+                let order: [usize; MESHES] = if k == 1 { [2, 0, 1, 3] } else { [0, 1, 2, 3] };
+                for mesh in order {
+                    let (first, count) = scene.ranges[k][mesh];
+                    if count == 0 {
+                        continue;
+                    }
+                    let (v0, vn) = self.mesh_ranges[mesh];
+                    pass.draw(v0..v0 + vn, first..first + count);
+                }
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+        frame.present();
+        Ok(())
+    }
+}
+
+/// (Kind is in the HUD as its number; this keeps the numbering checked at compile time.)
+const _: () = assert!(Kind::Final as u8 == 7);
