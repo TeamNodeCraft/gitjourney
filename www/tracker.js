@@ -2,6 +2,7 @@
 // (gitjourney_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
 
 import { initPlayback, resetPlayback, playbackTokenChanged, playLocal } from './playback.js';
+import { initFighter, resetFighter } from './fighter.js';
 import { gitDirFromHandle, gitDirFromFiles, filesFromDrop, readHistory } from './localgit.js';
 import { exportReport, exportCsv, exportImage, exportArcade, shapeOf } from './board-export.js';
 
@@ -437,6 +438,7 @@ function present(repo, info, contribs, releasesData, timing, local = null) {
   leave();
   zoom = null;
   if (local) playLocal(local.name, local.commits); else resetPlayback(repo);
+  resetFighter();
   showSummary();
   $('#result').hidden = false;
   document.body.classList.add('loaded');
@@ -1979,6 +1981,7 @@ initPlayback({
   // (a commit's counted lines, for the strip's tooltip)
   lineCounts: (sha) => model?.lines?.map.get(sha) ?? null,
 });
+initFighter();
 $('#token-remember').addEventListener('change', (e) => { if (token) storeToken(token, e.target.checked); });
 showTokenState();
 $('#board-more').addEventListener('click', () => { board.showAll = !board.showAll; renderBoard(); });

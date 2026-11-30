@@ -47,6 +47,15 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
     path); Chrome and Edge keep the folders opened, so `file://name` (typed, or a bookmark)
     opens one again, the browser asking for permission when it must. Elsewhere it opens the
     picker.
+- **gitFighter** (`www/fighter.js`): pick two authors, Player 1 and Player 2, and they fight through
+  the history in a WebGL2 arena, early-arcade style. Each of their commits is a move: changing or
+  deleting files the other touched last is an attack (a punch, a kick from 3 files, a blast from 8,
+  a sweep when it is mostly deletions), harder for whoever is higher on the leaderboard at that
+  moment; a file its owner touched in the last 3 days is blocked. Other commits charge the super
+  meter (10 commits), and a full meter makes the next commit a super. Points come from commits and
+  hits; a K.O. wins a round, and the history's end decides on rounds, then points. The rules are
+  plain functions of the history (the same history, the same fight), so the scrubber jumps
+  anywhere. It reads the playback's history, starting its download if needed.
 - **Project timeline:** commits per day (7-day average) wherever GitHub's daily data covers the
   view (the last 12 months), else per week (4-week average); lines added and removed, releases,
   and the top authors' weekly lanes. Drag across it to zoom, double-click to zoom out.

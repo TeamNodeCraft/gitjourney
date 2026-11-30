@@ -2522,3 +2522,22 @@ function drawScrub() {
     }
   }
 }
+
+// ------------------------------------------------------------ for gitFighter
+
+/** The history as far as it has come in, oldest first: what the renderer has been given (gitFighter
+ *  replays it). `gen` changes with another repository. */
+export function fightHistory(from = 0) {
+  const out = [];
+  for (let i = from; i < fedLog.length; i++) {
+    const c = fedLog[i];
+    out.push({ sha: c.sha, ts: c.ts, author: c.author, msg: c.msg ?? '', paths: c.paths ? c.paths.split('\n') : [], actions: c.actions ?? [] });
+  }
+  const done = mapped && feedAt < 0 && fed >= plan.length && plan.length > 0;
+  return { gen, repo, commits: out, upTo: fedLog.length, done, total: Math.max(listing.total, plan.length) };
+}
+
+/** Starts the playback's download if it hasn't started (gitFighter needs the history too). */
+export function ensureHistory() {
+  if (repo && !plan.length && !$('#play-load').disabled) load();
+}

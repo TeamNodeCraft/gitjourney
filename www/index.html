@@ -492,6 +492,52 @@
       form.repo input { font-size: 17px; padding: 12px 14px; }
       form.repo button { padding: 0 16px; font-size: 15px; }
     }
+    /* gitFighter */
+    #fight-panel .play-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    #fight-panel select, #fight-panel button { font: inherit; font-size: 13px; padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer; }
+    #fight-panel select { max-width: 230px; background: var(--panel); }
+    #fight-panel button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    #fight-panel button:disabled { opacity: .5; cursor: default; }
+    #gf-intro p { margin: 0 0 10px; }
+    #gf-pick { margin-bottom: 10px; }
+    .gf-sel { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
+    .gf-sel.p1 span { color: #4d9eff; } .gf-sel.p2 span { color: #ff5447; }
+    #gf-stage { position: relative; height: min(64vh, 560px); min-height: 300px; border-radius: 8px; overflow: hidden; background: #090a12; margin-bottom: 10px; user-select: none; }
+    #gf-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: pan-y; }
+    #gf-stage, #gf-stage * { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .gf-hud { position: absolute; left: 12px; right: 12px; top: 10px; display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px; pointer-events: none; color: #fff; text-shadow: 0 2px 0 #000; }
+    .gf-side { min-width: 0; }
+    .gf-top { display: flex; justify-content: space-between; gap: 8px; font-weight: 800; font-size: 14px; text-transform: uppercase; font-style: italic; }
+    .gf-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .gf-side.p1 .gf-name { color: #9cc8ff; } .gf-side.p2 .gf-name { color: #ffa29a; }
+    .gf-wins { color: #ffd23f; letter-spacing: 2px; white-space: nowrap; }
+    .gf-bar { position: relative; height: 16px; margin: 4px 0; background: #3a0d0d; border: 2px solid #f4f4f4; box-shadow: 0 2px 0 #000; overflow: hidden; }
+    .gf-bar i, .gf-bar b { position: absolute; top: 0; bottom: 0; }
+    .gf-side.p1 .gf-bar i, .gf-side.p1 .gf-bar b { right: 0; } .gf-side.p2 .gf-bar i, .gf-side.p2 .gf-bar b { left: 0; }
+    .gf-bar i { background: linear-gradient(#fff36b, #f0c419 55%, #d99a0b); transition: width .12s linear; }
+    .gf-bar i.low { background: linear-gradient(#ffb36b, #f06f19 55%, #c9430b); }
+    .gf-bar b { background: #e8322a; transition: width .5s ease .35s; }
+    .gf-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: #c9cdd8; }
+    .gf-score { color: #fff; font-weight: 700; letter-spacing: 1px; }
+    .gf-meter { height: 6px; margin-top: 3px; background: rgb(255 255 255 / .12); border-radius: 3px; overflow: hidden; }
+    .gf-side.p2 .gf-meter { direction: rtl; }
+    .gf-meter i { display: block; height: 100%; width: 0; background: #5ee0ff; transition: width .2s; }
+    .gf-meter i.full { background: #fff; animation: gf-pulse .5s steps(2) infinite; }
+    @keyframes gf-pulse { 50% { background: #5ee0ff; } }
+    .gf-mid { text-align: center; font-weight: 800; font-size: 13px; font-style: italic; }
+    #gf-date { font-size: 12px; font-weight: 600; color: #ffd23f; font-style: normal; margin-top: 2px; white-space: nowrap; }
+    #gf-announce { position: absolute; left: 0; right: 0; top: 38%; text-align: center; pointer-events: none; font-size: clamp(30px, 8cqw, 72px); font-weight: 900; font-style: italic;
+      color: #ffd23f; letter-spacing: .04em; text-shadow: 0 4px 0 #b3260f, 0 8px 18px rgb(0 0 0 / .6); text-transform: uppercase; }
+    #gf-stage { container-type: size; }
+    #gf-announce.go { color: #fff; } #gf-announce.ko { color: #ff4a3d; text-shadow: 0 4px 0 #3b0905, 0 8px 18px rgb(0 0 0 / .6); }
+    #gf-announce.super { color: #5ee0ff; text-shadow: 0 4px 0 #0b3a66; font-size: clamp(22px, 5cqw, 44px); top: 22%; }
+    #gf-dmg { position: absolute; left: 0; top: 0; pointer-events: none; color: #fff; font-weight: 900; font-size: 22px; text-shadow: 0 2px 0 #b3260f, 0 0 6px #000; }
+    #gf-wait { position: absolute; left: 0; right: 0; top: 60%; text-align: center; color: #cfd3dc; font-size: 12px; pointer-events: none; }
+    #gf-caption { position: absolute; left: 12px; right: 12px; bottom: 10px; color: #e6e8ee; font-size: 12px; text-align: center; pointer-events: none;
+      background: rgb(0 0 0 / .55); padding: 5px 10px; border-radius: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #gf-caption:empty { display: none; }
+    #gf-scrub { flex: 1; min-width: 120px; accent-color: var(--accent); }
+    @container (max-width: 520px) { .gf-top { font-size: 11px; } .gf-meta span:not(.gf-score) { display: none; } .gf-hud { gap: 6px; left: 8px; right: 8px; } }
   </style>
 </head>
 <body>
@@ -652,6 +698,53 @@
         </select>
       </div>
       <div class="play-foot"><span id="play-stats" class="muted small"></span><span id="play-msg" class="small"></span></div>
+    </div>
+
+    <div class="panel" id="fight-panel">
+      <div class="chart-head"><h3>gitFighter</h3></div>
+      <div id="gf-intro">
+        <p class="muted small">Two authors fight through the project’s history, arcade style. Every commit is a move:
+          overwriting the other’s work (changing or deleting a file they touched last) is an attack, harder the higher the attacker
+          stands on the leaderboard; other commits charge the super meter. Uses the playback’s history (it loads it if it hasn’t).</p>
+        <div class="play-row"><button type="button" id="gf-open" class="primary">Open gitFighter</button></div>
+      </div>
+      <div id="gf-main" hidden>
+        <div id="gf-pick" class="play-row">
+          <label class="gf-sel p1"><span>Player 1</span><select id="gf-p1"></select></label>
+          <button type="button" id="gf-swap" title="Swap the players" aria-label="Swap the players">⇄</button>
+          <label class="gf-sel p2"><span>Player 2</span><select id="gf-p2"></select></label>
+          <button type="button" id="gf-fight" class="primary" disabled>Fight!</button>
+          <span id="gf-status" class="muted small"></span>
+        </div>
+        <div id="gf-stage">
+          <canvas id="gf-canvas"></canvas>
+          <div class="gf-hud">
+            <div class="gf-side p1">
+              <div class="gf-top"><span class="gf-name" id="gf-name1">Player 1</span><span class="gf-wins" id="gf-wins1"></span></div>
+              <div class="gf-bar"><b id="gf-trail1"></b><i id="gf-hp1"></i></div>
+              <div class="gf-meta"><span class="gf-score" id="gf-score1">0000000</span><span id="gf-commits1"></span></div>
+              <div class="gf-meter"><i id="gf-meter1"></i></div>
+            </div>
+            <div class="gf-mid"><div id="gf-round">ROUND 1</div><div id="gf-date"></div></div>
+            <div class="gf-side p2">
+              <div class="gf-top"><span class="gf-wins" id="gf-wins2"></span><span class="gf-name" id="gf-name2">Player 2</span></div>
+              <div class="gf-bar"><b id="gf-trail2"></b><i id="gf-hp2"></i></div>
+              <div class="gf-meta"><span id="gf-commits2"></span><span class="gf-score" id="gf-score2">0000000</span></div>
+              <div class="gf-meter"><i id="gf-meter2"></i></div>
+            </div>
+          </div>
+          <div id="gf-announce"></div>
+          <div id="gf-dmg" hidden></div>
+          <div id="gf-wait" hidden>Waiting for more history…</div>
+          <div id="gf-caption"></div>
+        </div>
+        <div id="gf-controls" class="play-row" hidden>
+          <button type="button" id="gf-play" aria-pressed="true">Pause</button>
+          <input type="range" id="gf-scrub" min="0" max="0" value="0" step="1" aria-label="Move through the fight">
+          <select id="gf-speed" aria-label="Speed"><option value="1">1×</option><option value="2" selected>2×</option><option value="4">4×</option><option value="8">8×</option><option value="16">16×</option><option value="48">48×</option></select>
+          <button type="button" id="gf-new">New fight</button>
+        </div>
+      </div>
     </div>
 
     <div class="panel">
