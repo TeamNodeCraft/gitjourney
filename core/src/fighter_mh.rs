@@ -1509,7 +1509,9 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
         99 => (Some(Top { col: dark, mat: M_WOOL, loose: 0.018, sleeve: 0.55, low: 0.05, v: 0.2, band: None, drape: 10 }), Some(Bottom { col: dark, mat: M_WOOL, loose: 0.014, flare: 0.004, hem: ankle + 0.05, band: None, drape: 8 })),
         _ => (Some(Top { col: look.gi, mat: M_SHINY, loose: 0.02, sleeve: 0.55, low: 0.01, v: 0.0, band: Some(look.trim), drape: 8 }), Some(Bottom { col: look.gi, mat: M_SHINY, loose: 0.018, flare: 0.006, hem: ankle + 0.05, band: None, drape: 6 })),
     };
-    let waist_top = hip + 0.09;
+    // High, snug waistband on boxer trunks (outfit 4) so the glutes are completely covered;
+    // slightly higher natural waist on trousers too so no bum crack ever shows.
+    let waist_top = if outfit == 4 { hip + 0.165 } else { hip + 0.115 };
     let collar = |v: &SkinVert| neck[1] + 0.005 - 0.045 * ((v.pos[0] - neck[0]) / 0.09).clamp(0.0, 1.0);
     let mut cloths: Vec<Garment> = Vec::new();
     let bottom_loose_top = bottom.as_ref().map_or(0.0, |b| b.loose);
@@ -1523,8 +1525,9 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                     return None;
                 }
                 let down = ((hip - v.pos[1]) / (hip - b.hem)).clamp(0.0, 1.0);
+                let band_h = if outfit == 4 { 0.052 } else { 0.035 };
                 let mut col = match b.band {
-                    Some(c) if v.pos[1] > waist_top - 0.035 => c,
+                    Some(c) if v.pos[1] > waist_top - band_h => c,
                     _ => b.col,
                 };
                 let mut extra_loose = 0.0f32;
@@ -1540,8 +1543,10 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                 if outfit == 5 && v.pos[1] < hip + 0.04 && v.pos[0].abs() < 0.014 && v.pos[2].abs() > 0.125 {
                     col = look.trim;
                 }
-                // Slightly taper looseness near the waistband so tops drape cleanly over trousers
-                let top_taper = if top.is_some() && v.pos[1] > hip - 0.04 {
+                // Taper waistband snugly onto the waist (elastic boxer waistband hugs tightly; trouser waistbars tuck under tops)
+                let top_taper = if outfit == 4 && v.pos[1] > waist_top - 0.08 {
+                    1.0 - 0.62 * ((v.pos[1] - (waist_top - 0.08)) / 0.08).clamp(0.0, 1.0)
+                } else if top.is_some() && v.pos[1] > hip - 0.04 {
                     1.0 - 0.25 * ((v.pos[1] - (hip - 0.04)) / 0.13).clamp(0.0, 1.0)
                 } else {
                     1.0

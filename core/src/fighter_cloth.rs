@@ -57,6 +57,8 @@ pub struct Cloth {
     /// how much bigger the head is than the procedural one the roots were placed on (MakeHuman's
     /// skull: see BodyFit's head; none: 0, as 1)
     head: V3,
+    /// the waist the gi skirt / suit tails were fitted to (see BodyFit's waist: [wc, wr, wz])
+    waist: [f32; 3],
 }
 
 /// A body part the cloth can't pass into: a capsule from a to b, radius r (a sphere: a == b).
@@ -213,6 +215,43 @@ impl Cloth {
             }
         }
         self.head = k;
+        self.fresh = false;
+    }
+
+    /// Seats any waist-sewn sheet (gi skirt, suit tails) and belt tails snugly into the body's
+    /// actual measured waist (`BodyFit::waist = [wc, wr, wz]`) right under the black belt so there
+    /// is never a gap behind or around the waist.
+    fn fit_waist(&mut self, waist: Option<[f32; 3]>) {
+        let Some([wc, wr, wz]) = waist else { return };
+        if (0..3).all(|i| (self.waist[i] - [wc, wr, wz][i]).abs() < 1e-4) {
+            return;
+        }
+        let (rx, rz) = (wr * 0.96, wz * 0.96);
+        for sh in self.sheets.iter_mut().filter(|s| s.bone == B_TORSO) {
+            let (a0, a1) = if sh.ring { (0.0f32, PI * 2.0) } else { (PI * 0.55, PI * 1.45) };
+            let y0 = if sh.ring { 0.075 } else { 0.1 };
+            let drop = if sh.ring { 0.062 } else { 0.065 };
+            let flare = if sh.ring { 0.13 } else { 0.06 };
+            for row in 0..sh.h {
+                for c in 0..sh.w {
+                    let t = if sh.ring { c as f32 / sh.w as f32 } else { c as f32 / (sh.w - 1) as f32 };
+                    let a = a0 + (a1 - a0) * t;
+                    let grow = 1.0 + flare * row as f32;
+                    sh.rest[row * sh.w + c] = [wc + a.cos() * rx * grow, y0 - drop * row as f32, a.sin() * rz * grow];
+                }
+            }
+            for (a, b, l) in &mut sh.links {
+                *l = len3(sub(sh.rest[*a], sh.rest[*b]));
+            }
+        }
+        // Seat the belt knot tails directly onto the front of the belt
+        for s in self.strands.iter_mut().filter(|s| s.bone == B_TORSO && s.rest[0][1] < 0.2) {
+            let dx = (wc + wr + 0.01) - s.rest[0][0];
+            for p in &mut s.rest {
+                p[0] += dx;
+            }
+        }
+        self.waist = [wc, wr, wz];
         self.fresh = false;
     }
 

@@ -4387,9 +4387,10 @@ impl Game {
             if self.cloth[k].key != look_key(look) {
                 self.cloth[k] = cloth_for(look);
             }
-            // (what hangs from the head, on the skull it hangs from)
-            let head = sc_.skin_meshes[k].as_ref().and_then(|m| m.fit).map_or([1.0; 3], |f| f.head);
-            self.cloth[k].fit_head(head);
+            // (what hangs from the head and waist, fitted directly to the body's skull and belt)
+            let fit = sc_.skin_meshes[k].as_ref().and_then(|m| m.fit);
+            self.cloth[k].fit_head(fit.map_or([1.0; 3], |f| f.head));
+            self.cloth[k].fit_waist(fit.map(|f| f.waist));
             let bones = world_bones(&spots[k], &rpose[k], time + k as f32 * 1.7, if look.elite { 1.05 } else { look.height });
             if self.last_dt > 0.0 || !self.cloth[k].fresh {
                 self.cloth[k].step(&bones, look, self.last_dt);

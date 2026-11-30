@@ -31,6 +31,8 @@ let msgs = []; // each commit's message, by its index in the history
 let shas = []; // and its hash (a link to it upstream, when the history came from GitHub)
 let fighting = false, names = ['Player 1', 'Player 2'];
 let resume = null; // the fight to pick up again when the history reloads (the playback started over)
+let sharedTarget = null; // a shared fight URL (?fight=... or ?battle=...) waiting to auto-start
+let shareTimer = 0;
 let shownHud = '', shownCaption = -2;
 // the fights found in the history (see core's find_fights), the one playing, when last looked for
 let fights = [], current = null, fightsAt = -1, fightsTime = 0;
@@ -161,6 +163,19 @@ function refreshFights(force = false) {
   who.value = count.has(keep) ? keep : '';
   syncVs();
   renderFights();
+  // Auto-launch a shared fight URL (?fight=a|b|start or ?battle=start) as soon as it arrives
+  if (sharedTarget && !fighting) {
+    const t = sharedTarget;
+    const match = t.arena
+      ? battles.find((f) => f.start === t.start)
+      : fights.find((f) => f.start === t.start && ((f.a === t.a && f.b === t.b) || (f.a === t.b && f.b === t.a)))
+        ?? fights.find((f) => f.start === t.start);
+    if (match) {
+      const forcedRoom = t.room;
+      sharedTarget = null;
+      startFight(match, false, forcedRoom);
+    }
+  }
 }
 
 /** The opponent filter: whoever the chosen player fought (or everyone, if no one is chosen). */
@@ -332,12 +347,17 @@ function renderFights() {
 }
 
 /** Plays fight `f`. Chosen from the list, it's in the list's scene (or a random one); played on by
- *  itself (`auto`: the countdown, N), in a new random one. */
-function startFight(f, auto = false) {
+ *  itself (`auto`: the countdown, N), in a new random one. `forcedRoom` overrides for shared links. */
+function startFight(f, auto = false, forcedRoom = null) {
   if (!arena || !f) return;
   // (the arena is always fought in the ring)
   const pref = scenePref();
-  applyScene(f.arena ? RING : auto || pref < 0 || pref === RING ? randomScene() : pref);
+  const room = f.arena
+    ? RING
+    : forcedRoom != null && forcedRoom >= 0 && forcedRoom < ROOM_NAMES.length
+      ? forcedRoom
+      : auto || pref < 0 || pref === RING ? randomScene() : pref;
+  applyScene(room);
   audioStart();
   audioReset();
   pull();
@@ -347,6 +367,56 @@ function startFight(f, auto = false) {
   next = null;
   el('gf-next').hidden = true;
   begin(castOf(f));
+}
+
+/** Builds a shareable URL for the current repo and fight, updates the address bar, and copies it. */
+async function shareFight() {
+  if (!current) return;
+  const repo = hist.repo || new URLSearchParams(location.search).get('repo') || '';
+  const q = new URLSearchParams();
+  if (repo) q.set('repo', repo);
+  if (current.arena) {
+    q.set('battle', String(current.start));
+  } else {
+    q.set('fight', `${current.a}|${current.b}|${current.start}`);
+  }
+  q.set('room', String(scene));
+  const url = `${location.origin}${location.pathname}?${q.toString()}`;
+  history.replaceState(null, '', `?${q.toString()}`);
+  let copied = false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(url);
+      copied = true;
+    }
+  } catch { /* clipboard may be blocked in non-HTTPS or embedded views */ }
+  const btn = el('gf-share');
+  if (btn) {
+    btn.textContent = copied ? 'Copied!' : 'Link updated';
+    clearTimeout(shareTimer);
+    shareTimer = setTimeout(() => { btn.textContent = 'Share fight'; }, 1800);
+  }
+}
+
+/** Parses any shared fight query parameters (?fight=a|b|start or ?battle=start) from the URL. */
+function readSharedTarget() {
+  const q = new URLSearchParams(location.search);
+  const roomRaw = q.get('room');
+  const room = roomRaw != null && roomRaw !== '' && Number.isFinite(+roomRaw) ? +roomRaw : null;
+  if (q.has('battle')) {
+    const start = Number(q.get('battle'));
+    if (Number.isFinite(start)) return { arena: true, start, room: RING };
+  }
+  if (q.has('fight')) {
+    const parts = q.get('fight').split('|');
+    if (parts.length >= 3) {
+      const start = Number(parts.pop());
+      const b = parts.pop();
+      const a = parts.join('|');
+      if (a && b && Number.isFinite(start)) return { arena: false, a, b, start, room };
+    }
+  }
+  return null;
 }
 
 /** The HUD for a fight just started in the arena. */
@@ -364,7 +434,7 @@ function begin(cast) {
   syncPlay();
 }
 
-function backToPicker() {
+function backToPicker(clearUrl = true) {
   fighting = false;
   resume = null;
   arena?.stop();
@@ -382,6 +452,14 @@ function backToPicker() {
   el('gf-caption').textContent = '';
   el('gf-wait').hidden = true;
   current = null;
+  // Keep ?repo=... clean when returning to the fight picker
+  if (clearUrl) {
+    const q = new URLSearchParams(location.search);
+    if (q.has('fight') || q.has('battle') || q.has('room')) {
+      q.delete('fight'); q.delete('battle'); q.delete('room');
+      history.replaceState(null, '', q.toString() ? `?${q.toString()}` : location.pathname);
+    }
+  }
   if (arena) refreshFights(true);
 }
 
@@ -831,6 +909,7 @@ export function initFighter() {
   el('gf-speed').addEventListener('change', (e) => arena?.set_speed(+e.target.value));
   el('gf-scrub').addEventListener('input', (e) => { arena?.seek(+e.target.value); shownCaption = -2; });
   el('gf-new').addEventListener('click', backToPicker);
+  el('gf-share')?.addEventListener('click', shareFight);
   initFullscreen();
   const c = el('gf-canvas');
   let down = null;
@@ -945,10 +1024,11 @@ function initFullscreen() {
   });
 }
 
-/** A new repository: back to the panel's start. */
+/** A new repository: back to the panel's start (or auto-open if a shared fight URL was loaded). */
 export function resetFighter() {
   if (!el('fight-panel')) return;
-  backToPicker();
+  sharedTarget = readSharedTarget();
+  backToPicker(!sharedTarget);
   fights = [];
   battles = [];
   fightsAt = -1;
@@ -959,4 +1039,8 @@ export function resetFighter() {
   el('gf-name2').textContent = 'Player 2';
   el('gf-intro').hidden = false;
   el('gf-main').hidden = true;
+  if (sharedTarget) {
+    el('fight-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    open();
+  }
 }

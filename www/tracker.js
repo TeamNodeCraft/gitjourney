@@ -322,7 +322,14 @@ async function track(input) {
   $('#go').disabled = true;
   $('#repo').value = repo;
   $('#repo2').value = repo;
-  history.replaceState(null, '', `?repo=${encodeURIComponent(repo)}`);
+  const curParams = new URLSearchParams(location.search);
+  const nextParams = new URLSearchParams({ repo });
+  if (curParams.get('repo')?.toLowerCase() === repo.toLowerCase()) {
+    for (const k of ['fight', 'battle', 'room']) {
+      if (curParams.has(k)) nextParams.set(k, curParams.get(k));
+    }
+  }
+  history.replaceState(null, '', `?${nextParams.toString()}`);
   setBusy(`Fetching ${repo}`);
   const t0 = performance.now();
   try {
