@@ -156,7 +156,7 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   reflections, 4× multisampled. `www/fighter.js` feeds it the playback's history and draws the
   HUD. Sound (`www/fighter-audio.js`, the Web Audio API, all synthesised, no files): fight sounds
   timed to the blows (whooshes, punches, kicks, blasts, blocks, a clang when a robot is hit, the
-  K.O., the bell, a fanfare) and an announcer through the browser's speech; each room's own
+  K.O., the bell, a fanfare) and an announcer through the browser's speech, calling it in git's language (each round a `git checkout -b round-N`, then "Merge conflict!"; a wipe-out, or "Working tree clean" when the winner lost nothing; `git push --force`, `git rebase`, `git revert`, `git revert HEAD`, a squash, a hotfix, a `fixup!`, overwrites in a row; "Merged into main" for the winner), the banner showing the same words (one table, `www/fighter-calls.js`); each room's own
   ambience, quiet under the fight (the server room's air conditioning, hard drives and UPS beep;
   the basement's echoing drips, furnace and pipes; the café's grinder, steam wand, till and door
   bell; a clock, crickets and a passing car at 3 a.m.; the gaming rig's fans, coil whine, clicky

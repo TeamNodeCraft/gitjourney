@@ -2,7 +2,8 @@
 //
 // - Fight sounds, from the moment the HUD reports: whooshes, punches, kicks, a sweep's slide,
 //   charge-ups and energy blasts, block clangs (a metal clang when a robot takes the hit), the
-//   K.O., the round bell, a victory fanfare; an announcer through the browser's speech, if it has one.
+//   K.O., the round bell, a victory fanfare; an announcer through the browser's speech, if it has one
+//   (its words, in git's language, are www/fighter-calls.js: the banner shows the same).
 // - Each room's own ambience, quiet under the fight: the server room's air conditioning, hard drives
 //   and UPS beep; the basement's echoing drips, furnace and pipes; the café's grinder, steam wand,
 //   till and door bell; a clock, crickets and a passing car at 3 a.m.; the gaming rig's fans, coil
@@ -12,6 +13,8 @@
 //   synthwave, an arcade fight theme), scheduled a little ahead on the audio clock.
 //
 // Nothing plays until the visitor clicks (browsers need a gesture), and both can be switched off.
+
+import { CALLS } from './fighter-calls.js';
 
 const KIND = ['round', 'charge', 'punch', 'kick', 'sweep', 'special', 'super', 'final', 'rebase', 'forcepush', 'revert', 'undo', 'hotfix', 'fumble'];
 const DUR = { punch: 0.9, kick: 0.95, sweep: 0.95, special: 1.2, super: 1.5, rebase: 1.25, forcepush: 1.8, revert: 1.15 };
@@ -261,30 +264,30 @@ export function audioFrame(h, names, robot, speed, playing) {
     if (!next || !playing) { st.impact = st.ko = st.fight = true; return; }
     if (kind === 'round') {
       sfx.bell(t);
-      say(`Round ${round}`);
+      say(CALLS.round(round).say);
     } else if (kind === 'final') {
       sfx.fanfare(t);
       cheer(t, 1.4);
-      say(winner < 0 ? 'Draw game' : `${names[winner]} wins`);
+      say((winner < 0 ? CALLS.draw() : CALLS.winner(names[winner])).say);
     } else if (kind === 'charge') {
       if (!fast && Math.random() < 0.6) sfx.charge(t);
     } else if (kind === 'special' || kind === 'super') {
       sfx.charge(t, true);
-      if (kind === 'super' && !fast) say('Super');
+      if (kind === 'super' && !fast) say(CALLS.super().say);
     } else if (kind === 'forcepush') {
       sfx.charge(t, true);
-      if (!fast) say('Force push!');
+      if (!fast) say(CALLS.forcepush().say);
     } else if (kind === 'rebase') {
       sfx.timewarp(t);
-      if (!fast) say('Rebase!');
+      if (!fast) say(CALLS.rebase().say);
     } else if (kind === 'revert') {
       sfx.rewind(t);
-      if (!fast) say('Revert!');
+      if (!fast) say(CALLS.revert().say);
     } else if (kind === 'undo' || kind === 'hotfix') {
       sfx.heal(t);
-      if (!fast) say(kind === 'undo' ? 'Undo' : 'Hotfix');
+      if (!fast) say((kind === 'undo' ? CALLS.undo() : CALLS.hotfix()).say);
     } else if (kind === 'fumble') {
-      if (!fast) { sfx.slip(t + 0.1 / speed); say('Oops'); }
+      if (!fast) { sfx.slip(t + 0.1 / speed); say(CALLS.fumble().say); }
     } else if (kind in DUR && !fast) {
       sfx.whoosh(t + DUR[kind] * IMPACT[kind] * 0.4 / speed, kind === 'kick' ? 1.3 : 1);
     }
@@ -293,7 +296,7 @@ export function audioFrame(h, names, robot, speed, playing) {
   if (kind === 'round' && !st.fight && s >= 1.1) {
     st.fight = true;
     sfx.stab(t);
-    say('Fight!');
+    say(CALLS.fight().say);
   }
   if (kind in IMPACT && !st.impact && s >= DUR[kind] * IMPACT[kind]) {
     st.impact = true;
@@ -311,7 +314,7 @@ export function audioFrame(h, names, robot, speed, playing) {
     else if (kind === 'forcepush') { sfx.shockwave(t); sfx.blast(t, dmg); }
     else sfx.blast(t, dmg);
     const combo = h[30] ?? 1;
-    if (combo >= 3 && !fast) say(`${combo} hit combo`);
+    if (combo >= 3 && !fast) say(CALLS.streak(combo).say);
     if (!block && robot(foe)) sfx.clang(t);
     if (!block && dmg >= 10) cheer(t, Math.min(1.2, dmg / 20));
   }
@@ -319,7 +322,7 @@ export function audioFrame(h, names, robot, speed, playing) {
     st.ko = true;
     sfx.ko(t);
     cheer(t, 1.5);
-    say(perfect ? 'Perfect! K.O.' : 'K.O.');
+    say(CALLS.wipeOut(perfect).say);
   }
 }
 

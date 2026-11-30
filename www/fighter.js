@@ -6,6 +6,7 @@
 // and draws the HUD over the picture: the bars, names, scores, announcer and captions.
 
 import { fightHistory, ensureHistory, loadViz } from './playback.js';
+import { CALLS } from './fighter-calls.js';
 import { audioStart, audioPause, audioFrame, audioReset, setRoom as audioRoom, setSound, setMusic, soundEnabled, musicEnabled } from './fighter-audio.js';
 
 const fmt = new Intl.NumberFormat();
@@ -384,12 +385,12 @@ function caption(h) {
     rebase: `rebased in out of the past${n ? `, onto ${them}` : ''}`,
     forcepush: `wiped out ${them || `${foe}’s work`}`,
     revert: `reverted ${foe}’s commit${n ? `, ${them}` : ''}`,
-  }[k] ?? (n ? `overwrote ${them}` : 'unleashes a full meter');
-  const tag = { punch: 'EDIT', kick: 'REFACTOR', sweep: 'git rm', special: 'BIG DIFF', super: 'SUPER', rebase: 'git rebase', forcepush: 'git push --force', revert: 'git revert' }[k];
+  }[k] ?? (n ? `overwrote ${them}` : 'squashes ten commits’ charge into one');
+  const tag = { punch: 'EDIT', kick: 'REFACTOR', sweep: 'git rm', special: 'BIG DIFF', super: 'SQUASH', rebase: 'git rebase', forcepush: 'git push --force', revert: 'git revert' }[k];
   const evade = h[31] ?? 0;
   const how = !block ? '' : evade === 1 ? ` (${foe} ducked)` : evade === 2 ? ` (${foe} jumped it)` : ' (blocked)';
   const wiped = h[9] ? ` · took the last of ${foe}’s files: WIPED OUT` : '';
-  return `${tag} · ${who} ${what} · −${dmg}${how}${combo > 1 ? ` · ${combo} HIT COMBO` : ''}${wiped}  ${said}`;
+  return `${tag} · ${who} ${what} · −${dmg}${how}${combo > 1 ? ` · ${combo} overwrites in a row` : ''}${wiped}  ${said}`;
 }
 
 /** "owner/repo" when the history is GitHub's (a local folder has no upstream to link to). */
@@ -420,17 +421,18 @@ function announce(h) {
   const combo = h[30] ?? 1;
   const k = KIND[kind];
   let text = '', cls = '';
-  if (k === 'round') { text = s < 1.1 ? `ROUND ${round}` : s < 1.9 ? 'FIGHT!' : ''; cls = s < 1.1 ? '' : 'go'; }
-  else if (ko && s > dur - KO_EXTRA) { text = perfect ? 'PERFECT WIPE-OUT' : 'K.O. · WIPED OUT'; cls = 'ko'; }
-  else if (k === 'final') { text = winner < 0 ? 'DRAW GAME' : `${names[winner]} WINS`; cls = s > CARD_AT - 0.4 ? 'win top' : 'win'; }
-  else if (k === 'super' && s < 0.6) { text = 'SUPER!'; cls = 'super'; }
-  else if (k === 'forcepush' && s < 1.0) { text = 'FORCE PUSH!'; cls = 'ko'; }
-  else if (k === 'rebase' && s < 0.7) { text = 'REBASE!'; cls = 'super'; }
-  else if (k === 'revert' && s < 0.7) { text = 'REVERT!'; cls = 'super'; }
-  else if (k === 'hotfix' && s < 0.6) { text = 'HOTFIX'; cls = 'heal'; }
-  else if (k === 'undo' && s < 0.6) { text = 'UNDO'; cls = 'heal'; }
-  else if (k === 'fumble' && s > 0.3 && s < 0.9) { text = 'OOPS'; cls = 'oops'; }
-  else if (combo > 1 && s > dur * 0.4) { text = `${combo} HIT COMBO`; cls = 'combo'; }
+  // (the words are the announcer's, www/fighter-calls.js: the voice says the same)
+  if (k === 'round') { text = s < 1.1 ? CALLS.round(round).text : s < 1.9 ? CALLS.fight().text : ''; cls = s < 1.1 ? 'cmd' : 'go'; }
+  else if (ko && s > dur - KO_EXTRA) { text = CALLS.wipeOut(perfect).text; cls = 'ko'; }
+  else if (k === 'final') { text = (winner < 0 ? CALLS.draw() : CALLS.winner(names[winner])).text; cls = s > CARD_AT - 0.4 ? 'win top' : 'win'; }
+  else if (k === 'super' && s < 0.6) { text = CALLS.super().text; cls = 'super'; }
+  else if (k === 'forcepush' && s < 1.0) { text = CALLS.forcepush().text; cls = 'ko cmd'; }
+  else if (k === 'rebase' && s < 0.7) { text = CALLS.rebase().text; cls = 'super cmd'; }
+  else if (k === 'revert' && s < 0.7) { text = CALLS.revert().text; cls = 'super cmd'; }
+  else if (k === 'hotfix' && s < 0.6) { text = CALLS.hotfix().text; cls = 'heal'; }
+  else if (k === 'undo' && s < 0.6) { text = CALLS.undo().text; cls = 'heal cmd'; }
+  else if (k === 'fumble' && s > 0.3 && s < 0.9) { text = CALLS.fumble().text; cls = 'oops cmd'; }
+  else if (combo > 1 && s > dur * 0.4) { text = CALLS.streak(combo).text; cls = 'combo'; }
   const a = el('gf-announce');
   if (a.textContent !== text) a.textContent = text;
   if (a.className !== cls) a.className = cls;
