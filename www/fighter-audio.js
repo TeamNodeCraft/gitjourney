@@ -22,7 +22,7 @@ const IMPACT = { punch: 0.45, kick: 0.48, sweep: 0.5, special: 0.62, super: 0.62
 const KO_EXTRA = 1.8;
 
 let ctx = null, master = null, sfxBus = null, ambBus = null, musicBus = null, noise = null;
-let soundOn = true, musicOn = true, room = 0, active = false;
+let soundOn = true, musicOn = true, room = 0, active = false, unlockArmed = false;
 let ambience = null; // the running room ambience: { stop() }
 let seq = null; // the music sequencer's state
 const st = { idx: -1, impact: false, ko: false, fight: false, lastSfx: 0 };
@@ -36,9 +36,25 @@ function save(key, on) {
 soundOn = load('gitfighter-sound', true);
 musicOn = load('gitfighter-music', true);
 
-/** Starts the audio (on a click: browsers need one). */
+/** If the browser blocked autoplay (e.g. an auto-opened shared fight URL), resume on the first gesture. */
+function armUnlock() {
+  if (unlockArmed) return;
+  unlockArmed = true;
+  const unlock = () => {
+    unlockArmed = false;
+    window.removeEventListener('pointerdown', unlock, true);
+    window.removeEventListener('keydown', unlock, true);
+    if (active && (soundOn || musicOn) && ctx && ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+  };
+  window.addEventListener('pointerdown', unlock, true);
+  window.addEventListener('keydown', unlock, true);
+}
+
+/** Starts the audio (browsers need a user gesture; if blocked on auto-open, arms a first-gesture unlock). */
 export function audioStart() {
-  if (!soundOn) return;
+  if (!soundOn && !musicOn) return;
   try {
     if (!ctx) {
       ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -47,18 +63,23 @@ export function audioStart() {
       comp.ratio.value = 4;
       master = gain(0.8, comp);
       comp.connect(ctx.destination);
-      sfxBus = gain(0.9, master);
-      ambBus = gain(0.2, master);
+      sfxBus = gain(soundOn ? 0.9 : 0, master);
+      ambBus = gain(soundOn ? 0.2 : 0, master);
       musicBus = gain(musicOn ? 0.32 : 0, master);
       // two seconds of white noise, for everything noisy
       noise = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
       const d = noise.getChannelData(0);
       for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
     }
-    if (ctx.state === 'suspended') ctx.resume();
-    active = true;
-    startRoom();
-    startMusic();
+    if (ctx.state === 'suspended') {
+      ctx.resume().then(() => { if (ctx && ctx.state !== 'running') armUnlock(); }).catch(armUnlock);
+      armUnlock();
+    }
+    if (!active) {
+      active = true;
+      startRoom();
+      startMusic();
+    }
   } catch { /* (no Web Audio: silent) */ }
 }
 
@@ -66,7 +87,7 @@ export function audioStart() {
 export function audioPause(paused) {
   if (!ctx) return;
   if (paused) { ctx.suspend(); return; }
-  if (soundOn && active) ctx.resume();
+  if ((soundOn || musicOn) && active) ctx.resume();
 }
 
 export function soundEnabled() { return soundOn; }
@@ -76,15 +97,27 @@ export function setSound(on) {
   soundOn = on;
   save('gitfighter-sound', on);
   if (!on) {
-    if (ctx) ctx.suspend();
     if (window.speechSynthesis) speechSynthesis.cancel();
-  } else audioStart();
+    if (sfxBus) sfxBus.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
+    if (ambBus) ambBus.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
+    if (!musicOn && ctx) ctx.suspend();
+  } else {
+    if (sfxBus) sfxBus.gain.setTargetAtTime(0.9, ctx.currentTime, 0.05);
+    if (ambBus) ambBus.gain.setTargetAtTime(0.2, ctx.currentTime, 0.05);
+    audioStart();
+  }
 }
 
 export function setMusic(on) {
   musicOn = on;
   save('gitfighter-music', on);
-  if (musicBus) musicBus.gain.setTargetAtTime(on ? 0.32 : 0, ctx.currentTime, 0.2);
+  if (!on) {
+    if (musicBus) musicBus.gain.setTargetAtTime(0, ctx.currentTime, 0.2);
+    if (!soundOn && ctx) ctx.suspend();
+  } else {
+    if (musicBus) musicBus.gain.setTargetAtTime(0.32, ctx.currentTime, 0.2);
+    audioStart();
+  }
 }
 
 /** The room changed: its ambience and its music. */
@@ -528,6 +561,7 @@ function startMusic() {
 
 function schedule() {
   if (!ctx || !seq || ctx.state !== 'running') return;
+  if (seq.next < ctx.currentTime - 0.2) seq.next = ctx.currentTime + 0.05;
   const { style } = seq;
   const sixteenth = 60 / style.bpm / 4;
   while (seq.next < ctx.currentTime + 0.12) {

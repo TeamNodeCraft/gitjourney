@@ -873,7 +873,7 @@ export function initFighter() {
     try { localStorage.setItem('gitfighter-room', rooms.value); } catch { /* (private mode: this time only) */ }
     applyScene(rooms.value === 'random' ? randomScene() : +rooms.value);
   });
-  // sound and music (remembered): toggling Sound also turns Music on/off; turning Music on wakes audio
+  // sound (SFX + voiceover + ambience) and music (independent, remembered)
   const soundBtn = el('gf-sound'), musicBtn = el('gf-music');
   const syncAudioBtns = () => {
     soundBtn.setAttribute('aria-pressed', String(soundEnabled()));
@@ -881,16 +881,11 @@ export function initFighter() {
   };
   syncAudioBtns();
   soundBtn.addEventListener('click', () => {
-    const on = !soundEnabled();
-    setSound(on);
-    setMusic(on);
-    if (on) audioStart();
+    setSound(!soundEnabled());
     syncAudioBtns();
   });
   musicBtn.addEventListener('click', () => {
-    const on = !musicEnabled();
-    setMusic(on);
-    if (on && !soundEnabled()) { setSound(true); audioStart(); }
+    setMusic(!musicEnabled());
     syncAudioBtns();
   });
   el('gf-open').addEventListener('click', open);
