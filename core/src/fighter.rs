@@ -17,6 +17,10 @@ use std::f32::consts::PI;
 
 pub const HP: i32 = 100;
 const BLOCK_S: f64 = 3.0 * 86400.0;
+/// A wipe-out (a K.O.): the one wiped out held at least this many files this round, and now none
+/// (with fewer at stake, losing them all leaves a sliver of health: too little to be wiped out).
+pub const KO_MIN: u32 = 3;
+const SLIVER: i32 = 8;
 pub const METER_PER_COMMIT: i32 = 10;
 
 /// JavaScript's Math.round for the non-negative numbers here (half up)
@@ -188,11 +192,17 @@ pub struct State {
     pub round: u32,
     pub hits: [u32; 2],
     pub commits: [u32; 2],
+    /// the ground (files either has committed to in the fight): how many; how many of their own
+    /// each is still the last to have touched; and the most each has held this round (their
+    /// health is held ÷ that)
+    pub ground: u32,
+    pub held: [u32; 2],
+    pub peak: [u32; 2],
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { hp: [HP, HP], score: [0; 2], meter: [0; 2], rounds: [0; 2], round: 1, hits: [0; 2], commits: [0; 2] }
+        State { hp: [HP, HP], score: [0; 2], meter: [0; 2], rounds: [0; 2], round: 1, hits: [0; 2], commits: [0; 2], ground: 0, held: [0; 2], peak: [0; 2] }
     }
 }
 
@@ -224,13 +234,17 @@ pub struct Move {
     pub evade: u8,
     /// the hit's place in a combo (1: no combo)
     pub combo: u32,
+    /// of the other's files it changed, how many it deleted; and how old the newest of their work
+    /// it overwrote was (seconds; NaN: none)
+    pub gone: u32,
+    pub reply: f64,
     /// the state after the move
     pub st: State,
 }
 
 impl Move {
     fn marker(kind: Kind, ts: f64, st: State) -> Move {
-        Move { kind, w: 0, ts, commit: u32::MAX, n: 0, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: Vec::new(), heal: 0, evade: 0, combo: 1, st }
+        Move { kind, w: 0, ts, commit: u32::MAX, n: 0, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: Vec::new(), heal: 0, evade: 0, combo: 1, gone: 0, reply: f64::NAN, st }
     }
     pub fn dur(&self) -> f64 {
         self.kind.dur() + if self.ko { KO_EXTRA } else { 0.0 }
@@ -258,11 +272,13 @@ pub struct Fight {
     /// ordinary commits charge the meter without a move of their own (a fight's replay: only the
     /// exchanges, heals, fumbles and supers play)
     quiet: bool,
+    /// the files each fighter has committed to (those both have are the contested ground)
+    played: [std::collections::HashSet<u32>; 2],
 }
 
 impl Fight {
     pub fn new(a: u32, b: u32) -> Fight {
-        Fight { fighters: [a, b], owner: Vec::new(), counts: Vec::new(), st: State::default(), moves: vec![Move::marker(Kind::Round, f64::NAN, State::default())], over: false, stepped: 0, subjects: HashMap::new(), chain: None, from: 0, until: usize::MAX, quiet: false }
+        Fight { fighters: [a, b], owner: Vec::new(), counts: Vec::new(), st: State::default(), moves: vec![Move::marker(Kind::Round, f64::NAN, State::default())], over: false, stepped: 0, subjects: HashMap::new(), chain: None, from: 0, until: usize::MAX, quiet: false, played: Default::default() }
     }
 
     /// A fight over one stretch of the history, commits `from..until`: what came before sets the
@@ -295,7 +311,7 @@ impl Fight {
         if let (Some(w), false) = (w, self.over || ci < self.from) {
             let o = 1 - w;
             let foe = self.fighters[o];
-            let (mut hit, mut gone, mut defended) = (Vec::new(), 0u32, false);
+            let (mut hit, mut gone, mut defended, mut reply) = (Vec::new(), 0u32, false, f64::NAN);
             for &(p, act) in &c.changes {
                 if act == 0 {
                     continue;
@@ -309,10 +325,17 @@ impl Fight {
                         if c.ts - ts < BLOCK_S {
                             defended = true;
                         }
+                        if !(reply <= c.ts - ts) {
+                            reply = c.ts - ts;
+                        }
                     }
                     _ => {}
                 }
             }
+            // (the commit lands: who touched what last, and the contested ground, then each
+            // fighter's hold on it)
+            self.take(c, true);
+            let held = self.holdings();
             let mine = self.counts[c.author as usize];
             let theirs = self.counts.get(foe as usize).copied().unwrap_or(0);
             let rank = 1 + self.counts.iter().filter(|&&n| n > mine).count();
@@ -337,7 +360,7 @@ impl Fight {
             if !quiet {
                 st.score[w] += commit_points;
             }
-            let mut mv = Move { kind: Kind::Charge, w, ts: c.ts, commit: ci as u32, n, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: hit.iter().take(3).copied().collect(), heal: 0, evade: 0, combo: 1, st: *st };
+            let mut mv = Move { kind: Kind::Charge, w, ts: c.ts, commit: ci as u32, n, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: hit.iter().take(3).copied().collect(), heal: 0, evade: 0, combo: 1, gone, reply, st: *st };
             let super_ready = st.meter[w] >= 100;
             // (the move, and its damage before blocks and combos)
             let mut dmg = 0.0;
@@ -395,38 +418,39 @@ impl Fight {
                 };
                 self.chain = Some((w, c.ts, mv.combo));
                 dmg *= 1.0 + 0.15 * (mv.combo.min(4) - 1) as f64;
-                let dmg = (round(dmg) as i32).max(1);
-                mv.dmg = dmg;
-                st.hp[o] = (st.hp[o] - dmg).max(0);
+                // (the power of the blow (its size, the leaderboard, a combo) scores; the health
+                // it costs is the code the other lost)
+                let power_pts = (round(dmg) as i32).max(1);
+                let before = st.hp[o];
+                Self::hold(st, held);
+                let dmg = before - st.hp[o];
+                mv.dmg = dmg.max(0);
                 st.hits[w] += 1;
-                st.score[w] += dmg as i64 * 10 + if mv.combo > 1 { 50 * mv.combo as i64 } else { 0 };
+                st.score[w] += power_pts as i64 * 10 + if mv.combo > 1 { 50 * mv.combo as i64 } else { 0 };
                 // (taking a hit builds meter, as in the arcades)
                 st.meter[o] = (st.meter[o] + 4).min(100);
                 if mv.kind != Kind::Super {
                     st.meter[w] = (st.meter[w] + 3).min(100);
                 }
-                if st.hp[o] == 0 {
+                // a wipe-out: none of the files the other fought over (at least KO_MIN of them
+                // held this round) still last touched by them
+                if st.held[o] == 0 && st.peak[o] >= KO_MIN {
                     mv.ko = true;
+                    st.hp[o] = 0;
                     st.rounds[w] += 1;
                     mv.perfect = st.hp[w] == HP;
                     st.score[w] += 1000 + if mv.perfect { 2000 } else { 0 };
                 }
             } else {
                 self.chain = None;
+                // (no blow: what it did to the ground is still health, theirs: taking back files
+                // nobody holds heals, a typo fix or an undo heals or costs only that way)
+                let before = st.hp[w];
+                Self::hold(st, held);
+                mv.heal = st.hp[w] - before;
                 match mv.kind {
-                    Kind::Undo | Kind::Hotfix => {
-                        let before = st.hp[w];
-                        st.hp[w] = (st.hp[w] + mv.heal).min(HP);
-                        mv.heal = st.hp[w] - before;
-                        st.meter[w] = (st.meter[w] + METER_PER_COMMIT / 2).min(100);
-                    }
-                    Kind::Fumble => {
-                        // (you can't knock yourself out)
-                        let before = st.hp[w];
-                        st.hp[w] = (st.hp[w] - 2).max(1);
-                        mv.heal = st.hp[w] - before;
-                        st.meter[w] = (st.meter[w] + 5).min(100);
-                    }
+                    Kind::Undo | Kind::Hotfix => st.meter[w] = (st.meter[w] + METER_PER_COMMIT / 2).min(100),
+                    Kind::Fumble => st.meter[w] = (st.meter[w] + 5).min(100),
                     _ if quiet => {}
                     _ => st.meter[w] = (st.meter[w] + METER_PER_COMMIT).min(100),
                 }
@@ -440,18 +464,83 @@ impl Fight {
                 self.moves.push(mv);
             }
             if ko {
+                // (the next round: each starts from what they hold now)
                 self.chain = None;
                 st.round += 1;
+                st.peak = st.held;
                 st.hp = [HP, HP];
                 self.moves.push(Move::marker(Kind::Round, c.ts, *st));
+            }
+        } else {
+            self.take(c, ci >= self.from && !self.over);
+            if ci + 1 == self.from {
+                // (where the fight starts: what each holds is their full health)
+                let (ground, held) = self.holdings();
+                self.st.ground = ground;
+                self.st.held = held;
+                self.st.peak = held;
+                self.st.hp = [HP, HP];
+            } else if ci >= self.from && !self.over {
+                // (a third author: the ground shifts under them)
+                let held = self.holdings();
+                Self::hold(&mut self.st, held);
             }
         }
         if !c.msg.is_empty() {
             self.subjects.insert(c.msg.clone(), c.author);
         }
-        // who touched each file last (everyone's commits count: a third author frees a file)
+    }
+
+    /// A commit lands. In the fight, the files it changes join its author's stake, and any of
+    /// the other's it changes join theirs (what's taken from you was yours); the most each holds
+    /// counts what they held just before it. Then who touched each file last (everyone's commits
+    /// count: a third author takes a file from both).
+    fn take(&mut self, c: &Commit, in_fight: bool) {
+        let k = self.fighters.iter().position(|&f| f == c.author);
+        if let (Some(k), true) = (k, in_fight) {
+            for &(p, _) in &c.changes {
+                self.played[k].insert(p);
+                if let Some((who, _)) = self.owner[p as usize] {
+                    if who == self.fighters[1 - k] {
+                        self.played[1 - k].insert(p);
+                    }
+                }
+            }
+            let (_, before) = self.holdings();
+            for j in 0..2 {
+                self.st.peak[j] = self.st.peak[j].max(before[j]);
+            }
+        }
         for &(p, act) in &c.changes {
             self.owner[p as usize] = if act == 2 { None } else { Some((c.author, c.ts)) };
+        }
+    }
+
+    /// The ground (every file in either fighter's stake) and each one's hold on their stake: how
+    /// many of those files they're still the last to have touched.
+    fn holdings(&self) -> (u32, [u32; 2]) {
+        let mut held = [0u32; 2];
+        for k in 0..2 {
+            held[k] = self.played[k].iter().filter(|&&p| self.owner[p as usize].is_some_and(|(who, _)| who == self.fighters[k])).count() as u32;
+        }
+        let ground = (self.played[0].len() + self.played[1].iter().filter(|p| !self.played[0].contains(p)).count()) as u32;
+        (ground, held)
+    }
+
+    /// Health from the ground: each fighter's hold on it against the most they've held this round
+    /// (full while they've held none).
+    fn hold(st: &mut State, (ground, held): (u32, [u32; 2])) {
+        st.ground = ground;
+        st.held = held;
+        for k in 0..2 {
+            st.peak[k] = st.peak[k].max(held[k]);
+            st.hp[k] = if st.peak[k] == 0 {
+                HP
+            } else if held[k] == 0 && st.peak[k] < KO_MIN {
+                SLIVER
+            } else {
+                (HP as u32 * held[k] / st.peak[k]) as i32
+            };
         }
     }
 
@@ -485,83 +574,82 @@ impl Fight {
         &self.st
     }
 
-    /// Each fighter's numbers for the end card, over the moves so far.
+    /// Each fighter's numbers for the end card, in git's terms, over the moves so far.
     pub fn stats(&self) -> [Stats; 2] {
         let mut out = [Stats::default(); 2];
-        let mut taken = [0i32; 2];
         for m in &self.moves {
             if m.commit == u32::MAX {
                 continue;
             }
             let st = &mut out[m.w];
-            st.moves += 1;
             match m.kind {
                 Kind::Rebase => st.rebases += 1,
                 Kind::ForcePush => st.force_pushes += 1,
                 Kind::Revert => st.reverts += 1,
-                Kind::Super => st.supers += 1,
-                Kind::Undo | Kind::Hotfix => st.healed += m.heal.max(0) as u32,
-                Kind::Fumble => st.fumbles += 1,
+                Kind::Undo => st.undos += 1,
+                Kind::Hotfix => st.hotfixes += 1,
+                Kind::Fumble => st.typo_fixes += 1,
                 _ => {}
             }
-            if m.kind.attack() {
-                st.attacks += 1;
+            if m.n > 0 {
+                st.overwrites += 1;
                 st.files += m.n;
+                st.deleted += m.gone;
+                st.best_streak = st.best_streak.max(m.combo);
                 if m.block {
-                    out[1 - m.w].blocked += 1;
-                } else {
-                    let st = &mut out[m.w];
-                    st.landed += 1;
-                    st.damage += m.dmg.max(0) as u32;
-                    st.best_hit = st.best_hit.max(m.dmg.max(0) as u32);
-                    st.best_combo = st.best_combo.max(m.combo);
-                    taken[1 - m.w] += m.dmg.max(0);
+                    st.edit_war += 1;
                 }
-                if m.ko {
-                    out[m.w].kos += 1;
-                    if m.perfect {
-                        out[m.w].perfects += 1;
-                    }
+                if m.reply.is_finite() && (st.fastest_reply < 0.0 || m.reply < st.fastest_reply) {
+                    st.fastest_reply = m.reply;
                 }
+            }
+            if m.ko {
+                st.wipe_outs += 1;
             }
         }
         for k in 0..2 {
-            out[k].rounds = self.st.rounds[k];
-            out[k].score = self.st.score[k];
             out[k].commits = self.st.commits[k];
-            out[k].taken = taken[k].max(0) as u32;
+            out[k].held = self.st.held[k];
+            out[k].stake = self.played[k].len() as u32;
         }
         out
     }
 }
 
-/// A fighter's fight in numbers (the end card's).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// A fighter's fight in git's terms (the end card's).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stats {
-    pub rounds: u32,
-    pub score: i64,
+    /// their commits in the fight; those that changed the other's files, how many files, how
+    /// many of them deleted
     pub commits: u32,
-    /// their moves (each a commit), blows thrown and landed, damage dealt and taken, the
-    /// hardest hit and the longest combo
-    pub moves: u32,
-    pub attacks: u32,
-    pub landed: u32,
-    pub damage: u32,
-    pub taken: u32,
-    pub best_hit: u32,
-    pub best_combo: u32,
-    /// blows of the other's they blocked (or ducked, or jumped)
-    pub blocked: u32,
-    pub kos: u32,
-    pub perfects: u32,
-    /// files of the other's they overwrote
+    pub overwrites: u32,
     pub files: u32,
-    pub rebases: u32,
+    pub deleted: u32,
+    /// times they took every last file of the other's (rounds won)
+    pub wipe_outs: u32,
+    /// at the end: how many of the files they committed to (or had taken from them) are still
+    /// last touched by them, of how many
+    pub held: u32,
+    pub stake: u32,
+    /// overwrites of the other's work less than three days old (an edit war), and the quickest
+    /// (seconds since the other touched it; -1: none)
+    pub edit_war: u32,
+    pub fastest_reply: f64,
+    /// most overwrites in a row with no reply between (each within 30 minutes)
+    pub best_streak: u32,
     pub force_pushes: u32,
+    pub rebases: u32,
+    /// reverts of the other's commits; of their own
     pub reverts: u32,
-    pub supers: u32,
-    pub healed: u32,
-    pub fumbles: u32,
+    pub undos: u32,
+    pub hotfixes: u32,
+    pub typo_fixes: u32,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Stats { commits: 0, overwrites: 0, files: 0, deleted: 0, wipe_outs: 0, held: 0, stake: 0, edit_war: 0, fastest_reply: -1.0, best_streak: 0, force_pushes: 0, rebases: 0, reverts: 0, undos: 0, hotfixes: 0, typo_fixes: 0 }
+    }
 }
 
 // ------------------------------------------------------------ the fights in a history
@@ -1777,24 +1865,43 @@ fn draw_endo(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
     let hose = mat([0.03, 0.03, 0.03], LIT, 0.4);
     let red = Mat { glow: 3.0, ..mat([1.0, 0.04, 0.02], LIT, 0.0) };
     let pulse = 0.7 + 0.5 * (o.time * 4.0).sin().abs();
-    // the legs: a femur (its head in the hip's socket, the shaft, two condyles at the knee), the
-    // kneecap's plate, a tibia and a thinner fibula, the ankle's joint, a foot of five rays
+    // the legs: a femur (its head in the hip's socket, the shaft), the knee's hinge, a tibia and a
+    // thinner fibula, the ankle's joint, a foot of five rays
     for (i, &(m, m2)) in r.legs.iter().enumerate() {
         let out = if i == 0 { -1.0 } else { 1.0 };
         p.el(&m, [0.0; 3], [0.085, 0.085, 0.085], chrome); // (the femur's head)
         p.el(&m, [-0.01, -0.03, out * 0.05], [0.06, 0.07, 0.06], chrome); // (the trochanter)
-        p.bar(&m, [0.0, -0.02, out * 0.03], [0.008, -0.38, 0.0], 0.055, chrome);
-        for dz in [-0.03f32, 0.03] {
-            p.el(&m2, [-0.005, 0.035, dz], [0.06, 0.07, 0.055], chrome); // (the condyles)
+        p.bar(&m, [0.0, -0.02, out * 0.03], [0.004, -0.36, 0.0], 0.055, chrome);
+        // the knee: a hinge. The femur ends in a fork (its condyles, either side) round a lug on
+        // the tibia's head, an axle through all three with its bolt heads showing; a kneecap in
+        // front, riding on the joint
+        p.bx(&m, [0.0, -0.37, 0.0], [0.07, 0.04, 0.12], chrome); // (the fork's bridge)
+        for dz in [-0.045f32, 0.045] {
+            p.bx(&m, [0.0, -0.405, dz], [0.07, 0.07, 0.022], chrome);
+            p.put(CYL, &rx(&tr(&m2, 0.0, 0.0, dz), PI / 2.0), [0.0; 3], [0.075, 0.022, 0.075], chrome); // (a condyle)
         }
-        p.axle(&m2, [0.0, 0.0, 0.0], 0.05, 0.13, dark);
-        p.bx(&m2, [0.05, 0.02, 0.0], [0.025, 0.07, 0.06], steel); // (the kneecap)
-        p.bx(&m2, [-0.02, -0.03, 0.0], [0.07, 0.06, 0.12], steel); // (the tibia's plateau)
-        p.bar(&m2, [0.012, -0.04, 0.0], [0.004, -0.41, 0.0], 0.045, chrome); // (tibia)
-        p.bar(&m2, [-0.025, -0.06, out * 0.035], [-0.02, -0.4, out * 0.03], 0.022, chrome); // (fibula)
-        // (the knee's extensor down the thigh's front; the calf's from behind the knee to the heel)
-        p.piston(world(&m, [0.065, -0.07, 0.0]), world(&m2, [0.06, -0.1, 0.0]), 0.29, 0.024, dark, chrome);
-        p.piston(world(&m2, [-0.06, -0.04, 0.0]), world(&foot_of(r, &m2), [-0.06, -0.02, 0.0]), 0.26, 0.026, dark, chrome);
+        p.axle(&m2, [0.0; 3], 0.032, 0.13, dark);
+        for dz in [-0.068f32, 0.068] {
+            p.put(CYL, &rx(&tr(&m2, 0.0, 0.0, dz), PI / 2.0), [0.0; 3], [0.045, 0.012, 0.045], steel); // (bolt heads)
+        }
+        p.put(CYL, &rx(&m2, PI / 2.0), [0.0; 3], [0.06, 0.066, 0.06], steel); // (the tibia's lug)
+        p.bx(&m2, [0.0, -0.045, 0.0], [0.05, 0.06, 0.06], steel);
+        p.el(&m2, [0.0, -0.075, 0.0], [0.085, 0.04, 0.1], chrome); // (the tibia's plateau)
+        // (the kneecap: halfway between the femur's front and the tibia's, as it rides the bend)
+        let (fa, fb) = (world(&m, [0.05, -0.44, 0.0]), world(&m2, [0.05, 0.0, 0.0]));
+        p.el(&I4, [(fa[0] + fb[0]) / 2.0, (fa[1] + fb[1]) / 2.0, (fa[2] + fb[2]) / 2.0], [0.045, 0.055, 0.05], chrome);
+        p.bar(&m2, [0.012, -0.09, 0.0], [0.004, -0.41, 0.0], 0.045, chrome); // (tibia)
+        p.bar(&m2, [-0.025, -0.09, out * 0.035], [-0.02, -0.4, out * 0.03], 0.022, chrome); // (fibula)
+        // (the knee's flexor behind the thigh to behind the tibia: it closes up as the knee bends;
+        // the calf's from behind the knee to the heel; each pin on a bracket back to its bone)
+        let (k0, k1) = ([-0.06, -0.14, 0.0], [-0.055, -0.13, 0.0]);
+        p.piston(world(&m, k0), world(&m2, k1), 0.2, 0.022, dark, chrome);
+        p.bar(&m, k0, [0.0, -0.14, 0.0], 0.03, steel);
+        p.bar(&m2, k1, [0.0, -0.13, 0.0], 0.03, steel);
+        let (c0, c1) = ([-0.06, -0.2, 0.0], [-0.06, -0.02, 0.0]);
+        let f = foot_of(r, &m2);
+        p.piston(world(&m2, c0), world(&f, c1), 0.14, 0.022, dark, chrome);
+        p.bar(&m2, c0, [0.0, -0.2, 0.0], 0.028, steel);
         p.bar(&m, [-0.045, -0.06, 0.0], [-0.05, -0.38, out * 0.02], 0.016, hose);
         p.bar(&m2, [-0.03, -0.1, out * 0.05], [-0.04, -0.38, out * 0.03], 0.013, hose);
         let f = foot_of(r, &m2);
@@ -3452,10 +3559,11 @@ mod tests {
         assert_eq!(m.kind, Kind::Punch);
         assert_eq!(m.w, 1);
         assert_eq!(m.n, 1);
-        // 1 file: (4 + 3) × power; bob is level with ann (not ahead) and joint first: 1.25
-        assert_eq!(m.dmg, 9);
+        // (ann's stake is her 2 files; bob now holds one of them: half her health)
+        assert_eq!(m.dmg, 50);
         assert!(!m.block);
-        assert_eq!(f.state().hp, [HP - 9, HP]);
+        assert_eq!(f.state().hp, [50, HP]);
+        assert_eq!(f.state().held, [1, 1]);
     }
 
     #[test]
@@ -3463,8 +3571,12 @@ mod tests {
         let h = hist(&[(0.0, "ann", &[("a.rs", 0)]), (3600.0, "bob", &[("a.rs", 1)])]);
         let mut f = Fight::new(0, 1);
         f.catch_up(&h);
+        // (an edit war: her work was an hour old; the file still changes hands)
         assert!(f.moves[2].block);
-        assert!(f.moves[2].dmg < 9);
+        assert_eq!(f.moves[2].reply, 3600.0);
+        // (one file at stake: losing it leaves a sliver, not a wipe-out)
+        assert!(!f.moves[2].ko);
+        assert_eq!(f.state().hp[0], SLIVER);
     }
 
     #[test]
@@ -3490,11 +3602,11 @@ mod tests {
 
     #[test]
     fn a_knockout_starts_a_new_round_and_the_end_decides() {
+        // (ann takes every one of bob's files: a wipe-out)
         let mut h = History::default();
-        h.add(0.0, "bob", &[("x", 0)]);
-        for i in 0..200 {
-            h.add(1.0 + i as f64, "ann", &[("y", 1)]);
-        }
+        h.add(0.0, "bob", &[("x", 0), ("y", 0), ("z", 0)]);
+        h.add(86400.0 * 10.0, "ann", &[("x", 1), ("y", 1)]);
+        h.add(86400.0 * 20.0, "ann", &[("z", 2)]);
         let mut f = Fight::new(0, 1);
         f.catch_up(&h);
         f.finish();
@@ -3571,8 +3683,10 @@ mod tests {
             h.add(i as f64 * 3600.0, if i % 2 == 1 { "bob" } else { "ann" }, &[("Cargo.lock", 1)]);
         }
         assert!(find_fights(&h).is_empty());
+        // (bob holds none of the files he fought over: ann took a.rs back, he deleted b.rs)
         let end = fight.moves.last().unwrap();
-        assert!(end.by_health && end.winner == 0);
+        assert!(end.by_health && end.winner == 1);
+        assert_eq!(end.st.held, [0, 1]);
     }
 
     #[test]
@@ -3804,26 +3918,29 @@ mod tests {
 
     #[test]
     fn the_end_card_counts_each_fighters_fight() {
+        // (in git's terms: commits, overwrites, files, wipe-outs, what's held at the end)
         let day = 86400.0;
-        let mut commits: Vec<(f64, &str, &[(&str, u8)])> = Vec::new();
-        for i in 0..30 {
-            let who = if i % 2 == 0 { "ann" } else { "bob" };
-            let files: &[(&str, u8)] = if i % 3 == 0 { &[("a.rs", 1), ("b.rs", 1), ("c.rs", 1)] } else { &[("a.rs", 1)] };
-            commits.push((i as f64 * 2.0 * day, who, files));
-        }
-        let h = hist(&commits);
+        let mut h = History::default();
+        h.add(0.0, "ann", &[("a.rs", 0), ("b.rs", 0), ("c.rs", 0)]);
+        h.add(1.0 * day, "bob", &[("a.rs", 1)]);
+        h.add(5.0 * day, "ann", &[("a.rs", 1)]);
+        h.add(6.0 * day, "bob", &[("a.rs", 1), ("b.rs", 2), ("c.rs", 1)]);
         let mut f = Fight::new(0, 1);
         f.catch_up(&h);
         f.finish();
-        let st = f.stats();
-        for k in 0..2 {
-            assert!(st[k].moves > 0);
-            assert!(st[k].landed + st[1 - k].blocked <= st[k].attacks);
-            assert_eq!(st[k].rounds, f.state().rounds[k]);
-        }
-        let dealt: u32 = st.iter().map(|s| s.damage).sum();
-        let taken: u32 = st.iter().map(|s| s.taken).sum();
-        assert_eq!(dealt, taken);
+        let [ann, bob] = f.stats();
+        assert_eq!((ann.commits, bob.commits), (2, 2));
+        assert_eq!((ann.overwrites, bob.overwrites), (1, 2));
+        assert_eq!((ann.files, bob.files), (1, 4));
+        assert_eq!(bob.deleted, 1);
+        // (bob's second commit takes the last of ann's three files: a wipe-out)
+        assert_eq!((ann.wipe_outs, bob.wipe_outs), (0, 1));
+        assert_eq!((ann.held, ann.stake), (0, 3));
+        assert_eq!((bob.held, bob.stake), (2, 3));
+        // (bob overwrote ann's day-old work, ann his four-day-old)
+        assert_eq!(bob.fastest_reply, 1.0 * day);
+        assert_eq!(ann.fastest_reply, 4.0 * day);
+        assert_eq!((ann.edit_war, bob.edit_war), (0, 2));
     }
 
     #[test]
@@ -3971,7 +4088,7 @@ mod tests {
         // a force push: 25 of the other's files at once
         let f = fight_of(&[("ann", "start", false, &adds), ("bob", "rewrite everything", false, &edits)]);
         assert_eq!(f.moves[2].kind, Kind::ForcePush);
-        assert!(f.moves[2].dmg >= 25 && !f.moves[2].block);
+        assert!(f.moves[2].dmg == HP && f.moves[2].ko && !f.moves[2].block);
         // a revert of the other's commit hits; of your own, it heals
         let f = fight_of(&[
             ("ann", "add a", false, &[("a.rs", 0)]),
@@ -3980,7 +4097,7 @@ mod tests {
             ("bob", "Revert \"Revert \"edit a\"\"", false, &[("b.rs", 0)]),
         ]);
         assert_eq!(f.moves[3].kind, Kind::Revert);
-        assert!(f.moves[3].dmg >= 10);
+        assert!(f.moves[3].dmg > 0);
         // (bob's revert of ann's revert is an attack too)
         assert_eq!(f.moves[4].kind, Kind::Revert);
         let f = fight_of(&[
@@ -3990,19 +4107,20 @@ mod tests {
             ("bob", "add c", false, &[("c.rs", 0)]),
             ("bob", "Revert \"add c\"", false, &[("c.rs", 2)]),
         ]);
+        // (a typo fix and an undo: their health moves only with the files they hold)
         assert_eq!(f.moves[3].kind, Kind::Fumble);
-        assert_eq!(f.moves[3].heal, -2);
         assert_eq!(f.moves[5].kind, Kind::Undo);
-        assert!(f.moves[5].heal > 0 && f.moves[5].st.hp[1] <= HP);
+        assert!(f.moves[5].heal <= 0 && f.moves[5].st.hp[1] <= HP);
         // a rebased commit dashes in out of the past; a hotfix heals
         let f = fight_of(&[
-            ("ann", "a", false, &[("a.rs", 0)]),
-            ("bob", "b", true, &[("b.rs", 0)]),
+            ("ann", "a", false, &[("a.rs", 0), ("a2.rs", 0)]),
+            ("bob", "b", true, &[("a.rs", 1), ("b.rs", 0)]),
             ("ann", "a2", false, &[("b.rs", 1)]),
             ("bob", "Hotfix: crash on start", false, &[("c.rs", 0)]),
         ]);
         assert_eq!(f.moves[2].kind, Kind::Rebase);
-        assert!(f.moves[2].dmg >= 6);
+        assert!(f.moves[2].dmg > 0);
+        // (ann took b.rs: bob held one of his two; the hotfix's new file makes it two of two)
         assert_eq!(f.moves[4].kind, Kind::Hotfix);
         assert!(f.moves[4].heal > 0);
     }
@@ -4019,7 +4137,8 @@ mod tests {
         f.catch_up(&h);
         let combos: Vec<u32> = f.moves.iter().filter(|m| m.kind.attack()).map(|m| m.combo).collect();
         assert_eq!(combos, [1, 2, 3]);
-        assert!(f.moves[4].dmg > f.moves[2].dmg);
+        // (the third takes the last of bob's three files: a wipe-out)
+        assert!(f.moves[4].ko && !f.moves[2].ko);
     }
 
     #[test]

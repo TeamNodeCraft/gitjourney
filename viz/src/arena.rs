@@ -1010,15 +1010,17 @@ impl Arena {
         // (then the move's heal (negative: a fumble's cost), its place in a combo, and how a blocked
         // blow was got out of the way of: 1 ducked, 2 jumped)
         o.extend([h.mv.map_or(0.0, |m| m.heal as f64), h.mv.map_or(1.0, |m| m.combo as f64), h.mv.map_or(0.0, |m| m.evade as f64)]);
+        // (then the files each holds, and the most they've held this round: their health)
+        o.extend([s.held[0] as f64, s.held[1] as f64, s.peak[0] as f64, s.peak[1] as f64]);
         o
     }
-    /// Each fighter's numbers for the end card, as JSON: [{rounds, score, …}, {…}].
+    /// Each fighter's numbers for the end card, in git's terms, as JSON: [{commits, overwrites, …}, {…}].
     pub fn final_stats(&self) -> String {
         let Some(f) = self.game.fight() else { return "[]".into() };
         let one = |s: &gitjourney_core::fighter::Stats| {
             format!(
-                r#"{{"rounds":{},"score":{},"commits":{},"moves":{},"attacks":{},"landed":{},"damage":{},"taken":{},"bestHit":{},"bestCombo":{},"blocked":{},"kos":{},"perfects":{},"files":{},"rebases":{},"forcePushes":{},"reverts":{},"supers":{},"healed":{},"fumbles":{}}}"#,
-                s.rounds, s.score, s.commits, s.moves, s.attacks, s.landed, s.damage, s.taken, s.best_hit, s.best_combo, s.blocked, s.kos, s.perfects, s.files, s.rebases, s.force_pushes, s.reverts, s.supers, s.healed, s.fumbles
+                r#"{{"commits":{},"overwrites":{},"files":{},"deleted":{},"wipeOuts":{},"held":{},"stake":{},"editWar":{},"fastestReply":{},"bestStreak":{},"forcePushes":{},"rebases":{},"reverts":{},"undos":{},"hotfixes":{},"typoFixes":{}}}"#,
+                s.commits, s.overwrites, s.files, s.deleted, s.wipe_outs, s.held, s.stake, s.edit_war, s.fastest_reply, s.best_streak, s.force_pushes, s.rebases, s.reverts, s.undos, s.hotfixes, s.typo_fixes
             )
         };
         let st = f.stats();

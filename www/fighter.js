@@ -252,7 +252,9 @@ function showHud(h) {
     el(`gf-meter${n}`).classList.toggle('full', v.meter[k] >= 100);
     el(`gf-score${n}`).textContent = String(v.score[k]).padStart(7, '0');
     el(`gf-wins${n}`).textContent = v.rounds[k] ? '★'.repeat(Math.min(v.rounds[k], 8)) + (v.rounds[k] > 8 ? ` ×${v.rounds[k]}` : '') : '';
-    el(`gf-commits${n}`).textContent = `${fmt.format(v.commits[k])} commits`;
+    // (their health is the files they hold: shown beside their commits)
+    const held = h[32 + k] ?? 0, most = h[34 + k] ?? 0;
+    el(`gf-commits${n}`).textContent = `${fmt.format(v.commits[k])} commits${most ? ` · ${held}/${most} files` : ''}`;
   }
 }
 
@@ -262,7 +264,8 @@ function caption(h) {
   const k = KIND[kind];
   if (k === 'final') {
     const st = h.slice(18);
-    const by = byRounds === 1 ? `on rounds · ${st[6]}–${st[7]}` : byRounds === 2 ? `on health left · ${st[0]} to ${st[1]}` : `on points · ${fmt.format(st[2])} vs ${fmt.format(st[3])}`;
+    const held = (k) => `${h[32 + k] ?? 0} of ${h[34 + k] ?? 0}`;
+    const by = byRounds === 1 ? `on wipe-outs · ${st[6]}–${st[7]}` : byRounds === 2 ? `on files held · ${held(0)} vs ${held(1)}` : `on points · ${fmt.format(st[2])} vs ${fmt.format(st[3])}`;
     return winner < 0 ? 'Level on rounds, health and points.' : by;
   }
   if (commit < 0) {
@@ -276,10 +279,10 @@ function caption(h) {
   const msg = msgs[commit] ?? '';
   const said = msg ? `“${msg.length > 90 ? msg.slice(0, 89) + '…' : msg}”` : '';
   if (k === 'charge') return `git commit · ${who} · meter +${METER_PER_COMMIT}  ${said}`;
-  const healed = heal > 0 ? `+${heal}` : 'already at full health';
-  if (k === 'undo') return `UNDO · ${who} reverted their own commit · ${healed}  ${said}`;
-  if (k === 'hotfix') return `HOTFIX · ${who} patches up · ${healed}  ${said}`;
-  if (k === 'fumble') return `OOPS · ${who} trips over their own commit · ${heal}  ${said}`;
+  const healed = heal > 0 ? ` · +${heal}` : heal < 0 ? ` · ${heal}` : '';
+  if (k === 'undo') return `UNDO · ${who} reverted their own commit${healed}  ${said}`;
+  if (k === 'hotfix') return `HOTFIX · ${who} patches up${healed}  ${said}`;
+  if (k === 'fumble') return `OOPS · ${who} trips over their own commit${healed}  ${said}`;
   const files = arena.move_files(i).split('\n').filter(Boolean);
   const them = n ? `${n === 1 ? 'a file' : `${fmt.format(n)} files`} of ${foe}’s${files[0] ? `: ${short(files[0])}${n > 1 ? ' …' : ''}` : ''}` : '';
   const what = {
@@ -290,7 +293,8 @@ function caption(h) {
   const tag = { punch: 'EDIT', kick: 'REFACTOR', sweep: 'git rm', special: 'BIG DIFF', super: 'SUPER', rebase: 'git rebase', forcepush: 'git push --force', revert: 'git revert' }[k];
   const evade = h[31] ?? 0;
   const how = !block ? '' : evade === 1 ? ` (${foe} ducked)` : evade === 2 ? ` (${foe} jumped it)` : ' (blocked)';
-  return `${tag} · ${who} ${what} · −${dmg}${how}${combo > 1 ? ` · ${combo} HIT COMBO` : ''}  ${said}`;
+  const wiped = h[9] ? ` · took the last of ${foe}’s files: WIPED OUT` : '';
+  return `${tag} · ${who} ${what} · −${dmg}${how}${combo > 1 ? ` · ${combo} HIT COMBO` : ''}${wiped}  ${said}`;
 }
 
 function announce(h) {
@@ -299,7 +303,7 @@ function announce(h) {
   const k = KIND[kind];
   let text = '', cls = '';
   if (k === 'round') { text = s < 1.1 ? `ROUND ${round}` : s < 1.9 ? 'FIGHT!' : ''; cls = s < 1.1 ? '' : 'go'; }
-  else if (ko && s > dur - KO_EXTRA) { text = perfect ? 'PERFECT K.O.' : 'K.O.'; cls = 'ko'; }
+  else if (ko && s > dur - KO_EXTRA) { text = perfect ? 'PERFECT WIPE-OUT' : 'K.O. · WIPED OUT'; cls = 'ko'; }
   else if (k === 'final') { text = winner < 0 ? 'DRAW GAME' : `${names[winner]} WINS`; cls = s > CARD_AT - 0.4 ? 'win top' : 'win'; }
   else if (k === 'super' && s < 0.6) { text = 'SUPER!'; cls = 'super'; }
   else if (k === 'forcepush' && s < 1.0) { text = 'FORCE PUSH!'; cls = 'ko'; }
@@ -316,24 +320,28 @@ function announce(h) {
 
 /** The end card: each fighter's fight in numbers, the better of each in gold. Rows come in one
  *  after another and count up, on the fight's clock (paused, it waits; scrubbed back, it goes). */
+const ago = (sec) => {
+  if (!(sec >= 0)) return '—';
+  const m = sec / 60, h = m / 60, d = h / 24;
+  return d >= 2 ? `${Math.round(d)} days` : h >= 2 ? `${Math.round(h)} h` : m >= 2 ? `${Math.round(m)} min` : `${Math.round(sec)} s`;
+};
+// [label, value, extra text, lower is better, shown only if either has one, how to show it]
 const CARD_ROWS = [
-  ['Rounds', (s) => s.rounds],
-  ['Knockouts', (s) => s.kos, (s) => (s.perfects ? ` (${s.perfects} perfect)` : '')],
-  ['Damage dealt', (s) => s.damage],
-  ['Damage taken', (s) => s.taken, null, true],
-  ['Blows landed', (s) => s.landed, (s) => (s.attacks ? ` / ${s.attacks} · ${Math.round((100 * s.landed) / s.attacks)}%` : '')],
-  ['Hardest hit', (s) => s.bestHit],
-  ['Best combo', (s) => s.bestCombo, (s) => (s.bestCombo > 1 ? ' hits' : '')],
-  ['Blocked', (s) => s.blocked],
-  ['Files overwritten', (s) => s.files],
-  ['Force pushes', (s) => s.forcePushes, null, false, true],
-  ['Rebases', (s) => s.rebases, null, false, true],
-  ['Reverts', (s) => s.reverts, null, false, true],
-  ['Supers', (s) => s.supers, null, false, true],
-  ['Healed', (s) => s.healed, null, false, true],
-  ['Fumbles', (s) => s.fumbles, null, true, true],
-  ['Score', (s) => s.score],
+  ['Wipe-outs', (s) => s.wipeOuts],
+  ['Files held', (s) => s.held, (s) => ` / ${s.stake}`],
   ['Commits', (s) => s.commits],
+  ['Overwrites', (s) => s.overwrites],
+  ['Their files changed', (s) => s.files],
+  ['Their files deleted', (s) => s.deleted, null, false, true],
+  ['Overwrites within 3 days', (s) => s.editWar],
+  ['Fastest reply', (s) => (s.fastestReply < 0 ? Infinity : s.fastestReply), null, true, false, ago],
+  ['Overwrites in a row', (s) => s.bestStreak],
+  ['git push --force', (s) => s.forcePushes, null, false, true],
+  ['git rebase', (s) => s.rebases, null, false, true],
+  ['git revert (theirs)', (s) => s.reverts, null, false, true],
+  ['git revert (own)', (s) => s.undos, null, true, true],
+  ['Hotfixes', (s) => s.hotfixes, null, false, true],
+  ['Typo fixes', (s) => s.typoFixes, null, true, true],
 ];
 let card = null; // { index, stats, rows, winner }
 function endCard(h) {
@@ -363,7 +371,7 @@ function endCard(h) {
       top.append(c);
     }
     box.append(top);
-    const made = rows.map(([name, get, extra, lowWins, minor]) => {
+    const made = rows.map(([name, get, extra, lowWins, minor, show]) => {
       const row = document.createElement('div');
       row.className = `gf-row${minor ? ' minor' : ''}`;
       const v = [get(stats[0]), get(stats[1])];
@@ -381,7 +389,7 @@ function endCard(h) {
       mid.textContent = name;
       row.append(cells[0].c, mid, cells[1].c);
       box.append(row);
-      return { row, cells, v };
+      return { row, cells, v, show };
     });
     const foot = document.createElement('div');
     foot.className = 'gf-foot';
@@ -391,12 +399,13 @@ function endCard(h) {
     box.hidden = false;
   }
   const t = s - CARD_AT;
-  card.rows.forEach(({ row, cells, v }, j) => {
+  card.rows.forEach(({ row, cells, v, show }, j) => {
     const at = 0.25 + j * ROW_EVERY;
     row.classList.toggle('on', t >= at);
     const k = Math.min(1, Math.max(0, (t - at) / COUNT_S));
     const e = 1 - (1 - k) ** 3;
-    cells.forEach(({ b }, n) => { const shown = fmt.format(Math.round(v[n] * e)); if (b.textContent !== shown) b.textContent = shown; });
+    // (counts count up; a time is shown as it is)
+    cells.forEach(({ b }, n) => { const shown = show ? (t >= at ? show(Number.isFinite(v[n]) ? v[n] : -1) : '') : fmt.format(Math.round(v[n] * e)); if (b.textContent !== shown) b.textContent = shown; });
   });
   card.foot.classList.toggle('on', t >= 0.25 + card.rows.length * ROW_EVERY + 0.3);
 }

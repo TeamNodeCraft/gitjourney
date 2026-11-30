@@ -53,8 +53,8 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   each fight's two authors, exchanges, hits each way, dates and the files fought over; filter it by
   player, opponent or file, and sort it (most exchanges, closest, latest, earliest, longest).
   A replay plays just that stretch, with who owns what and the leaderboard as they stood when it
-  began; ordinary commits in it neither score nor charge, so the exchanges decide it (rounds, then
-  health left, then points). In a room of your choosing: Server room, Basement, Coffee shop, Bedroom,
+  began; ordinary commits in it neither score nor charge, so the exchanges decide it (wipe-outs,
+  then files held, then points). In a room of your choosing: Server room, Basement, Coffee shop, Bedroom,
   Gaming PC or Rooftop (a sunny "San Francisco" behind a parapet, a backdrop a little too flat
   to be true). Every contributor has a fighter of their own, the same each time, all from
   their name: height and build; an outfit (a gi with or without sleeves, a tank top and cargo
@@ -109,8 +109,15 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   of the cycle, the body rising over it and dipping when both are down), bobbing and weaving and
   shuffling between blows, and a blocked blow often ducked under (or a sweep jumped over). Each of their commits is a move: changing or deleting files the other
   touched last is an attack (a punch, a kick from 3 files, a blast from 8, a sweep when it is
-  mostly deletions), harder for whoever is higher on the leaderboard at that moment; a file its
-  owner touched in the last 3 days is blocked. Other commits charge the super meter (10 commits),
+  mostly deletions), scoring more for whoever is higher on the leaderboard at that moment; a file
+  its owner touched in the last 3 days is an edit war (the blow is blocked, ducked or jumped, but
+  the file still changes hands). **Health is code**: each fighter's stake is the files they've
+  committed to in the fight, and any of theirs the other changed; their health is how many of
+  those they're still the last to have touched, against the most they've held this round (the
+  HUD shows it beside their commits, as files held). A blow costs exactly the files it took. A
+  **K.O. is a wipe-out**: a commit that leaves the other last-touching none of their files (with
+  at least 3 held that round; with fewer at stake, losing them all leaves a sliver). Taking back
+  files nobody holds (deleted ones, new ones) heals. Other commits charge the super meter (10 commits),
   and a full meter makes the next commit a super. Git itself has moves: **git rebase** (a commit
   older than the one before it in history's order (a day, in a patch; an hour, against its
   parent locally) was placed there later, rebased or cherry-picked: it dashes in out of the past,
@@ -118,20 +125,24 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   in the message: an energy orb forms between the palms, crackling, and flies; it bursts with
   a white flash, time held, the camera punching in and shaking, shockwave rings across the
   floor, a pillar of light, debris and sparks), **git revert** (reverting the other's commit, by
-  its subject; reverting your own is an **undo** that heals), **hotfix** (hotfix, urgent, critical,
-  security: heals), **oops** ("fix typo", "oops", "fixup!", "forgot…": a stumble that costs a
-  little), and **combos** (attacks with no reply between, within 30 minutes: each hit harder). Points come from commits and hits; a K.O. wins
-  a round, and the history's end decides on rounds, then points. A knockdown is physics: the
+  its subject; reverting your own is an **undo**), **hotfix** (hotfix, urgent, critical,
+  security), **oops** ("fix typo", "oops", "fixup!", "forgot…": a stumble), whose health moves
+  only with the files they hold, and **combos** (overwrites with no reply between, within 30
+  minutes). Points come from commits and hits; a wipe-out wins a round, and the history's end
+  decides on wipe-outs, then files held, then points. A knockdown is physics: the
   body tips back over its heels under gravity, the knees giving way, lands on its back, bounces
   and settles, the feet sliding back under friction, the arms, legs and head lagging behind and
   flopping on impact (damped springs); integrated from the blow each time, so scrubbing to any
-  moment shows the same fall. The final bell is a scene of its own: the loser goes down (or stays
+  moment shows the same fall. The elite endoskeleton's knee is a hinge: a fork on the femur
+  round a lug on the tibia, an axle and its bolts through them, a kneecap riding the bend, the
+  knee's and calf's pistons behind the leg on brackets. The final bell is a scene of its own: the loser goes down (or stays
   down), a winner who was down gets up; the room dims and a spotlight comes up on them, the
   camera swings round low to their front, confetti comes down, they raise a fist, pump it, hop;
   then the fight's stats come up beside them, row by row, counting up, the better of each in
-  gold (rounds, knockouts, damage dealt and taken, blows landed and the hit rate, the hardest
-  hit, the best combo, blocks, files overwritten, force pushes, rebases, reverts, supers, healing,
-  fumbles, score, commits). Rust throughout:
+  gold, all from git: wipe-outs, files held at the end (of their stake), commits, overwrites, the
+  other's files changed and deleted, overwrites of work under 3 days old, the fastest reply (how
+  soon after the other touched a file they overwrote it), the most overwrites in a row, force
+  pushes, rebases, reverts of the other's and of their own, hotfixes and typo fixes. Rust throughout:
   `core/src/fighter.rs` holds the rules (plain functions of the history, tested; the same
   history gives the same fight, so the scrubber jumps anywhere), the fight's playback and each
   frame's scene (the fighters' poses, the rooms, the effects), and `viz/src/arena.rs` draws it
