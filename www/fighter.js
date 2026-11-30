@@ -46,6 +46,12 @@ async function ensureArena() {
   if (!creating) {
     creating = (async () => {
       viz = await loadViz();
+      // (the people's bodies: MakeHuman's, fitted to each fighter; until it's here, or if it can't
+      // be had, the procedural ones)
+      fetch('fighter-body.bin')
+        .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`status ${r.status}`))))
+        .then((b) => viz.set_human_base(new Uint8Array(b)))
+        .catch((e) => console.warn('gitFighter: the MakeHuman bodies could not be loaded, so the procedural ones stay:', e));
       sizeCanvas();
       const a = await viz.create_arena(el('gf-canvas'));
       a.set_room(scene);

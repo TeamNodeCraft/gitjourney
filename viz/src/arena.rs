@@ -6,13 +6,17 @@
 //! additive glows. The shader lights each room physically (GGX/Smith/Schlick, its key light,
 //! ambient and point lights, reflections blurred by roughness), with procedural material maps
 //! (roughness, bumps, cavities) and ambient occlusion, paints the sky, and tone-maps (ACES).
-//! 4× multisampled.
+//! 4× multisampled. Each room's still, far scenery (its walls, ceiling, skyline, sky) is baked
+//! once into a cube from the middle of the stage (colour, and distance in alpha) and drawn as a
+//! skybox: each pixel's ray marched against the stored distances, so it keeps its perspective as
+//! the camera moves, its depth written so the rest goes in front or behind; shiny things reflect
+//! it. What moves, and what's near the fighters, is drawn as itself every frame.
 //!
 //! The page (www/fighter.js) makes an Arena with `create_arena(canvas)`, feeds it the history
 //! with `add_commit`, starts a fight, and calls `frame(dt)` from requestAnimationFrame; the HUD
 //! (bars, names, announcer) is HTML over the canvas, from `hud()`.
 
-use gitjourney_core::fighter::{Game, Kind, Part, SkinVert, BONE_TOTAL, MAX_FIGHTERS, MESHES, ROOMS};
+use gitjourney_core::fighter::{invert, Env, Game, Kind, Part, SkinVert, BONE_TOTAL, MAX_FIGHTERS, MESHES, ROOMS, WORLD_AT};
 use wasm_bindgen::prelude::*;
 
 const SHADER: &str = r#"
@@ -27,8 +31,70 @@ struct U {
     lights: array<vec4<f32>, 8>,
     light_cols: array<vec4<f32>, 8>,
     occ: array<vec4<f32>, 16>,
+    stage: vec4<f32>,
+    /// the baked world (the skybox): x 1 while baking it (the colour out unfinished, linear, its
+    /// distance in alpha), y how bright it's drawn, z 1 once there is one
+    bake: vec4<f32>,
+    /// the camera's view-projection inverted, and where the world was baked from
+    ivp: mat4x4<f32>,
+    cap: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
+/// the baked world: the room's still, far scenery seen from u.cap, its colour (linear) and in
+/// alpha how far away it is (far: the sky)
+@group(0) @binding(1) var world_cube: texture_cube<f32>;
+@group(0) @binding(2) var world_samp: sampler;
+
+/// where a ray from o along d meets the baked world (and how far it is from u.cap there): the
+/// cube's stored distances searched along the ray, each step the point on the ray as far from
+/// u.cap as the cube says the world is in that point's direction (exact for a wall; close
+/// enough for the things standing about)
+fn world_hit(o: vec3<f32>, d: vec3<f32>, steps: i32) -> vec4<f32> {
+    let oc = o - u.cap.xyz;
+    let b = dot(d, oc);
+    let c0 = dot(oc, oc);
+    var q = d;
+    var t = 0.0;
+    var dd = 0.0;
+    for (var k = 0; k < steps; k++) {
+        dd = textureSampleLevel(world_cube, world_samp, q, 0.0).a;
+        t = -b + sqrt(max(b * b - c0 + dd * dd, 0.0));
+        let p = oc + d * t;
+        q = p / max(length(p), 0.0001);
+    }
+    return vec4<f32>(u.cap.xyz + oc + d * t, dd);
+}
+
+/// whether a point (from u.cap) lies beyond the baked world in its direction, and by how much
+fn world_past(p: vec3<f32>) -> f32 {
+    let l = length(p);
+    return l - textureSampleLevel(world_cube, world_samp, p / max(l, 0.0001), 0.0).a;
+}
+
+/// where a ray from o along d first meets the baked world, marched: steps growing along it
+/// (the world runs from a few metres to the horizon) until a step goes from in front of it to
+/// beyond it, then halved in between; true depth edges stay sharp, nothing smears behind a near
+/// thing. Never meeting it: the sky (w 1e4).
+fn world_trace(o: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
+    let oc = o - u.cap.xyz;
+    var t0 = 0.0;
+    var before = world_past(oc) < 0.0;
+    var t1 = 0.25;
+    for (var k = 0; k < 40; k++) {
+        let past = world_past(oc + d * t1);
+        if (past >= 0.0 && before) {
+            for (var j = 0; j < 7; j++) {
+                let tm = 0.5 * (t0 + t1);
+                if (world_past(oc + d * tm) >= 0.0) { t1 = tm; } else { t0 = tm; }
+            }
+            return vec4<f32>(u.cap.xyz + oc + d * t1, 0.0);
+        }
+        before = past < 0.0;
+        t0 = t1;
+        t1 = t1 * 1.22 + 0.1;
+    }
+    return vec4<f32>(u.cap.xyz + oc + d * 1.0e4, 1.0e4);
+}
 
 struct VI {
     @location(0) pos: vec3<f32>,
@@ -80,7 +146,9 @@ fn vs(i: VI) -> VO {
 }
 
 // the skinned bodies: each vertex follows up to four bones (their pose × their bind pose⁻¹)
-@group(1) @binding(0) var<uniform> bones: array<mat4x4<f32>, 72>;
+@group(1) @binding(0) var<uniform> bones: array<mat4x4<f32>, 96>;
+// (the fighter's slot its corrective shapes' activations come in: core's CORR_SLOT)
+const CORR_SLOT: i32 = 22;
 
 struct SI {
     @location(0) pos: vec3<f32>,
@@ -94,15 +162,38 @@ struct SI {
     @location(8) m3: vec4<f32>,
     @location(9) color: vec4<f32>,
     @location(10) p: vec4<f32>,
+    @location(11) corr: vec4<f32>,
 };
 
 @vertex
 fn vs_skin(i: SI) -> VO {
     let base = i32(i.p.w + 0.5);
-    let sk = bones[base + i32(i.bi.x + 0.5)] * i.bw.x + bones[base + i32(i.bi.y + 0.5)] * i.bw.y
-        + bones[base + i32(i.bi.z + 0.5)] * i.bw.z + bones[base + i32(i.bi.w + 0.5)] * i.bw.w;
-    let lp = sk * vec4<f32>(i.pos, 1.0);
-    let ln = (sk * vec4<f32>(i.nor, 0.0)).xyz;
+    // (its corrective blend shape: its move in the bind pose, times how far the joint that drives
+    // it is bent, sent in the fighter's corrective slot (CORR_SLOT))
+    var act = bones[base + CORR_SLOT];
+    let dr = i32(floor(i.corr.w + 0.5));
+    var a = 0.0;
+    if (dr >= 0 && dr < 16) { a = act[u32(dr) / 4u][u32(dr) % 4u]; }
+    let p0 = i.pos + i.corr.xyz * a;
+    // dual-quaternion skinning: the bones' rotations blended as rotations (each bone's unit dual
+    // quaternion, core's dual_quat; each taken the same way round as the first), so a joint turned
+    // far keeps its volume; then the fighter's scale
+    let b0 = bones[base + i32(i.bi.x + 0.5)];
+    let b1 = bones[base + i32(i.bi.y + 0.5)];
+    let b2 = bones[base + i32(i.bi.z + 0.5)];
+    let b3 = bones[base + i32(i.bi.w + 0.5)];
+    let s1 = select(-1.0, 1.0, dot(b0[0], b1[0]) >= 0.0);
+    let s2 = select(-1.0, 1.0, dot(b0[0], b2[0]) >= 0.0);
+    let s3 = select(-1.0, 1.0, dot(b0[0], b3[0]) >= 0.0);
+    var qr = b0[0] * i.bw.x + b1[0] * (i.bw.y * s1) + b2[0] * (i.bw.z * s2) + b3[0] * (i.bw.w * s3);
+    var qd = b0[1] * i.bw.x + b1[1] * (i.bw.y * s1) + b2[1] * (i.bw.z * s2) + b3[1] * (i.bw.w * s3);
+    let ql = max(length(qr), 1e-6);
+    qr = qr / ql;
+    qd = qd / ql;
+    let rotated = p0 + 2.0 * cross(qr.xyz, cross(qr.xyz, p0) + qr.w * p0);
+    let moved = 2.0 * (qr.w * qd.xyz - qd.w * qr.xyz + cross(qr.xyz, qd.xyz));
+    let lp = vec4<f32>((rotated + moved) * b0[2].x, 1.0);
+    let ln = i.nor + 2.0 * cross(qr.xyz, cross(qr.xyz, i.nor) + qr.w * i.nor);
     let m = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
     let w = m * lp;
     let c0 = i.m0.xyz; let c1 = i.m1.xyz; let c2 = i.m2.xyz;
@@ -241,6 +332,13 @@ fn pbr(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, rough_in: f3
     let r = reflect(-v, n);
     let pw = mix(90.0, 3.0, rough * rough);
     var le = envr(r, rough);
+    if (u.bake.z > 0.5) {
+        // (the baked room itself in the reflection: sharp on the smooth, the old blur on the rough)
+        let h = world_hit(w, r, 3);
+        let wc = textureSampleLevel(world_cube, world_samp, normalize(h.xyz - u.cap.xyz), 0.0).rgb * u.bake.y;
+        let sm = (1.0 - rough) * (1.0 - rough);
+        le = mix(le, wc + le * 0.2, sm * 0.85);
+    }
     for (var i = 0; i < 8; i++) {
         let lc = u.light_cols[i];
         let lp = u.lights[i];
@@ -250,6 +348,56 @@ fn pbr(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, rough_in: f3
         le += lc.rgb * lc.w * fall * fall * pow(max(dot(r, d / max(dist, 0.0001)), 0.0), pw) * (pw + 2.0) / 16.0;
     }
     c += le * fe * so;
+    return c;
+}
+
+/// one light on skin: its diffuse wrapping past the shadow's line further in red than in green
+/// and blue (light scattered under the skin comes out round the edge, warm), and its highlight
+/// two soft lobes, a broad one and a faint tighter one (skin's sheen: never a gloss)
+fn skin_one(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rad: vec3<f32>, albedo: vec3<f32>, nv: f32, pores: f32) -> vec3<f32> {
+    let nlr = dot(n, l);
+    // Natural subtle subsurface scatter without overly rosy/makeup-like red blush
+    let wrap = vec3<f32>(0.34, 0.21, 0.16);
+    let diff = max((vec3<f32>(nlr) + wrap) / (vec3<f32>(1.0) + wrap), vec3<f32>(0.0));
+    let nl = max(nlr, 0.0);
+    let h = normalize(l + v);
+    let nh = max(dot(n, h), 0.0);
+    let vh = max(dot(v, h), 0.0);
+    let f = 0.028 + 0.972 * pow(1.0 - vh, 5.0);
+    var spec = 0.0;
+    for (var k = 0; k < 2; k++) {
+        let rough = select(0.72 + 0.12 * pores, 0.46 + 0.09 * pores, k == 1);
+        let a = rough * rough;
+        let a2 = a * a;
+        let dd = nh * nh * (a2 - 1.0) + 1.0;
+        let d = a2 / (PI * dd * dd);
+        let kk = a * 0.5;
+        let vis = 0.25 / ((nv * (1.0 - kk) + kk) * (nl * (1.0 - kk) + kk));
+        spec += d * vis * f * PI * nl * select(0.85, 0.15, k == 1);
+    }
+    return rad * (albedo * diff * (1.0 - f) + vec3<f32>(spec * 0.48));
+}
+
+/// skin lit: the key light and the room's lights (skin_one), and the room round it, its
+/// reflection faint and blurred (skin is matte); shut out where it's occluded
+fn skin(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, ao: f32, pores: f32) -> vec3<f32> {
+    let nv = max(dot(n, v), 0.001);
+    let dao = mix(1.0, ao, 0.6);
+    var c = skin_one(n, v, u.key_dir.xyz, u.key.rgb, albedo, nv, pores) * dao;
+    for (var i = 0; i < 8; i++) {
+        let lc = u.light_cols[i];
+        let lp = u.lights[i];
+        let d = lp.xyz - w;
+        let dist = length(d);
+        let att = pow(clamp(1.0 - dist / max(lp.w, 0.001), 0.0, 1.0), 2.0) * lc.w;
+        if (att > 0.0) {
+            c += skin_one(n, v, d / max(dist, 0.0001), lc.rgb * att, albedo, nv, pores) * dao;
+        }
+    }
+    let rough = 0.72;
+    let fe = env_brdf(vec3<f32>(0.028), rough, nv);
+    c += albedo * hemi(n) * (vec3<f32>(1.0) - fe) * ao;
+    c += envr(reflect(-v, n), rough) * fe * 0.35 * ao;
     return c;
 }
 
@@ -375,7 +523,9 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
     if (dot(n, v) < 0.0) { n = -n; }
 
     if (mode > 3.5 && mode < 4.5) {
-        return vec4<f32>(finish(sky(normalize(i.w - u.eye.xyz), variant)), 1.0);
+        let sk = sky(normalize(i.w - u.eye.xyz), variant);
+        if (u.bake.x > 0.5) { return vec4<f32>(sk, 1.0e4); }
+        return vec4<f32>(finish(sk), 1.0);
     }
     if (mode > 2.5 && mode < 3.5) {
         // a soft disc: glows (added) and shadows (blended)
@@ -383,6 +533,7 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
         return vec4<f32>(pow(i.color.rgb, vec3<f32>(1.0 / 2.2)), i.color.a * k * k * (3.0 - 2.0 * k));
     }
     if (mode > 1.5 && mode < 2.5) {
+        if (u.bake.x > 0.5) { return vec4<f32>(i.color.rgb, dist); }
         return vec4<f32>(finish(fogged(i.color.rgb, dist * 0.5)), i.color.a);
     }
     var albedo = i.color.rgb;
@@ -584,29 +735,24 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
     }
     var c: vec3<f32>;
     if (mode > 7.5 && mode < 8.5) {
-        // hair: fine strands down its fall, and a sheen across them (Kajiya-Kay)
-        let streak = noise(vec2<f32>(atan2(i.l.z, i.l.x) * 46.0 + i.l.y * 3.0, i.l.y * 5.0)) * 0.6 + noise(vec2<f32>(atan2(i.l.z, i.l.x) * 140.0, i.l.y * 11.0)) * 0.4;
-        let hair_albedo = albedo * (0.62 + 0.6 * streak);
-        c = pbr(i.w, n, v, hair_albedo, 0.6, 0.0, 0.046, ao, 0.3);
-        let along = normalize(vec3<f32>(0.0, 1.0, 0.0) - n * n.y + vec3<f32>(0.0001, 0.0, 0.0));
+        // hair: fine multi-frequency strands down its fall, subtle strand micro-normal, and Kajiya-Kay sheen
+        let ang = atan2(i.l.z, i.l.x);
+        let streak = noise(vec2<f32>(ang * 64.0 + i.l.y * 4.0, i.l.y * 7.0)) * 0.55
+            + noise(vec2<f32>(ang * 180.0, i.l.y * 14.0)) * 0.45;
+        let hair_albedo = albedo * (0.58 + 0.68 * streak);
+        let hair_n = normalize(n + vec3<f32>(streak - 0.5, 0.0, 0.5 - streak) * 0.14);
+        c = pbr(i.w, hair_n, v, hair_albedo, 0.56, 0.0, 0.046, ao, 0.3);
+        let along = normalize(vec3<f32>(0.0, 1.0, 0.0) - hair_n * hair_n.y + vec3<f32>(0.0001, 0.0, 0.0));
         let hk = normalize(u.key_dir.xyz + v);
         let th = dot(along, hk);
-        let sheen = pow(sqrt(max(1.0 - th * th, 0.0)), 70.0);
-        c += u.key.rgb * sheen * 0.4 * (hair_albedo + vec3<f32>(0.12)) * (0.7 + 0.6 * streak) * ao;
+        let sheen = pow(sqrt(max(1.0 - th * th, 0.0)), 64.0);
+        c += u.key.rgb * sheen * 0.44 * (hair_albedo + vec3<f32>(0.12)) * (0.65 + 0.65 * streak) * ao;
         albedo = hair_albedo;
     } else if (mode > 5.5 && mode < 6.5) {
-        // skin: a dielectric with oily, uneven pores; light scattered under it warms the shadow's edge
+        // skin: matte, with natural micro-texture and subtle warm subsurface scattering
         let pores = noise(i.l.xy * 260.0 + i.l.zz * 190.0);
-        c = pbr(i.w, n, v, albedo, 0.42 + 0.16 * pores, 0.0, 0.028, ao, 0.35) * 0.95;
-        let sd = dot(n, u.key_dir.xyz);
-        c += albedo * vec3<f32>(0.9, 0.25, 0.12) * u.key.rgb * smoothstep(-0.45, 0.1, sd) * (1.0 - smoothstep(0.1, 0.6, sd)) * 0.6 * ao;
-        for (var li = 0; li < 8; li++) {
-            let lp = u.lights[li];
-            let ld = normalize(lp.xyz - i.w);
-            let att = pow(clamp(1.0 - length(lp.xyz - i.w) / max(lp.w, 0.001), 0.0, 1.0), 2.0) * u.light_cols[li].w;
-            let dd = dot(n, ld);
-            c += albedo * vec3<f32>(0.9, 0.25, 0.12) * u.light_cols[li].rgb * att * smoothstep(-0.45, 0.1, dd) * (1.0 - smoothstep(0.1, 0.6, dd)) * 0.4 * ao;
-        }
+        let skin_n = normalize(n + (vec3<f32>(noise(i.l.xy * 180.0), noise(i.l.yz * 180.0), noise(i.l.zx * 180.0)) - 0.5) * 0.06);
+        c = skin(i.w, skin_n, v, albedo, ao, pores);
     } else if (mode > 6.5 && mode < 7.5) {
         // metal: its colour is its reflection; finer polish the shinier, brushed and scuffed
         let brush = noise(vec2<f32>(i.l.x * 6.0 + i.l.z * 6.0, i.l.y * 160.0)) * 0.6 + noise(i.l.xy * 45.0 + i.l.zz * 30.0) * 0.4;
@@ -628,6 +774,14 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
     // (a hit's flash)
     c += albedo * u.key_dir.w;
     c += albedo * i.p.x + extra;
+    if (u.bake.x > 0.5) {
+        // (baking the world: its own light only, the stage and fog put on as it's drawn)
+        return vec4<f32>(c, dist);
+    }
+    // the stage: the fighters in a wide pool of soft light, the room darker beyond it (u.stage)
+    let fl = vec2<f32>(i.w.x - u.stage.x, i.w.z - u.stage.y);
+    let pool = 1.0 - smoothstep(0.45, 1.0, length(fl) / max(u.stage.z, 0.1));
+    c = c * mix(1.0 - 0.62 * u.stage.w, 1.0, pool) + albedo * vec3<f32>(1.0, 0.94, 0.86) * pool * (0.07 + 0.07 * max(n.y, 0.0));
     c = fogged(c, dist);
     var a = i.color.a;
     if (a < 1.0 && mode < 0.5) {
@@ -636,6 +790,48 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(finish(c), a);
 }
+
+// the baked world, drawn behind everything as a skybox: a triangle over the whole screen, each
+// pixel the world where its ray meets it (its depth too, so what's drawn after goes in front of
+// it or behind it as it should), under the stage's pool of light and the fog
+struct WO {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+@vertex
+fn vs_world(@builtin(vertex_index) k: u32) -> WO {
+    let xy = vec2<f32>(f32((k << 1u) & 2u) * 2.0 - 1.0, f32(k & 2u) * 2.0 - 1.0);
+    var o: WO;
+    o.pos = vec4<f32>(xy, 1.0, 1.0);
+    o.ndc = xy;
+    return o;
+}
+struct WF {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+@fragment
+fn fs_world(i: WO) -> WF {
+    let far = u.ivp * vec4<f32>(i.ndc, 1.0, 1.0);
+    let d = normalize(far.xyz / far.w - u.eye.xyz);
+    let h = world_trace(u.eye.xyz, d);
+    let s = textureSampleLevel(world_cube, world_samp, normalize(h.xyz - u.cap.xyz), 0.0);
+    var c = s.rgb * u.bake.y;
+    var o: WF;
+    o.depth = 0.99999;
+    if (h.w < 5000.0 && s.a < 5000.0) {
+        // (a hit's flash; the stage's pool, the room darker beyond it; the fog)
+        c += c * u.key_dir.w * 0.8;
+        let fl = vec2<f32>(h.x - u.stage.x, h.z - u.stage.y);
+        let pool = 1.0 - smoothstep(0.45, 1.0, length(fl) / max(u.stage.z, 0.1));
+        c = c * mix(1.0 - 0.62 * u.stage.w, 1.0, pool);
+        c = fogged(c, length(h.xyz - u.eye.xyz));
+        let cl = u.vp * vec4<f32>(h.xyz, 1.0);
+        o.depth = clamp(cl.z / cl.w, 0.0, 0.99999);
+    }
+    o.color = vec4<f32>(finish(c), 1.0);
+    return o;
+}
 "#;
 
 #[repr(C)]
@@ -643,7 +839,59 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
 struct Uniforms {
     vp: [f32; 16],
     eye: [f32; 4],
-    env: gitjourney_core::fighter::Env,
+    env: Env,
+    bake: [f32; 4],
+    ivp: [f32; 16],
+    cap: [f32; 4],
+}
+
+/// The baked world's cube: each face this many pixels across.
+const WORLD_SIZE: u32 = 1024;
+const WORLD_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// A cube face's view-projection from `c` (90° each way, depth 0 at `near`, 1 at `far`), laid out
+/// as the cube is sampled: face k is +x, -x, +y, -y, +z, -z; across it `s`, down it `t`.
+fn face_vp(k: usize, c: [f32; 3], near: f32, far: f32) -> [f32; 16] {
+    // (the face's axis, and the directions its s and t run)
+    let (ma, sc, tc): ([f32; 3], [f32; 3], [f32; 3]) = match k {
+        0 => ([1., 0., 0.], [0., 0., -1.], [0., -1., 0.]),
+        1 => ([-1., 0., 0.], [0., 0., 1.], [0., -1., 0.]),
+        2 => ([0., 1., 0.], [1., 0., 0.], [0., 0., 1.]),
+        3 => ([0., -1., 0.], [1., 0., 0.], [0., 0., -1.]),
+        4 => ([0., 0., 1.], [1., 0., 0.], [0., -1., 0.]),
+        _ => ([0., 0., -1.], [-1., 0., 0.], [0., -1., 0.]),
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (a, b) = (far / (far - near), -far * near / (far - near));
+    // (rows: x = s, y = -t (the top row is t = -1), z by depth, w the distance along the axis)
+    let rows = [
+        [sc[0], sc[1], sc[2], -dot(sc, c)],
+        [-tc[0], -tc[1], -tc[2], dot(tc, c)],
+        [ma[0] * a, ma[1] * a, ma[2] * a, -dot(ma, c) * a + b],
+        [ma[0], ma[1], ma[2], -dot(ma, c)],
+    ];
+    let mut m = [0f32; 16];
+    for (r, row) in rows.iter().enumerate() {
+        for (col, v) in row.iter().enumerate() {
+            m[col * 4 + r] = *v;
+        }
+    }
+    m
+}
+
+/// The baked world on the GPU (its cube bound in the main bind group): a view of each face to bake into, the bake's depth,
+/// uniforms and bind group, the pipelines baking and drawing it, the world's parts, and which
+/// world is in it (the scene's world_key; 0 none yet).
+struct World {
+    faces: Vec<wgpu::TextureView>,
+    depth: wgpu::TextureView,
+    uniforms: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    bake_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
+    parts: wgpu::Buffer,
+    capacity: usize,
+    key: u32,
 }
 
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
@@ -719,6 +967,8 @@ struct Targets {
 #[wasm_bindgen]
 pub struct Arena {
     game: Game,
+    /// the baked world, the skybox (none where the GPU can't bake one: the room drawn as it is)
+    world: Option<World>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -750,8 +1000,10 @@ pub struct Arena {
 /// The skinned draws a frame: each fighter's body and cloth, each drawn and reflected.
 const SKIN_DRAWS: usize = 4 * MAX_FIGHTERS;
 /// The bones the shader's array holds (BONE_TOTAL of them used; a round size).
-const BONES_IN_SHADER: usize = 72;
+const BONES_IN_SHADER: usize = 96;
 const _: () = assert!(BONE_TOTAL <= BONES_IN_SHADER);
+// (the shader's CORR_SLOT)
+const _: () = assert!(gitjourney_core::fighter::CORR_SLOT == 22);
 
 fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
@@ -819,18 +1071,58 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
     let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: Some("uniforms"), size: std::mem::size_of::<Uniforms>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("uniforms"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-            count: None,
-        }],
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::Cube, multisampled: false },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+        ],
     });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("uniforms"), layout: &layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }] });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("world"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+    let cube_tex = |size: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages, label: &str| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let cube_view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() });
+    // (a stand-in cube while there's no world baked, and while baking one: a pass can't read what
+    // it draws into)
+    let blank = cube_view(&cube_tex(1, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING, "no world"));
+    let group = |buf: &wgpu::Buffer, cube: &wgpu::TextureView, label: &str| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(cube) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        })
+    };
+    // Reverted baked cubemap skybox: draw the real 3D room geometry directly every frame.
+    let _ = adapter;
+    let world_tex: Option<wgpu::Texture> = None;
+    let bind_group = group(&uniforms, world_tex.as_ref().map(cube_view).as_ref().unwrap_or(&blank), "uniforms");
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gitFighter"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
     let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
     let part_attrs = wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
-    let pipeline = |blend: Option<wgpu::BlendState>, depth_write: bool, label: &str| {
+    let pipeline_for = |blend: Option<wgpu::BlendState>, depth_write: bool, label: &str, format: wgpu::TextureFormat, samples: u32| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&pipeline_layout),
@@ -851,6 +1143,7 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
             cache: None,
         })
     };
+    let pipeline = |blend: Option<wgpu::BlendState>, depth_write: bool, label: &str| pipeline_for(blend, depth_write, label, format, samples);
     let additive = wgpu::BlendState {
         color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
         alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
@@ -869,7 +1162,7 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
     });
     let bones_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("bones"), layout: &bones_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: bones.as_entire_binding() }] });
     let skin_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("skin"), bind_group_layouts: &[&layout, &bones_layout], push_constant_ranges: &[] });
-    let skin_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
+    let skin_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 11 => Float32x4];
     let skin_part_attrs = wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4];
     let skin_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("skin"),
@@ -896,7 +1189,51 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
     queue.write_buffer(&vertices, 0, bytes_of(&verts));
     let capacity = 4096;
     let instances = instance_buffer(&device, capacity);
-    Ok(Arena { game: Game::new(), surface, device, queue, config, pipelines, skin_pipeline, bones, bones_group, skin_gpu: Default::default(), cloth_gpu: Default::default(), skin_instances, uniforms, bind_group, vertices, mesh_ranges, instances, capacity, samples, targets: None, backend, dpr: 1.0, problem })
+    // the baked world: its cube, the bake's own uniforms (the stand-in cube bound), the pipelines
+    // baking it (no multisampling, into the half-float cube) and drawing it (the skybox)
+    let world = world_tex.map(|tex| {
+        let faces = (0..6)
+            .map(|k| tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: k, array_layer_count: Some(1), ..Default::default() }))
+            .collect();
+        let depth = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("world depth"),
+                size: wgpu::Extent3d { width: WORLD_SIZE, height: WORLD_SIZE, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: depth_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bake_uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: Some("world uniforms"), size: std::mem::size_of::<Uniforms>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_world"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: depth_format, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::Always, stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_world"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            multiview: None,
+            cache: None,
+        });
+        World {
+            faces,
+            depth,
+            bind_group: group(&bake_uniforms, &blank, "world uniforms"),
+            uniforms: bake_uniforms,
+            bake_pipeline: pipeline_for(None, true, "world bake", WORLD_FORMAT, 1),
+            sky_pipeline,
+            parts: instance_buffer(&device, 1024),
+            capacity: 1024,
+            key: 0,
+        }
+    });
+    let mut game = Game::new();
+    game.scene.bake_world = world.is_some();
+    Ok(Arena { game, world, surface, device, queue, config, pipelines, skin_pipeline, bones, bones_group, skin_gpu: Default::default(), cloth_gpu: Default::default(), skin_instances, uniforms, bind_group, vertices, mesh_ranges, instances, capacity, samples, targets: None, backend, dpr: 1.0, problem })
 }
 
 #[wasm_bindgen]
@@ -925,6 +1262,7 @@ impl Arena {
         self.game = Game::new();
         self.game.room = room;
         self.game.speed = speed;
+        self.game.scene.bake_world = self.world.is_some();
     }
     /// A commit, oldest first: its subject, whether it was rebased (older than the commit before it),
     /// `paths` separated by '\n', `actions` one per path (0 added, 1 modified, 2 removed).
@@ -1013,6 +1351,27 @@ impl Arena {
     pub fn seek(&mut self, i: u32) {
         self.game.seek(i as usize);
     }
+    /// Sets `name`'s body on MakeHuman's sliders, in place of their own (made again at once if
+    /// they're on show): age in years (25 to 90), then gender (0 female, 1 male), muscle, weight
+    /// and height (0..1, 0.5 average), and the ethnic mix's shares (African, Asian, Caucasian).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_body_shape(&mut self, name: &str, age: f32, gender: f32, muscle: f32, weight: f32, height: f32, african: f32, asian: f32, caucasian: f32) {
+        let shape = gitjourney_core::fighter::BodyShape { age, gender, muscle, weight, height, african, asian, caucasian };
+        self.game.set_body_shape(name, Some(shape));
+    }
+    /// Gives `name` their own body back.
+    pub fn clear_body_shape(&mut self, name: &str) {
+        self.game.set_body_shape(name, None);
+    }
+    /// `name`'s body on MakeHuman's sliders, as JSON: { age, gender, muscle, weight, height,
+    /// african, asian, caucasian }.
+    pub fn body_shape(&self, name: &str) -> String {
+        let b = self.game.look_of(name, 0).body;
+        format!(
+            r#"{{"age":{},"gender":{},"muscle":{},"weight":{},"height":{},"african":{},"asian":{},"caucasian":{}}}"#,
+            b.age, b.gender, b.muscle, b.weight, b.height, b.african, b.asian, b.caucasian
+        )
+    }
     /// The room: an index into `rooms()`.
     pub fn set_room(&mut self, i: u32) {
         self.game.room = (i as usize).min(ROOMS.len() - 1);
@@ -1094,7 +1453,65 @@ impl Arena {
         let asp = self.config.width as f32 / self.config.height.max(1) as f32;
         self.game.build(asp);
         let scene = &self.game.scene;
-        let u = Uniforms { vp: scene.vp, eye: [scene.eye[0], scene.eye[1], scene.eye[2], 1.0], env: scene.env };
+        let cap = [WORLD_AT[0], WORLD_AT[1], WORLD_AT[2], 1.0];
+        // the world, baked again when it changes (another room): each face of the cube drawn from
+        // WORLD_AT, in the room's own light (no fighters, no flash, no stage: those go on as it's
+        // drawn), a pass and a submit a face (each its own uniforms)
+        let sky = match self.world.as_mut() {
+            Some(w) if scene.world_key != 0 => {
+                if w.key != scene.world_key {
+                    if scene.world.len() > w.capacity {
+                        w.capacity = scene.world.len().next_power_of_two();
+                        w.parts = instance_buffer(&self.device, w.capacity);
+                    }
+                    if !scene.world.is_empty() {
+                        self.queue.write_buffer(&w.parts, 0, bytes_of(&scene.world));
+                    }
+                    let mut env = scene.world_env;
+                    env.occ = [[0.0; 4]; 16];
+                    env.stage = [0.0; 4];
+                    env.key_dir[3] = 0.0;
+                    let fog = env.fog;
+                    for (k, face) in w.faces.iter().enumerate() {
+                        let u = Uniforms { vp: face_vp(k, WORLD_AT, 0.05, 2000.0), eye: cap, env, bake: [1.0, 1.0, 0.0, 0.0], ivp: [0.0; 16], cap };
+                        self.queue.write_buffer(&w.uniforms, 0, bytes_of(&[u]));
+                        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world bake") });
+                        {
+                            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("world bake"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: face,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: fog[0] as f64, g: fog[1] as f64, b: fog[2] as f64, a: 1.0e4 }), store: wgpu::StoreOp::Store },
+                                })],
+                                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                    view: &w.depth,
+                                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                                    stencil_ops: None,
+                                }),
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                            });
+                            pass.set_pipeline(&w.bake_pipeline);
+                            pass.set_bind_group(0, &w.bind_group, &[]);
+                            pass.set_vertex_buffer(0, self.vertices.slice(..));
+                            pass.set_vertex_buffer(1, w.parts.slice(..));
+                            for (mesh, &(first, count)) in scene.world_ranges.iter().enumerate() {
+                                if count > 0 {
+                                    let (v0, vn) = self.mesh_ranges[mesh];
+                                    pass.draw(v0..v0 + vn, first..first + count);
+                                }
+                            }
+                        }
+                        self.queue.submit(Some(encoder.finish()));
+                    }
+                    w.key = scene.world_key;
+                }
+                Some(&w.sky_pipeline)
+            }
+            _ => None,
+        };
+        let u = Uniforms { vp: scene.vp, eye: [scene.eye[0], scene.eye[1], scene.eye[2], 1.0], env: scene.env, bake: [0.0, scene.world_gain, if sky.is_some() { 1.0 } else { 0.0 }, 0.0], ivp: invert(&scene.vp), cap };
         self.queue.write_buffer(&self.uniforms, 0, bytes_of(&[u]));
         if scene.parts.len() > self.capacity {
             self.capacity = scene.parts.len().next_power_of_two();
@@ -1204,6 +1621,11 @@ impl Arena {
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
+            if let Some(sky) = sky {
+                // (the baked world first, behind it all)
+                pass.set_pipeline(sky);
+                pass.draw(0..3, 0..1);
+            }
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_vertex_buffer(1, self.instances.slice(..));
             for (k, pipeline) in self.pipelines.iter().enumerate() {
@@ -1249,6 +1671,13 @@ impl Arena {
 }
 
 /// Whether a contributor (by git name) is an AI or a bot: it fights as a robot.
+/// MakeHuman's baked body (www/fighter-body.bin, see scripts/bake_makehuman.py): the human
+/// fighters are made from it from now on (their bodies made again as they're next drawn).
+#[wasm_bindgen]
+pub fn set_human_base(bytes: &[u8]) -> Result<(), JsValue> {
+    gitjourney_core::fighter::set_human_base(bytes).map_err(|e| JsValue::from_str(&e))
+}
+
 #[wasm_bindgen]
 pub fn is_bot(name: &str) -> bool {
     gitjourney_core::fighter::is_bot(name)

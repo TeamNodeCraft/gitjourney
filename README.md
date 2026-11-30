@@ -81,7 +81,24 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   commits) is an elite chrome battle endoskeleton with red eyes, marked 🦾 (built like a human
   skeleton in alloy: femurs, tibias and fibulas, a ribcage of curved ribs, vertebrae, clavicles and
   shoulder blades, a radius and ulna, a hinged jaw; hydraulics where the muscles would be); an "Agent …" wears a
-  black suit and sunglasses (🕶️). A human's body is one skinned mesh, made for their look
+  black suit and sunglasses (🕶️). A human's skin is [MakeHuman](http://www.makehumancommunity.org/)'s body
+  (`core/src/fighter_mh.rs`; its assets are CC0): baked once (`scripts/fetch_makehuman.sh`, then
+  `scripts/bake_makehuman.py`) into `www/fighter-body.bin` (2.1 MB, 1.3 MB gzipped; fetched when
+  gitFighter opens): its mesh without the hands (the fists and gloves are drawn over them), its
+  skeleton's weights folded onto the fighter rig's 13 bones, and its macro targets, each on its
+  own. Each body is made at run time from MakeHuman's macro sliders, mixed as MakeHuman's own
+  modifiers mix its targets (`BodyShape`): age (25, its young adult, to 90), gender, muscle,
+  weight, height and the ethnic mix. Everyone's gender slider is the same, male (no one's
+  gender is guessed from their name); their own age (25 to 60), muscle (well above average, as a
+  fighter's), weight (from their bulk) and height come from their name like the rest of their
+  look, and the page can set anyone's body (`Arena.set_body_shape`). Then it's fitted onto the rig
+  the poses, the IK, the knockdowns and the rigid parts are made for: each limb rotated onto the
+  rig's and stretched to its length, the hips placed on its hips, the chest widened to its broad
+  shoulders, the head placed by its eyes; so it comes out in the rig's bind pose, ready to skin. The clothes and hair go over it as below (the hair fitted to
+  its skull); skin under a garment isn't drawn, decided on the procedural body the garment was
+  shaped round, so a fuller body never shows through its clothes; its ambient occlusion comes from
+  the points of everything round it. Until the file is here, or without it, the body is the
+  procedural one: one skinned mesh, made for their look
   (`core/src/fighter_body.rs`): in sections (the torso, each arm, each leg, the head), each a set
   of shapes on the skeleton's bones (tapered limbs; the muscles as they lie: quads with the
   teardrop over the knee, hamstrings, two calf heads, the shin and Achilles, glutes, obliques,
@@ -270,6 +287,7 @@ www/      the site: index.html, tracker.js, history.js, playback.js, fighter.js,
 brand-source/   the traced wordmark; scripts/wordmark.py cleans its Journey into www/brand/ and
                 sets git in Baloo 2 ExtraBold (OFL; pass the font with --font)
 scripts/icon.py   cuts the cursive J out of the wordmark: the icon (www/brand/icon*.svg, icon-180.png)
+scripts/fetch_makehuman.sh, scripts/bake_makehuman.py   MakeHuman's body (CC0) into www/fighter-body.bin
 vendor/relax   relax, the developer JIT, as a git submodule (development only)
 scripts/relax.sh   builds relax from the submodule once and runs it on a gitjourney-* package
 .github/workflows/pages.yml   builds the site and publishes it to GitHub Pages
@@ -320,3 +338,7 @@ The history playback is inspired by [Gource](https://gource.io/), Andrew Caudwel
 a project's history. gitJourney's playback is its own code (Rust, wgpu), extending the idea with a
 3D view, a 4D view (the past trailing into the distance), live following, a commit log and video
 recording.
+
+gitFighter's people are built on [MakeHuman](http://www.makehumancommunity.org/)'s base mesh,
+skeleton and shape targets (by Manuel Bastioni and the MakeHuman team), released under CC0 1.0;
+gitJourney uses its assets only, not its code.

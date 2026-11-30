@@ -15,7 +15,7 @@
 // the chest; the GPU deforms it from the same bones the IK and the poses drive. Hard things
 // (shoes, gloves, belts, glasses, headwear, hair spikes; robots altogether) stay rigid parts.
 
-pub const BONES: usize = 13;
+pub const BONES: usize = 22;
 const B_HIP: usize = 0;
 const B_TORSO: usize = 1;
 const B_HEAD: usize = 2;
@@ -24,11 +24,24 @@ const B_SHIN: [usize; 2] = [4, 7];
 const B_FOOT: [usize; 2] = [5, 8];
 const B_UPPER: [usize; 2] = [9, 11];
 const B_FORE: [usize; 2] = [10, 12];
+/// the shoulders, as a body's: each collarbone (from the breastbone out to the shoulder's tip) and
+/// its shoulder blade (from the tip to the arm's joint), carrying MakeHuman's own skin for them
+/// (the collar, the trapezius, the top of the shoulder, the back of the armpit); the arm hangs from
+/// the end of them, and they turn with it as a body's do (see `shoulder_rhythm`)
+const B_CLAV: [usize; 2] = [13, 14];
+const B_SCAP: [usize; 2] = [15, 16];
+/// the face's: the jaw (hinged below the ears: the chin and the lower lip), each corner of the
+/// mouth (the cheek with it), each brow; MakeHuman's own skin for them, moved for expressions
+const B_JAW: usize = 17;
+const B_MOUTH: [usize; 2] = [18, 19];
+const B_BROW: [usize; 2] = [20, 21];
 /// each fighter's room in the scene's list of bone matrices
-pub const BONE_SLOTS: usize = 16;
+pub const BONE_SLOTS: usize = 23;
 
 /// A vertex of a skinned body: where it is in the bind pose, its normal, its colour (alpha: the
-/// material, see M_), the bones it follows and how much.
+/// material, see M_), the bones it follows and how much, and its corrective blend shape (see
+/// fighter_mh.rs's `corrective_shapes`): how far it moves in the bind pose as a joint bends (xyz)
+/// and which joint drives it (w: a driver, see DRIVERS; -1 none).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SkinVert {
@@ -37,7 +50,16 @@ pub struct SkinVert {
     pub col: [f32; 4],
     pub bones: [f32; 4],
     pub weights: [f32; 4],
+    pub corr: [f32; 4],
 }
+
+/// No corrective shape.
+pub const NO_CORR: [f32; 4] = [0.0, 0.0, 0.0, -1.0];
+/// The joints that drive the corrective shapes, by index: each elbow, shoulder, knee and hip (the
+/// left one first), and the fighter's bone slot their activations are sent in (one matrix's 16
+/// floats, the first 8 used; the rig uses the slots before it).
+pub const DRIVERS: usize = 8;
+pub const CORR_SLOT: usize = 22;
 
 /// A body: its vertices and triangles, and the inverse of each bone in the pose it was made in.
 pub struct SkinMesh {
@@ -46,10 +68,13 @@ pub struct SkinMesh {
     pub bind_inv: [M4; BONES],
     /// (the look it was made for)
     pub key: u64,
+    /// what MakeHuman's body measures where the rigid parts go (none: the procedural body, which
+    /// they were made for)
+    pub fit: Option<BodyFit>,
 }
 
 // the surface's materials (the shader's table): cotton canvas (a gi), skin, hair, satin or nylon
-// (trunks, a tracksuit), wool (a suit), denim, knit jersey (a tank top, a hoodie), cotton twill
+// (trunks, a tracksuit), wool (a suit), denim, knit jersey (a T-shirt, a hoodie), cotton twill
 // (cargo trousers)
 const M_CLOTH: f32 = 0.0;
 const M_SKIN: f32 = 1.0;
@@ -98,7 +123,7 @@ fn len3(a: V3) -> f32 {
     dot3(a, a).sqrt()
 }
 
-fn invert(m: &M4) -> M4 {
+pub fn invert(m: &M4) -> M4 {
     let mut inv = [0f32; 16];
     inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
     inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
@@ -356,7 +381,7 @@ impl SkinMeshBuilder {
             bones[i] = b as f32;
             weights[i] = x / total.max(1e-9);
         }
-        self.verts.push(SkinVert { pos: p, nor, col: [best.1[0], best.1[1], best.1[2], best.2], bones, weights });
+        self.verts.push(SkinVert { pos: p, nor, col: [best.1[0], best.1[1], best.1[2], best.2], bones, weights, corr: NO_CORR });
     }
 }
 
@@ -395,7 +420,7 @@ fn garment(parts: Parts, cuts: Parts, cell: f32) -> SectionSpec {
 }
 
 /// A human's body for their look, in sections (see the top of this file). The body first, with
-/// its anatomy: skin, and a skin-tight garment (a tank top, jeans) painted on it as its fabric.
+/// its anatomy: skin, and a skin-tight garment (a T-shirt, jeans) painted on it as its fabric.
 /// Then the loose garments, each its own surface over it (a little larger, cut straight at the
 /// hems and where the skin shows), skinned to the same bones so they bend with it.
 fn human_sections(look: &Look) -> Vec<SectionSpec> {
@@ -407,7 +432,7 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
     let lip = [look.skin[0] * 0.8 + 0.06, look.skin[1] * 0.55, look.skin[2] * 0.55];
     let hair = if suit { [0.02, 0.016, 0.014] } else { look.hair };
     let s = M_SKIN;
-    // (what's painted on the body: jeans on the legs, a tank top on the torso)
+    // (what's painted on the body: jeans on the legs, a T-shirt on the torso, its shoulders and its sleeves' tops)
     let legs = if outfit == 3 { (look.bottom, M_DENIM) } else { (skin, s) };
     let chest = if outfit == 2 { (look.top, M_KNIT) } else { (skin, s) };
     let mut out = Vec::new();
@@ -467,7 +492,9 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
             for row in 0..3 {
                 p.push(blob(B_TORSO, [0.09 * b, 0.35 - row as f32 * 0.065, z * 0.032], [0.03, 0.055, 0.055], cc, cm)); // (abs)
             }
-            p.push((B_TORSO, Shape::Cone { a: [-0.02, 0.71, z * 0.03], b: [-0.01, 0.6, z * 0.16 * b], ra: 0.045, rb: 0.03 }, skin, s)); // (traps)
+            // (the traps: under a T-shirt, its shoulders)
+            let (tc, tm) = if outfit == 2 { chest } else { (skin, s) };
+            p.push((B_TORSO, Shape::Cone { a: [-0.02, 0.71, z * 0.03], b: [-0.01, 0.6, z * 0.16 * b], ra: 0.045, rb: 0.03 }, tc, tm)); // (traps)
             p.push((B_TORSO, Shape::Cone { a: [0.075, 0.625, z * 0.02], b: [0.005, 0.635, z * 0.19 * b], ra: 0.014, rb: 0.014 }, skin, s)); // (collarbones)
             p.push((B_TORSO, Shape::Cone { a: [-0.01, 0.79, z * 0.045], b: [0.06, 0.645, z * 0.02], ra: 0.015, rb: 0.013 }, skin, s)); // (the neck's sides)
         }
@@ -487,7 +514,8 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
         out.push(section(
             vec![
                 // (the deltoid: a cap over the joint, tapering down the arm's outside)
-                blob(up, [0.0, -0.045, side * 0.012], [0.11 * b, 0.17, 0.105 * b], skin, s),
+                // (under a T-shirt, its sleeve)
+                blob(up, [0.0, -0.045, side * 0.012], [0.11 * b, 0.17, 0.105 * b], if outfit == 2 { chest.0 } else { skin }, if outfit == 2 { chest.1 } else { s }),
                 limb_shape(up, 0.0, -0.29, 0.095 * b, 0.074 * b, skin, s),
                 blob(up, [0.022, -0.15, 0.0], [0.06 * b, 0.15, 0.065 * b], skin, s),
                 blob(up, [-0.025, -0.13, 0.0], [0.065 * b, 0.17, 0.07 * b], skin, s),
@@ -596,7 +624,7 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
         }
         out.push(garment(seat, Vec::new(), 0.012));
     }
-    // the top (not a tank top: it's painted on; the trunks have none): the torso and shoulders,
+    // the top (not a T-shirt: it's painted on; the trunks have none): the torso and shoulders,
     // sleeves as the outfit has them (cut straight at their hems), cut at the neck (open at the
     // chest for a gi; a suit's V for the shirt and tie)
     if !matches!(outfit, 2 | 4) {
@@ -647,7 +675,8 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
 }
 
 fn look_key(look: &Look) -> u64 {
-    let text = format!("{look:?}");
+    // (and whether it's MakeHuman's body: a body made before it came is made again)
+    let text = format!("{look:?}{}", has_human_base());
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in text.bytes() {
         h ^= b as u64;
@@ -658,7 +687,21 @@ fn look_key(look: &Look) -> u64 {
 
 /// The bind pose the bodies are made in: the limbs straight down, standing straight.
 fn bind_pose() -> [M4; BONES] {
-    rig_bones(&[0.0; 13], 0.0, 1.0)
+    rig_bones(&[0.0; 22], 0.0, 1.0)
+}
+
+/// The bind pose for someone's body: their own shoulders' width (see SHW).
+/// For MakeHuman bodies, the arms stay in MakeHuman's native ~40° A-pose (ABL/ABR = 0.69 rad) so
+/// Fit::Limb never folds the armpit mesh inside-out against the ribcage, and overhead raises only
+/// rotate ~100° from bind instead of ~160°.
+fn bind_pose_of(look: &Look) -> [M4; BONES] {
+    let mut p = [0.0; 22];
+    p[SHW] = body_shoulder(look);
+    if has_human_base() {
+        p[ABL] = 0.69;
+        p[ABR] = 0.69;
+    }
+    rig_bones(&p, 0.0, 1.0)
 }
 
 /// A human fighter's skinned body, for their look.
@@ -705,17 +748,30 @@ fn bake_occlusion(verts: &mut [SkinVert], secs: Vec<&Section>) {
 }
 
 pub fn human_mesh(look: &Look) -> SkinMesh {
-    let bind = bind_pose();
+    let bind = bind_pose_of(look);
     let bind_inv = bind.map(|m| invert(&m));
     let mut out = SkinMeshBuilder { verts: Vec::new(), indices: Vec::new() };
     let prim = |(bone, shape, col, mat): (usize, Shape, V3, f32)| {
         let (c, r) = bound(&shape);
         Prim { bone, shape, col, mat, inv: bind_inv[bone], centre: world(&bind[bone], c), radius: r }
     };
+    let mh = MH_BODY.with(|b| b.borrow().clone());
     let (mut body, mut garments) = (Vec::new(), Vec::new());
-    for spec in human_sections(look) {
+    let mut hair = Vec::new();
+    for mut spec in human_sections(look) {
+        if mh.is_some() && !spec.garment {
+            // (MakeHuman's skin instead of the body's; its hair kept, as a surface over the scalp,
+            // but stubble, which is painted on)
+            let stubble = |sh: &Shape| look.facial == 1 && matches!(sh, Shape::Ell { c, .. } if *c == [0.025, -0.08, 0.0]);
+            hair.extend(spec.parts.iter().filter(|p| p.3 == M_HAIR && !stubble(&p.1)).copied());
+            spec.parts.retain(|p| p.3 != M_HAIR);
+        }
         let sec = Section { prims: spec.parts.into_iter().map(prim).collect(), cuts: spec.cuts.into_iter().map(prim).collect(), cell: spec.cell, soft: spec.soft };
         if spec.garment { garments.push(sec) } else { body.push(sec) }
+    }
+    if let Some(mh) = mh {
+        drop((body, garments));
+        return mh_mesh(&mh, look, &bind, bind_inv, hair, &prim);
     }
     for sec in &body {
         sec.mesh(&mut out);
@@ -739,5 +795,5 @@ pub fn human_mesh(look: &Look) -> SkinMesh {
     // body inside it, or its own pieces where they're sewn, and neither is a hollow; its folds and
     // creases are shaded as cavities in the shader)
     bake_occlusion(&mut out.verts[..bare], body.iter().chain(garments.iter()).collect());
-    SkinMesh { verts: out.verts, indices: out.indices, bind_inv, key: look_key(look) }
+    SkinMesh { verts: out.verts, indices: out.indices, bind_inv, key: look_key(look), fit: None }
 }

@@ -54,6 +54,9 @@ pub struct Cloth {
     /// where the fighter was last frame (a jump: start afresh)
     last_root: Option<V3>,
     fresh: bool,
+    /// how much bigger the head is than the procedural one the roots were placed on (MakeHuman's
+    /// skull: see BodyFit's head; none: 0, as 1)
+    head: V3,
 }
 
 /// A body part the cloth can't pass into: a capsule from a to b, radius r (a sphere: a == b).
@@ -152,9 +155,11 @@ fn cloth_for(look: &Look) -> Cloth {
     // long hair: strands from the back and sides of the scalp
     if style == 6 {
         for i in 0..13 {
-            let a = -2.1 + i as f32 / 12.0 * 4.2; // (round the back, ear to ear)
-            let root = [-0.02 + a.cos() * 0.095, 0.05 - (a.cos() * 0.5 + 0.5) * 0.02, a.sin() * 0.1];
-            let out = [a.cos() * 0.6 - 0.5, -0.8, a.sin() * 0.6];
+            // (round the back of the head, ear to ear: the middle strand at the back (-x), the
+            // last ones by the ears; never over the face)
+            let a = -2.1 + i as f32 / 12.0 * 4.2;
+            let root = [-0.02 - a.cos() * 0.095, 0.05 - (a.cos() * 0.5 + 0.5) * 0.02, a.sin() * 0.1];
+            let out = [-a.cos() * 0.6 - 0.3, -0.8, a.sin() * 0.6];
             c.strands.push(strand(hd, root, out, 6, 0.05, 0.75, (0.05, 0.025, 0.45), look.hair, 8.0));
         }
     }
@@ -183,7 +188,7 @@ fn cloth_for(look: &Look) -> Cloth {
     }
     // a gi's skirt below the belt, a suit jacket's tails
     if matches!(outfit, 0 | 1) {
-        c.sheets.push(sheet(B_TORSO, 0.06, (0.15 * b, 0.21 * b), (0.0, PI * 2.0), 16, 4, 0.06, 0.06, true, look.gi, M_CLOTH));
+        c.sheets.push(sheet(B_TORSO, 0.06, (0.175 * b, 0.22 * b), (0.0, PI * 2.0), 16, 4, 0.06, 0.08, true, look.gi, M_CLOTH));
     }
     if outfit == 99 {
         c.sheets.push(sheet(B_TORSO, 0.1, (0.15 * b, 0.215 * b), (PI * 0.55, PI * 1.45), 9, 4, 0.065, 0.04, false, [0.014, 0.014, 0.017], M_WOOL));
@@ -192,6 +197,25 @@ fn cloth_for(look: &Look) -> Cloth {
 }
 
 impl Cloth {
+    /// Sizes what hangs from the head to the skull it's on: the roots of the hair and the headband's
+    /// tails moved out from the head's middle as the skull is bigger (on it, not inside it, where a
+    /// swing would bring them out through the face), and the head it can't pass into as big.
+    fn fit_head(&mut self, k: V3) {
+        let was = if self.head == [0.0; 3] { [1.0; 3] } else { self.head };
+        if (0..3).all(|i| (was[i] - k[i]).abs() < 1e-4) {
+            self.head = k;
+            return;
+        }
+        let c = [-0.01f32, 0.03, 0.0];
+        for s in self.strands.iter_mut().filter(|s| s.bone == B_HEAD) {
+            for p in &mut s.rest {
+                *p = [0, 1, 2].map(|i| c[i] + (p[i] - c[i]) / was[i] * k[i]);
+            }
+        }
+        self.head = k;
+        self.fresh = false;
+    }
+
     /// One frame: `bones` the fighter's bones in the world, `dt` real seconds.
     fn step(&mut self, bones: &[M4; BONES], look: &Look, dt: f32) {
         let root = world(&bones[B_HIP], [0.0; 3]);
@@ -204,8 +228,9 @@ impl Cloth {
         }
         let b = look.bulk;
         let at = |bone: usize, p: V3| world(&bones[bone], p);
+        let hk = if self.head == [0.0; 3] { 1.0 } else { self.head.iter().cloned().fold(0f32, f32::max) };
         let colliders = [
-            Collider { a: at(B_HEAD, [-0.01, 0.03, 0.0]), b: at(B_HEAD, [0.03, -0.05, 0.0]), r: 0.11 },
+            Collider { a: at(B_HEAD, [-0.01, 0.03, 0.0]), b: at(B_HEAD, [0.03, -0.05, 0.0]), r: 0.11 * hk },
             Collider { a: at(B_HIP, [0.0, 0.0, 0.0]), b: at(B_TORSO, [-0.01, 0.5, 0.0]), r: 0.19 * b },
             Collider { a: at(B_TORSO, [0.0, 0.58, -0.26 * b]), b: at(B_TORSO, [0.0, 0.58, 0.26 * b]), r: 0.1 * b },
             Collider { a: at(B_THIGH[0], [0.0, 0.0, 0.0]), b: at(B_THIGH[0], [0.0, -0.4, 0.0]), r: 0.13 * b },
@@ -270,8 +295,18 @@ impl Cloth {
                         }
                     }
                     for i in sh.w..n {
+                        // Gentle downward rest-shape pull near the belt so the skirt drapes down naturally
+                        let row = i / sh.w;
+                        let k = 0.09 / (row * row) as f32;
+                        let target = at(sh.bone, sh.rest[i]);
+                        sh.pts[i] = add3(sh.pts[i], scale3(sub(target, sh.pts[i]), k));
                         for c in &colliders[1..] {
                             sh.pts[i] = c.push(sh.pts[i]);
+                        }
+                        // Never let the skirt invert upwards above the row sewn above it
+                        let above_y = sh.pts[i - sh.w][1] - 0.015;
+                        if sh.pts[i][1] > above_y {
+                            sh.pts[i][1] = above_y;
                         }
                     }
                 }
@@ -334,7 +369,7 @@ fn draw_cloth(s: &mut Scene, k: usize, cloth: &Cloth, spot: &Spot, glow: f32) {
                 // (the normal into the fighter's space too: turned back, and flipped if they are)
                 let u = &unplace;
                 let ln = norm([u[0] * nrm[0] + u[4] * nrm[1] + u[8] * nrm[2], u[1] * nrm[0] + u[5] * nrm[1] + u[9] * nrm[2], u[2] * nrm[0] + u[6] * nrm[1] + u[10] * nrm[2]]);
-                verts.push(SkinVert { pos: lp, nor: ln, col: [sh.col[0], sh.col[1], sh.col[2], sh.mat], bones: [IDENTITY_BONE as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0] });
+                verts.push(SkinVert { pos: lp, nor: ln, col: [sh.col[0], sh.col[1], sh.col[2], sh.mat], bones: [IDENTITY_BONE as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0], corr: NO_CORR });
             }
         }
         let cols = if sh.ring { sh.w } else { sh.w - 1 };

@@ -1,0 +1,34 @@
+#!/bin/sh
+# Fetches the MakeHuman assets (CC0) that scripts/bake_makehuman.py bakes into www/fighter-body.bin:
+# the base mesh, the default skeleton and its weights, and the macro targets for a young adult and
+# an old one (gender, muscle and weight, the ethnic mix, height), from github.com/makehumancommunity/makehuman, into
+# assets-src/makehuman/ (not committed: ~9 MB). Then: python3 scripts/bake_makehuman.py
+set -eu
+cd "$(dirname "$0")/.."
+D=assets-src/makehuman
+R=https://raw.githubusercontent.com/makehumancommunity/makehuman/master
+mkdir -p "$D/targets"
+get() { curl -sSf -A gitjourney-build -o "$2" "$R/$1"; }
+get makehuman/data/3dobjs/base.obj "$D/base.obj"
+get makehuman/data/rigs/default.mhskel "$D/default.mhskel"
+get makehuman/data/rigs/default_weights.mhw "$D/default_weights.mhw"
+for g in female male; do
+  for a in young old; do
+    for m in min average max; do
+      for w in min average max; do
+        f=universal-$g-$a-${m}muscle-${w}weight.target
+        get "makehuman/data/targets/macrodetails/$f" "$D/targets/$f"
+      done
+    done
+    for h in min max; do
+      f=$g-$a-averagemuscle-averageweight-${h}height.target
+      get "makehuman/data/targets/macrodetails/height/$f" "$D/targets/$f"
+    done
+    for e in african asian caucasian; do
+      f=$e-$g-$a.target
+      get "makehuman/data/targets/macrodetails/$f" "$D/targets/$f"
+    done
+  done
+done
+get LICENSE.md "$D/LICENSE.md"
+echo "fetched into $D: $(ls "$D/targets" | wc -l | tr -d ' ') targets"
