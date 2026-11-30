@@ -1205,6 +1205,24 @@ impl Pen<'_> {
         let f = rx(&tr(m, p[0], p[1], p[2]), PI / 2.0);
         self.put(CYL, &f, [0.0; 3], [w, len, w], mt);
     }
+    /// A hydraulic piston between two pins in the world (each on its own part): a barrel of
+    /// length `barrel` from a, and from b a chrome rod sliding into it. Between two parts the pins'
+    /// distance changes as the joint turns, so the rod runs out and back in: it extends and
+    /// retracts with the joint. Clevises at both pins, a gland where the rod enters.
+    fn piston(&mut self, a: V3, b: V3, barrel: f32, r: f32, body: Mat, rod: Mat) {
+        let d = sub(b, a);
+        let len = len3(d).max(1e-4);
+        let u = [d[0] / len, d[1] / len, d[2] / len];
+        let along = |p: V3, k: f32| [p[0] + u[0] * k, p[1] + u[1] * k, p[2] + u[2] * k];
+        let bl = barrel.min(len - 0.015).max(0.02);
+        let end = along(a, bl);
+        self.bar(&I4, along(a, 0.012), end, r * 2.0, body);
+        self.bar(&I4, along(end, -0.012), along(end, 0.008), r * 2.5, body);
+        self.bar(&I4, along(end, -0.03), along(b, -0.01), r * 0.9, rod);
+        self.el(&I4, a, [r * 2.6; 3], body);
+        self.el(&I4, b, [r * 2.2; 3], body);
+        self.bar(&I4, along(b, -0.012), along(b, 0.012), r * 1.4, rod);
+    }
     /// a bar from a to b (in frame `m`), `w` thick
     fn bar(&mut self, m: &M4, a: V3, b: V3, w: f32, mt: Mat) {
         let d = sub(b, a);
@@ -1330,10 +1348,10 @@ fn draw_human(p: &mut Pen, r: &Rig, look: &Look) {
             for z in [-0.085f32, 0.085] {
                 p.bx(&rx(&tr(t, 0.142 * b, 0.42, z * 0.9 * open), -z.signum() * 0.42), [0.0; 3], [0.03, 0.42, 0.05], trim);
             }
-            p.el(t, [0.0, 0.08, 0.0], [0.3 * b, 0.08, 0.385 * b], belt);
+            p.el(t, [0.0, 0.08, 0.0], [0.315 * b, 0.08, 0.41 * b], belt);
             p.el(t, [0.155 * b, 0.08, 0.0], [0.05, 0.06, 0.07], belt); // (the knot; its tails are simulated)
         }
-        2 => p.el(t, [0.0, 0.06, 0.0], [0.28 * b, 0.05, 0.4 * b], mat([0.05, 0.03, 0.02], LIT, 0.4)),
+        2 => p.el(t, [0.0, 0.06, 0.0], [0.305 * b, 0.05, 0.41 * b], mat([0.05, 0.03, 0.02], LIT, 0.4)),
         3 => {
             // a hoodie: the hood behind the neck, the front pocket, drawstrings
             p.el(t, [-0.1, 0.66, 0.0], [0.2, 0.15, 0.36], top);
@@ -1462,12 +1480,17 @@ fn draw_robot(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
     let pulse = 0.7 + 0.5 * (o.time * 3.0).sin().abs();
     let led = Mat { glow: 2.2 * pulse, ..mat(look.accent, LIT, 0.0) };
     // legs
-    for &(m, m2) in &r.legs {
+    for (i, &(m, m2)) in r.legs.iter().enumerate() {
+        let z = r.side[i];
         p.axle(&m, [0.0; 3], 0.16 * b, 0.2, act);
         p.cy(&m, [0.0, -0.22, 0.0], [0.07, 0.4, 0.07], mech);
         p.seg(&m, -0.06, -0.36, 0.19 * b, 0.15 * b, 0.95, shell);
-        p.cy(&m, [-0.075 * b, -0.21, 0.0], [0.035, 0.3, 0.035], chrome);
-        p.cy(&m, [-0.075 * b, -0.1, 0.0], [0.05, 0.12, 0.05], mech);
+        // the hydraulics: hip (pelvis to thigh), knee (behind the thigh to the calf), ankle (shin
+        // to the foot), each extending and retracting with its joint
+        let f = foot_of(r, &m2);
+        p.piston(world(&r.hip, [0.085, 0.0, z * 0.12]), world(&m, [0.08 * b, -0.2, 0.0]), 0.14, 0.017, mech, chrome);
+        p.piston(world(&m, [-0.085 * b, -0.05, 0.0]), world(&m2, [-0.07 * b, -0.17, 0.0]), 0.33, 0.022, mech, chrome);
+        p.piston(world(&m2, [0.065 * b, -0.12, 0.0]), world(&f, [0.12, -0.012, 0.0]), 0.2, 0.014, mech, chrome);
         p.axle(&m2, [0.0; 3], 0.15 * b, 0.19, act);
         p.axle(&m2, [0.0; 3], 0.09, 0.2, Mat { glow: 1.2 * pulse, ..mat(look.accent, LIT, 0.0) });
         p.cy(&m2, [0.0, -0.22, 0.0], [0.06, 0.38, 0.06], mech);
@@ -1475,7 +1498,6 @@ fn draw_robot(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
         p.bx(&m2, [0.075 * b, -0.2, 0.0], [0.03, 0.22, 0.08 * b], panel);
         p.bx(&m2, [0.092 * b, -0.19, 0.0], [0.01, 0.16, 0.02], led);
         p.axle(&m2, [0.0, -0.43, 0.0], 0.09, 0.14, act);
-        let f = foot_of(r, &m2);
         p.bx(&f, [0.07, -0.035, 0.0], [0.28, 0.06, 0.14 * b], shell);
         p.bx(&f, [0.07, -0.06, 0.0], [0.29, 0.02, 0.15 * b], rubber);
     }
@@ -1552,7 +1574,9 @@ fn draw_robot(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
         p.el(t, [0.0, 0.62, z * 0.31 * b], [0.21 * b, 0.14, 0.2 * b], panel);
         p.cy(&a, [0.0, -0.15, 0.0], [0.07, 0.27, 0.07], mech);
         p.seg(&a, -0.05, -0.23, 0.135 * b, 0.115 * b, 1.0, shell);
-        p.cy(&a, [-0.06 * b, -0.15, 0.0], [0.025, 0.22, 0.025], chrome);
+        // (the shoulder's and the elbow's pistons)
+        p.piston(world(t, [0.1, 0.44, z * 0.2 * b]), world(&a, [0.045 * b, -0.1, 0.0]), 0.16, 0.013, mech, chrome);
+        p.piston(world(&a, [0.05 * b, -0.05, 0.0]), world(&e, [0.05 * b, -0.11, 0.0]), 0.21, 0.015, mech, chrome);
         p.axle(&e, [0.0; 3], 0.11, 0.15, act);
         p.seg(&e, -0.05, -0.21, 0.13 * b, 0.1 * b, 1.0, shell);
         p.cy(&e, [0.0, -0.265, 0.0], [0.09, 0.03, 0.09], mech);
@@ -1583,8 +1607,8 @@ fn draw_endo(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
     for &(m, m2) in &r.legs {
         p.el(&m, [0.0; 3], [0.16, 0.16, 0.16], chrome);
         p.seg(&m, -0.04, -0.4, 0.1, 0.08, 1.0, chrome);
-        p.cy(&m, [0.07, -0.17, 0.0], [0.07, 0.22, 0.07], dark);
-        p.cy(&m, [0.07, -0.33, 0.0], [0.035, 0.16, 0.035], chrome);
+        // (the knee's extensor: down the front of the thigh to below the knee)
+        p.piston(world(&m, [0.075, -0.07, 0.0]), world(&m2, [0.07, -0.1, 0.0]), 0.29, 0.026, dark, chrome);
         p.bx(&m, [-0.02, -0.12, 0.0], [0.08, 0.12, 0.14], dark); // (the hip actuator housing)
         p.bar(&m, [-0.04, -0.05, 0.0], [-0.05, -0.38, 0.02], 0.02, hose);
         p.el(&m2, [0.0; 3], [0.17, 0.15, 0.18], chrome);
@@ -1592,8 +1616,8 @@ fn draw_endo(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
         for dz in [-0.04f32, 0.04] {
             p.cy(&m2, [0.02, -0.21, dz], [0.05, 0.38, 0.05], chrome);
         }
-        p.cy(&m2, [-0.06, -0.15, 0.0], [0.08, 0.22, 0.08], dark);
-        p.cy(&m2, [-0.06, -0.3, 0.0], [0.04, 0.14, 0.04], chrome);
+        // (the calf: from behind the knee to the heel)
+        p.piston(world(&m2, [-0.065, -0.04, 0.0]), world(&foot_of(r, &m2), [-0.06, -0.02, 0.0]), 0.26, 0.03, dark, chrome);
         p.el(&m2, [0.0, -0.43, 0.0], [0.08, 0.08, 0.08], chrome);
         let f = foot_of(r, &m2);
         p.bx(&f, [0.05, -0.045, 0.0], [0.2, 0.035, 0.11], chrome);
@@ -1669,8 +1693,8 @@ fn draw_endo(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
         p.el(t, [0.0, 0.58, z * 0.28], [0.18, 0.18, 0.18], chrome);
         p.bx(t, [0.0, 0.65, z * 0.3], [0.2, 0.06, 0.2], chrome); // (the shoulder plate)
         p.seg(&a, -0.04, -0.27, 0.085, 0.07, 1.0, chrome);
-        p.cy(&a, [0.06, -0.12, 0.0], [0.06, 0.16, 0.06], dark);
-        p.cy(&a, [0.06, -0.23, 0.0], [0.03, 0.1, 0.03], chrome);
+        // (the elbow's flexor: the front of the upper arm to the forearm)
+        p.piston(world(&a, [0.065, -0.04, 0.0]), world(&e, [0.055, -0.09, 0.0]), 0.19, 0.022, dark, chrome);
         p.el(&e, [0.0; 3], [0.13, 0.12, 0.13], chrome);
         for dz in [-0.03f32, 0.03] {
             p.cy(&e, [0.0, -0.14, dz], [0.04, 0.27, 0.04], chrome);
@@ -3393,10 +3417,10 @@ mod tests {
 
     #[test]
     fn nothing_of_the_body_is_left_under_its_clothes() {
-        // a hoodie and jeans cover the torso and the legs: those body triangles aren't drawn, so
+        // a tracksuit covers the torso and the legs: those body triangles aren't drawn, so
         // nothing can cut through the clothes at a bend
         let mut look = look_for("Mia Chen", 0);
-        look.outfit = 3;
+        look.outfit = 5;
         look.robot = false;
         look.agent = false;
         let m = human_mesh(&look);
@@ -3411,6 +3435,47 @@ mod tests {
         assert_eq!(near_skin, 0);
         // (the hands and the face still are)
         assert!(drawn.iter().any(|&i| m.verts[i as usize].col[3] == M_SKIN && m.verts[i as usize].bones[0] as usize == B_HEAD));
+    }
+
+    #[test]
+    fn shorts_have_straight_hems_and_tight_clothes_are_painted() {
+        let mut look = look_for("Mia Chen", 0);
+        look.robot = false;
+        look.agent = false;
+        // trunks: the shorts' legs end flat (their lowest points all at the hem), not rounded
+        look.outfit = 4;
+        let m = human_mesh(&look);
+        let bind = bind_pose();
+        let inv = invert(&bind[B_THIGH[0]]);
+        let ys: Vec<f32> = m.verts.iter().filter(|v| v.col[3] == M_SHINY).map(|v| world(&inv, v.pos)).filter(|q| q[2].abs() < 0.2 && q[1] < -0.1).map(|q| q[1]).collect();
+        let lowest = ys.iter().cloned().fold(1.0f32, f32::min);
+        assert!((lowest + 0.23).abs() < 0.015, "lowest {lowest}");
+        let at_hem = ys.iter().filter(|&&y| y < -0.215).count();
+        assert!(at_hem > 30, "{at_hem} points at the hem");
+        // jeans and a tank top: painted on the body (no separate surface over it)
+        look.outfit = 3;
+        let m = human_mesh(&look);
+        let denim_on_body = m.verts.iter().filter(|v| v.col[3] == M_DENIM).count();
+        assert!(denim_on_body > 1000);
+        look.outfit = 2;
+        let m = human_mesh(&look);
+        assert!(m.verts.iter().filter(|v| v.col[3] == M_KNIT).count() > 500);
+    }
+
+    #[test]
+    fn a_robots_knee_piston_extends_and_retracts() {
+        // (the pins as draw_robot places them: behind the thigh, on the calf)
+        let span = |knee: f32| {
+            let mut pose = [0.0; 13];
+            pose[KNL] = knee;
+            let b = rig_bones(&pose, 0.0, 1.0);
+            len3(sub(world(&b[B_THIGH[0]], [-0.085, -0.05, 0.0]), world(&b[B_SHIN[0]], [-0.07, -0.17, 0.0])))
+        };
+        let straight = span(0.0);
+        let bent = span(-1.3);
+        assert!(straight - bent > 0.08, "straight {straight}, bent {bent}");
+        // (and the rod never runs out of its barrel (0.33): its stroke is shorter than the barrel)
+        assert!(straight < 2.0 * 0.33 && bent > 0.33);
     }
 
     #[test]

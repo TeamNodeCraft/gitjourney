@@ -66,6 +66,8 @@ enum Shape {
     Ell { c: V3, r: V3 },
     /// a tapered limb: from a (radius ra) to b (radius rb), rounded
     Cone { a: V3, b: V3, ra: f32, rb: f32 },
+    /// everything on the far side of a plane through o facing n (cut away: a hem, straight)
+    Half { o: V3, n: V3 },
 }
 
 struct Prim {
@@ -155,6 +157,7 @@ fn sdf(shape: &Shape, q: V3) -> f32 {
             }
             ((x2 * a2 * il2).sqrt() + y * rr) * il2 - ra
         }
+        Shape::Half { o, n } => dot3(sub(q, o), n),
     }
 }
 
@@ -165,6 +168,7 @@ fn bound(shape: &Shape) -> (V3, f32) {
             let c = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
             (c, len3(sub(b, a)) / 2.0 + ra.max(rb))
         }
+        Shape::Half { o, .. } => (o, 10.0),
     }
 }
 
@@ -356,6 +360,11 @@ impl SkinMeshBuilder {
     }
 }
 
+/// A straight hem: cut away what's below `y` down a limb bone (its -y).
+fn hem(bone: usize, y: f32) -> (usize, Shape, V3, f32) {
+    (bone, Shape::Half { o: [0.0, y, 0.0], n: [0.0, 1.0, 0.0] }, [0.0; 3], 0.0)
+}
+
 /// Shapes for a section, in their bones' frames: (bone, shape, colour, material).
 type Parts = Vec<(usize, Shape, V3, f32)>;
 
@@ -381,9 +390,14 @@ fn section(parts: Parts, cell: f32, soft: f32) -> SectionSpec {
     SectionSpec { parts, cuts: Vec::new(), cell, soft, garment: false }
 }
 
-/// A human's body for their look, in sections (see the top of this file): first the body itself,
-/// bare skin; then their garments, each its own surface over it (a little larger, cut where the
-/// skin shows), skinned to the same bones so they bend with it.
+fn garment(parts: Parts, cuts: Parts, cell: f32) -> SectionSpec {
+    SectionSpec { parts, cuts, cell, soft: 0.03, garment: true }
+}
+
+/// A human's body for their look, in sections (see the top of this file). The body first, with
+/// its anatomy: skin, and a skin-tight garment (a tank top, jeans) painted on it as its fabric.
+/// Then the loose garments, each its own surface over it (a little larger, cut straight at the
+/// hems and where the skin shows), skinned to the same bones so they bend with it.
 fn human_sections(look: &Look) -> Vec<SectionSpec> {
     let suit = look.agent;
     let b = look.bulk;
@@ -391,64 +405,95 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
     let skin = look.skin;
     let lip = [look.skin[0] * 0.8 + 0.06, look.skin[1] * 0.55, look.skin[2] * 0.55];
     let hair = if suit { [0.02, 0.016, 0.014] } else { look.hair };
-    let mut out = Vec::new();
     let s = M_SKIN;
+    // (what's painted on the body: jeans on the legs, a tank top on the torso)
+    let legs = if outfit == 3 { (look.bottom, M_DENIM) } else { (skin, s) };
+    let chest = if outfit == 2 { (look.top, M_KNIT) } else { (skin, s) };
+    let mut out = Vec::new();
 
-    // the body, bare: legs (and feet), torso, arms, head
+    // the legs: the thigh (quadriceps, the teardrop above the knee, hamstrings, adductors), the
+    // knee (its cap), the shin (two-headed calf, the shin's ridge, the Achilles tendon), the ankle
+    // (its bones), the foot (heel, arch, toes)
     for i in 0..2 {
         let (th, sh, ft) = (B_THIGH[i], B_SHIN[i], B_FOOT[i]);
+        let inner = if i == 0 { 1.0 } else { -1.0 };
+        let (lc, lm) = legs;
         out.push(section(
             vec![
-                limb_shape(th, 0.02, -0.44, 0.23 * b, 0.145 * b, skin, s),
-                blob(th, [0.025, -0.18, 0.0], [0.2 * b, 0.3, 0.19 * b], skin, s),
-                limb_shape(sh, 0.0, -0.42, 0.135 * b, 0.08 * b, skin, s),
-                blob(sh, [-0.028, -0.13, 0.0], [0.125 * b, 0.22, 0.115 * b], skin, s),
-                limb_shape(sh, -0.34, -0.44, 0.078, 0.07, skin, s),
-                blob(ft, [0.07, -0.035, 0.0], [0.25, 0.07, 0.11], skin, s),
-                blob(ft, [-0.025, -0.03, 0.0], [0.09, 0.08, 0.085], skin, s),
-                blob(ft, [0.18, -0.05, 0.0], [0.07, 0.045, 0.1], skin, s),
+                limb_shape(th, 0.03, -0.44, 0.22 * b, 0.13 * b, lc, lm),
+                blob(th, [0.035, -0.19, 0.0], [0.135 * b, 0.32, 0.15 * b], lc, lm),
+                blob(th, [0.022, -0.36, 0.035 * inner], [0.07 * b, 0.11, 0.07 * b], lc, lm),
+                blob(th, [-0.04, -0.2, 0.0], [0.11 * b, 0.3, 0.125 * b], lc, lm),
+                blob(th, [0.0, -0.1, 0.05 * inner], [0.1 * b, 0.2, 0.08 * b], lc, lm),
+                blob(sh, [0.055, 0.005, 0.0], [0.045, 0.055, 0.06], lc, lm),
+                limb_shape(sh, 0.0, -0.41, 0.115 * b, 0.068 * b, lc, lm),
+                blob(sh, [-0.04, -0.11, 0.022], [0.07 * b, 0.17, 0.06 * b], lc, lm),
+                blob(sh, [-0.04, -0.11, -0.022], [0.07 * b, 0.17, 0.06 * b], lc, lm),
+                (sh, Shape::Cone { a: [0.035, -0.05, 0.0], b: [0.027, -0.37, 0.0], ra: 0.02, rb: 0.018 }, lc, lm),
+                (sh, Shape::Cone { a: [-0.035, -0.26, 0.0], b: [-0.03, -0.43, 0.0], ra: 0.022, rb: 0.018 }, skin, s),
+                limb_shape(sh, -0.37, -0.445, 0.07, 0.065, skin, s),
+                blob(sh, [0.0, -0.425, 0.03], [0.03, 0.03, 0.025], skin, s),
+                blob(sh, [0.0, -0.43, -0.03], [0.03, 0.03, 0.025], skin, s),
+                blob(ft, [0.07, -0.035, 0.0], [0.24, 0.065, 0.1], skin, s),
+                blob(ft, [-0.03, -0.035, 0.0], [0.085, 0.07, 0.075], skin, s),
+                blob(ft, [0.06, -0.022, 0.0], [0.14, 0.04, 0.08], skin, s),
+                blob(ft, [0.175, -0.05, 0.0], [0.07, 0.04, 0.105], skin, s),
             ],
-            0.012,
-            0.03,
+            0.011,
+            0.025,
         ));
     }
-    // (under a hoodie, a tracksuit or a suit the torso never shows)
+    // the torso: pelvis and glutes, the lower belly, the obliques, the ribcage, the lats, the
+    // pectorals, the abs, the trapezius sloping to the shoulders, the collarbones, the shoulders'
+    // caps, the neck and its side muscles
     if !matches!(outfit, 3 | 5 | 99) {
+        let (cc, cm) = chest;
+        let (lc, lm) = legs;
         let mut p = vec![
-            blob(B_HIP, [0.0, 0.02, 0.0], [0.27 * b, 0.22, 0.37 * b], skin, s),
-            blob(B_TORSO, [0.005, 0.2, 0.0], [0.24 * b, 0.32, 0.32 * b], skin, s),
-            blob(B_TORSO, [-0.01, 0.46, 0.0], [0.27 * b, 0.33, 0.44 * b], skin, s),
-            blob(B_TORSO, [-0.035, 0.4, 0.0], [0.2 * b, 0.3, 0.42 * b], skin, s),
-            blob(B_TORSO, [-0.02, 0.62, 0.0], [0.18 * b, 0.12, 0.4 * b], skin, s),
-            limb_shape(B_TORSO, 0.62, 0.8, 0.125 * b.sqrt(), 0.11, skin, s),
+            blob(B_HIP, [0.0, 0.02, 0.0], [0.25 * b, 0.2, 0.35 * b], lc, lm),
+            blob(B_HIP, [0.01, 0.13, 0.0], [0.22 * b, 0.18, 0.3 * b], cc, cm),
+            blob(B_TORSO, [-0.01, 0.43, 0.0], [0.26 * b, 0.36, 0.39 * b], cc, cm),
+            blob(B_TORSO, [0.01, 0.22, 0.0], [0.22 * b, 0.26, 0.3 * b], cc, cm),
         ];
-        if b > 1.12 {
-            p.push(blob(B_TORSO, [0.05, 0.2, 0.0], [0.23 * b, 0.26, 0.34 * b], skin, s));
-        }
         for z in [-1.0f32, 1.0] {
-            p.push(blob(B_TORSO, [0.0, 0.575, z * 0.3 * b], [0.18 * b, 0.18, 0.17 * b], skin, s));
-            // (pectorals, and the abs)
-            p.push(blob(B_TORSO, [0.085 * b + 0.008, 0.5, z * 0.085 * b], [0.12, 0.13, 0.15], skin, s));
+            p.push(blob(B_HIP, [-0.07, -0.02, z * 0.075 * b], [0.15 * b, 0.17, 0.14 * b], lc, lm)); // (glutes)
+            p.push(blob(B_TORSO, [0.0, 0.24, z * 0.1 * b], [0.16 * b, 0.22, 0.11 * b], cc, cm)); // (obliques)
+            p.push(blob(B_TORSO, [-0.05, 0.42, z * 0.12 * b], [0.13 * b, 0.28, 0.15 * b], cc, cm)); // (lats)
+            p.push(blob(B_TORSO, [0.075 * b, 0.5, z * 0.072 * b], [0.11 * b, 0.12, 0.135 * b], cc, cm)); // (pecs)
             for row in 0..3 {
-                p.push(blob(B_TORSO, [0.105 * b, 0.36 - row as f32 * 0.07, z * 0.042], [0.05, 0.06, 0.07], skin, s));
+                p.push(blob(B_TORSO, [0.095 * b, 0.35 - row as f32 * 0.065, z * 0.034], [0.045, 0.058, 0.058], cc, cm)); // (abs)
             }
+            p.push((B_TORSO, Shape::Cone { a: [-0.025, 0.72, z * 0.02], b: [-0.01, 0.6, z * 0.17 * b], ra: 0.05, rb: 0.035 }, skin, s)); // (traps)
+            p.push((B_TORSO, Shape::Cone { a: [0.075, 0.625, z * 0.02], b: [0.005, 0.635, z * 0.2 * b], ra: 0.016, rb: 0.016 }, skin, s)); // (collarbones)
+            p.push(blob(B_TORSO, [0.01, 0.575, z * 0.29 * b], [0.17 * b, 0.17, 0.16 * b], skin, s)); // (shoulders)
+            p.push((B_TORSO, Shape::Cone { a: [-0.01, 0.79, z * 0.045], b: [0.06, 0.645, z * 0.02], ra: 0.015, rb: 0.013 }, skin, s)); // (the neck's sides)
         }
-        out.push(section(p, 0.013, 0.035));
+        if b > 1.12 {
+            p.push(blob(B_TORSO, [0.05, 0.2, 0.0], [0.22 * b, 0.25, 0.33 * b], cc, cm));
+        }
+        p.push(limb_shape(B_TORSO, 0.6, 0.8, 0.12 * b.sqrt(), 0.105, skin, s));
+        out.push(section(p, 0.012, 0.03));
     } else {
-        out.push(section(vec![limb_shape(B_TORSO, 0.62, 0.8, 0.125 * b.sqrt(), 0.11, skin, s)], 0.012, 0.03));
+        out.push(section(vec![limb_shape(B_TORSO, 0.6, 0.8, 0.12 * b.sqrt(), 0.105, skin, s)], 0.012, 0.03));
     }
+    // the arms: the shoulder's cap, biceps, triceps; the elbow's point; the forearm's muscles
+    // tapering to the wrist
     for i in 0..2 {
         let (up, fo) = (B_UPPER[i], B_FORE[i]);
         out.push(section(
             vec![
-                limb_shape(up, 0.0, -0.29, 0.12 * b, 0.085 * b, skin, s),
-                blob(up, [0.03, -0.14, 0.0], [0.082 * b, 0.19, 0.095 * b], skin, s),
-                blob(up, [-0.03, -0.11, 0.0], [0.088 * b, 0.2, 0.095 * b], skin, s),
-                limb_shape(fo, 0.0, -0.26, 0.095 * b, 0.068 * b, skin, s),
-                blob(fo, [0.01, -0.07, 0.0], [0.105 * b, 0.14, 0.1 * b], skin, s),
+                blob(up, [0.005, -0.04, 0.0], [0.13 * b, 0.13, 0.125 * b], skin, s),
+                limb_shape(up, 0.0, -0.29, 0.11 * b, 0.08 * b, skin, s),
+                blob(up, [0.028, -0.15, 0.0], [0.075 * b, 0.17, 0.085 * b], skin, s),
+                blob(up, [-0.03, -0.12, 0.0], [0.08 * b, 0.19, 0.085 * b], skin, s),
+                blob(fo, [-0.022, 0.0, 0.0], [0.065, 0.07, 0.065], skin, s),
+                limb_shape(fo, 0.0, -0.255, 0.09 * b, 0.058 * b, skin, s),
+                blob(fo, [0.012, -0.07, 0.012], [0.085 * b, 0.15, 0.08 * b], skin, s),
+                blob(fo, [-0.008, -0.09, -0.01], [0.07 * b, 0.15, 0.07 * b], skin, s),
+                blob(fo, [0.0, -0.255, 0.0], [0.055, 0.04, 0.072], skin, s),
             ],
-            0.011,
-            0.025,
+            0.01,
+            0.022,
         ));
     }
     // the head: skull, jaw, chin, cheekbones, brow, nose, lips, ears; the hair that lies on it
@@ -497,7 +542,7 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
     }
     out.push(section(p, 0.0055, 0.012));
 
-    // the garments, over the body
+    // the loose garments, over the body
     let (top, top_m, bottom, bottom_m) = match outfit {
         99 => ([0.014, 0.014, 0.017], M_WOOL, [0.014, 0.014, 0.017], M_WOOL),
         0 | 1 => (look.gi, M_CLOTH, look.gi, M_CLOTH),
@@ -507,64 +552,66 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
         _ => (look.gi, M_SHINY, look.gi, M_SHINY),
     };
     let trim = look.trim;
-    // the bottoms: trousers' legs (or the trunks' shorts) and their seat, with a waistband
-    // (thigh's top and bottom widths, the leg below the knee's, and where it ends)
-    let (tw0, tw1, sw0, sw1, end) = match outfit {
-        0 | 1 => (0.29, 0.22, 0.22, 0.245, -0.37),
-        2 => (0.27, 0.21, 0.2, 0.21, -0.38),
-        3 => (0.245, 0.17, 0.16, 0.145, -0.41),
-        5 => (0.255, 0.18, 0.17, 0.15, -0.41),
-        99 => (0.235, 0.17, 0.162, 0.152, -0.42),
-        _ => (0.27, 0.25, 0.0, 0.0, 0.0),
-    };
-    for i in 0..2 {
-        let (th, sh) = (B_THIGH[i], B_SHIN[i]);
-        let mut p = vec![limb_shape(th, 0.03, if outfit == 4 { -0.21 } else { -0.44 }, tw0 * b, tw1 * b, bottom, bottom_m)];
-        if outfit != 4 {
-            p.push(blob(th, [0.022, -0.18, 0.0], [tw0 * 0.9 * b, 0.32, tw0 * 0.86 * b], bottom, bottom_m));
-            p.push(limb_shape(sh, 0.0, end, sw0 * b, sw1 * b, bottom, bottom_m));
+    // the bottoms (not jeans: they're painted on): each leg a straight tube to its hem (the
+    // trunks' short and flared), and the seat (the trunks with a waistband)
+    if outfit != 3 {
+        // (the thigh's top and bottom widths, below the knee's, where the hem is)
+        let (tw0, tw1, sw0, sw1, end) = match outfit {
+            0 | 1 => (0.29, 0.23, 0.22, 0.24, -0.37),
+            2 => (0.27, 0.215, 0.2, 0.205, -0.385),
+            5 => (0.255, 0.19, 0.17, 0.155, -0.405),
+            99 => (0.235, 0.18, 0.165, 0.158, -0.415),
+            _ => (0.27, 0.3, 0.0, 0.0, -0.23),
+        };
+        for i in 0..2 {
+            let (th, sh) = (B_THIGH[i], B_SHIN[i]);
+            if outfit == 4 {
+                out.push(garment(vec![limb_shape(th, 0.03, -0.3, tw0 * b, tw1 * b, bottom, bottom_m)], vec![hem(th, end)], 0.012));
+            } else {
+                out.push(garment(
+                    vec![
+                        limb_shape(th, 0.03, -0.44, tw0 * b, tw1 * b, bottom, bottom_m),
+                        blob(th, [0.022, -0.18, 0.0], [tw0 * 0.9 * b, 0.32, tw0 * 0.86 * b], bottom, bottom_m),
+                        limb_shape(sh, 0.04, end - 0.06, sw0 * b, sw1 * b, bottom, bottom_m),
+                    ],
+                    vec![hem(sh, end)],
+                    0.012,
+                ));
+            }
         }
-        out.push(SectionSpec { garment: true, ..section(p, 0.013, 0.03) });
+        let mut seat = vec![blob(B_HIP, [0.0, 0.03, 0.0], [0.29 * b, 0.25, 0.39 * b], bottom, bottom_m)];
+        if outfit == 4 {
+            seat.push(blob(B_HIP, [0.0, 0.1, 0.0], [0.29 * b, 0.075, 0.385 * b], trim, M_KNIT)); // (the waistband)
+        }
+        out.push(garment(seat, Vec::new(), 0.012));
     }
-    let mut seat = vec![blob(B_HIP, [0.0, 0.03, 0.0], [0.3 * b, 0.26, 0.405 * b], bottom, bottom_m)];
-    if outfit == 4 {
-        seat.push(blob(B_HIP, [0.0, 0.1, 0.0], [0.305 * b, 0.07, 0.41 * b], trim, M_KNIT)); // (the waistband)
-    }
-    out.push(SectionSpec { garment: true, ..section(seat, 0.013, 0.03) });
-    // the top: the torso and shoulders, sleeves as the outfit has them, cut at the neck (and
-    // open at the chest for a gi, for a suit's shirt and tie; armholes for a tank top)
-    if outfit != 4 {
+    // the top (not a tank top: it's painted on; the trunks have none): the torso and shoulders,
+    // sleeves as the outfit has them (cut straight at their hems), cut at the neck (open at the
+    // chest for a gi; a suit's V for the shirt and tie)
+    if !matches!(outfit, 2 | 4) {
         let mut p = vec![
             blob(B_TORSO, [0.005, 0.2, 0.0], [0.27 * b, 0.35, 0.36 * b], top, top_m),
-            blob(B_TORSO, [-0.01, 0.46, 0.0], [0.3 * b, 0.36, 0.48 * b], top, top_m),
-            blob(B_TORSO, [-0.035, 0.4, 0.0], [0.23 * b, 0.33, 0.46 * b], top, top_m),
-            blob(B_TORSO, [-0.02, 0.62, 0.0], [0.2 * b, 0.14, 0.44 * b], top, top_m),
+            blob(B_TORSO, [-0.01, 0.46, 0.0], [0.3 * b, 0.36, 0.47 * b], top, top_m),
+            blob(B_TORSO, [-0.035, 0.4, 0.0], [0.23 * b, 0.33, 0.45 * b], top, top_m),
+            blob(B_TORSO, [-0.02, 0.62, 0.0], [0.2 * b, 0.14, 0.43 * b], top, top_m),
         ];
         if b > 1.12 {
             p.push(blob(B_TORSO, [0.055, 0.2, 0.0], [0.26 * b, 0.28, 0.37 * b], top, top_m));
         }
-        let mut cuts = vec![blob(B_TORSO, [0.0, 0.69, 0.0], [0.15, 0.08, 0.17], top, top_m)];
-        if outfit != 2 {
-            for z in [-1.0f32, 1.0] {
-                p.push(blob(B_TORSO, [0.0, 0.577, z * 0.3 * b], [0.205 * b, 0.205, 0.195 * b], top, top_m));
-            }
+        for z in [-1.0f32, 1.0] {
+            p.push(blob(B_TORSO, [0.0, 0.577, z * 0.29 * b], [0.2 * b, 0.2, 0.19 * b], top, top_m));
         }
+        let mut cuts = vec![blob(B_TORSO, [0.0, 0.69, 0.0], [0.15, 0.08, 0.17], top, top_m)];
         match outfit {
             0 | 1 => {
                 let open = if outfit == 0 { 1.0 } else { 0.7 };
                 cuts.push(blob(B_TORSO, [0.16 * b, 0.45, 0.0], [0.12 * open, 0.44 * open, 0.16 * open], top, top_m));
             }
             99 => cuts.push(blob(B_TORSO, [0.16 * b, 0.48, 0.0], [0.11, 0.32, 0.13], top, top_m)),
-            2 => {
-                cuts.push(blob(B_TORSO, [0.13 * b, 0.6, 0.0], [0.14, 0.17, 0.2], top, top_m));
-                for z in [-1.0f32, 1.0] {
-                    cuts.push(blob(B_TORSO, [0.0, 0.55, z * 0.31 * b], [0.17, 0.24, 0.13], top, top_m));
-                }
-            }
             5 => p.push(blob(B_TORSO, [0.02, 0.67, 0.0], [0.2, 0.07, 0.22], top, top_m)), // (the collar)
             _ => {}
         }
-        out.push(SectionSpec { parts: p, cuts, cell: 0.013, soft: 0.03, garment: true });
+        out.push(garment(p, cuts, 0.012));
         let sleeves = match outfit {
             99 | 3 | 5 => 2,
             1 => 1,
@@ -574,12 +621,14 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
             for i in 0..2 {
                 let (up, fo) = (B_UPPER[i], B_FORE[i]);
                 let mut p = vec![limb_shape(up, 0.02, -0.3, 0.15 * b, 0.135 * b, top, top_m)];
-                if sleeves == 2 {
-                    p.push(limb_shape(fo, 0.0, -0.245, 0.13 * b, 0.112 * b, top, top_m));
+                let cut = if sleeves == 2 {
+                    p.push(limb_shape(fo, 0.0, -0.29, 0.13 * b, 0.112 * b, top, top_m));
+                    hem(fo, -0.235)
                 } else {
-                    p.push(limb_shape(fo, 0.0, -0.08, 0.15 * b, 0.145 * b, top, top_m));
-                }
-                out.push(SectionSpec { garment: true, ..section(p, 0.012, 0.025) });
+                    p.push(limb_shape(fo, 0.0, -0.14, 0.15 * b, 0.145 * b, top, top_m));
+                    hem(fo, -0.08)
+                };
+                out.push(garment(p, vec![cut], 0.011));
             }
         }
     }

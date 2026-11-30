@@ -68,11 +68,14 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   commits) is an elite chrome battle endoskeleton with red eyes, marked 🦾; an "Agent …" wears a
   black suit and sunglasses (🕶️). A human's body is one skinned mesh, made for their look
   (`core/src/fighter_body.rs`): in sections (the torso, each arm, each leg, the head), each a set
-  of shapes on the skeleton's bones (tapered limbs, muscles, the skull, jaw, nose, lips, ears,
-  hair, beards) blended by their signed distances and meshed (surface nets, the head finer); the
-  sections overlap at the shoulders and hips rather than webbing. The body is bare; garments are
-  surfaces of their own over it (trousers, shorts and their waistband, tops, sleeves), a little
-  larger and cut where the skin shows (a neckline, the gi's V, a tank top's armholes); the body
+  of shapes on the skeleton's bones (tapered limbs; the muscles as they lie: quads with the
+  teardrop over the knee, hamstrings, two calf heads, the shin and Achilles, glutes, obliques,
+  ribcage, lats, pecs, abs, trapezius, collarbones, deltoids, biceps, triceps, forearms; the
+  skull, jaw, nose, lips, ears, hair, beards) blended by their signed distances and meshed (surface nets, the head finer); the
+  sections overlap at the shoulders and hips rather than webbing. Skin-tight clothes (jeans, a
+  tank top) are painted on the skin, its fabric and colour, not a surface of their own. Loose
+  ones are garments over the bare body (trousers, shorts and their waistband, tops, sleeves),
+  each a little larger, hemmed straight across like real cloth, and cut where the skin shows (a neckline, the gi's V, a tank top's armholes); the body
   under a garment isn't drawn at all, so nothing cuts through at a bend. Each fabric is shaded as
   itself, its pattern laid on the cloth (it moves with it) and faded where it'd be finer than a
   pixel: cotton canvas for a gi, denim (twill, flecks, worn fading) for jeans, knit ribs for a
@@ -85,7 +88,10 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   headband tails and a hoodie's strings (`core/src/fighter_cloth.rs`: Verlet chains and sheets
   under gravity, held to the bones, keeping their shape near the roots, not passing into the
   head, torso, thighs or arms). Hard things stay rigid on their bones: shoes (on an ankle joint that
-  keeps them flat on the floor), gloves, belts, glasses, headwear; robots altogether. Skin and
+  keeps them flat on the floor), gloves, belts, glasses, headwear; robots altogether. A robot's
+  joints are driven by hydraulic pistons pinned at both ends (hip, knee, ankle, shoulder, elbow):
+  a barrel on one, a chromed rod sliding out of it to the other, so each one strokes in and out
+  as its joint bends. Skin and
   metal have their own shading (light under the skin; chrome's reflections).
   They move like fighters: feet planted by inverse kinematics (a two-bone solve per leg; the
   hips drop where a foot couldn't reach), a walking gait where they move (each foot planted 60%
