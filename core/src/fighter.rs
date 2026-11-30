@@ -763,6 +763,9 @@ pub struct Scene {
     pub skin_meshes: [Option<std::rc::Rc<SkinMesh>>; 2],
     pub bones: Vec<M4>,
     pub skins: Vec<(usize, Part)>,
+    /// each fighter's simulated cloth sheets as a mesh this frame (in their own space), drawn as
+    /// skins 2 and 3
+    pub cloth: [(Vec<SkinVert>, Vec<u32>); 2],
     right: V3,
     up: V3,
 }
@@ -1244,14 +1247,14 @@ fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &L
     } else if look.robot {
         draw_robot(&mut pen, &r, o, look);
     } else {
-        draw_human(&mut pen, &r, o, look, k);
+        draw_human(&mut pen, &r, look);
     }
 }
 
 /// A human fighter's hard parts, over their skinned body (see fighter_body.rs): shoes and boots on
 /// the feet, gloves or wraps or fists, the belt and lapels and the other details of their outfit
 /// (a suit's shirt and tie), eyes and brows, glasses or sunglasses, hair spikes, headwear.
-fn draw_human(p: &mut Pen, r: &Rig, o: &Opts, look: &Look, k: usize) {
+fn draw_human(p: &mut Pen, r: &Rig, look: &Look) {
     let suit = look.agent;
     let b = look.bulk;
     let outfit = if suit { 99 } else { look.outfit };
@@ -1327,27 +1330,17 @@ fn draw_human(p: &mut Pen, r: &Rig, o: &Opts, look: &Look, k: usize) {
             for z in [-0.085f32, 0.085] {
                 p.bx(&rx(&tr(t, 0.142 * b, 0.42, z * 0.9 * open), -z.signum() * 0.42), [0.0; 3], [0.03, 0.42, 0.05], trim);
             }
-            p.el(t, [0.0, 0.08, 0.0], [0.29 * b, 0.08, 0.37 * b], belt);
-            let sway = (o.time * 5.0 + k as f32).sin() * 0.15;
-            for z in [-0.045, 0.045] {
-                p.bx(&rz(&tr(t, 0.16 * b, 0.06, z), 0.15 + sway), [0.0, -0.11, 0.0], [0.03, 0.22, 0.05], belt);
-            }
-            p.el(t, [0.155 * b, 0.08, 0.0], [0.05, 0.06, 0.07], belt);
+            p.el(t, [0.0, 0.08, 0.0], [0.3 * b, 0.08, 0.385 * b], belt);
+            p.el(t, [0.155 * b, 0.08, 0.0], [0.05, 0.06, 0.07], belt); // (the knot; its tails are simulated)
         }
         2 => p.el(t, [0.0, 0.06, 0.0], [0.28 * b, 0.05, 0.4 * b], mat([0.05, 0.03, 0.02], LIT, 0.4)),
         3 => {
             // a hoodie: the hood behind the neck, the front pocket, drawstrings
             p.el(t, [-0.1, 0.66, 0.0], [0.2, 0.15, 0.36], top);
-            p.bx(t, [0.135 * b, 0.22, 0.0], [0.03, 0.14, 0.26], mat(shade(look.top, 0.85), LIT, 0.05));
-            for z in [-0.04f32, 0.04] {
-                p.cy(t, [0.155 * b, 0.53, z], [0.012, 0.16, 0.012], white);
-            }
+            p.bx(t, [0.14 * b, 0.22, 0.0], [0.03, 0.14, 0.26], mat(shade(look.top, 0.85), LIT, 0.05));
         }
-        4 => p.cy(t, [0.0, 0.04, 0.0], [0.31 * b, 0.07, 0.42 * b], trim),
-        _ => {
-            p.bx(t, [0.145 * b, 0.36, 0.0], [0.02, 0.5, 0.025], trim);
-            p.cy(t, [0.02, 0.66, 0.0], [0.2, 0.07, 0.22], top);
-        }
+        4 => {}
+        _ => p.bx(t, [0.155 * b, 0.36, 0.0], [0.02, 0.5, 0.025], trim), // (the zip)
     }
     // the face: eyes and brows, or sunglasses and an earpiece; glasses
     let hd = &r.head;
@@ -1389,10 +1382,7 @@ fn draw_human(p: &mut Pen, r: &Rig, o: &Opts, look: &Look, k: usize) {
                 p.bx(&rx(&m, (f - 2.5) * 0.2), [0.0, 0.05, 0.0], [0.045, 0.12, 0.045], hair);
             }
         }
-        2 => {
-            let m = rz(&tr(hd, -0.11, 0.06, 0.0), 0.5 + (o.time * 6.0).sin() * 0.2);
-            p.el(&m, [0.0, -0.15, 0.0], [0.08, 0.3, 0.08], hair);
-        }
+        2 => p.cy(&rz(&tr(hd, -0.105, 0.06, 0.0), 1.2), [0.0; 3], [0.05, 0.03, 0.05], accent), // (the ponytail's band; the tail is simulated)
         4 => {
             for i in 0..5 {
                 let m = rz(&tr(hd, 0.06 - i as f32 * 0.05, 0.13, 0.0), 0.3 - i as f32 * 0.15);
@@ -1406,11 +1396,7 @@ fn draw_human(p: &mut Pen, r: &Rig, o: &Opts, look: &Look, k: usize) {
         0 => {
             let wide = if style == 5 { 1.38 } else { 1.0 };
             p.el(hd, [-0.01, 0.06, 0.0], [0.222 * wide, 0.045, 0.206 * wide], accent);
-            for (i, z) in [-0.03f32, 0.03].into_iter().enumerate() {
-                let wave = (o.time * 9.0 + i as f32 * 1.3).sin() * 0.25;
-                let m = rz(&tr(hd, -0.117 * wide, 0.055, z), -1.1 + wave + i as f32 * 0.25);
-                p.bx(&m, [0.0, -0.17, 0.0], [0.02, 0.34, 0.05], accent);
-            }
+            p.el(hd, [-0.117 * wide, 0.055, 0.0], [0.03, 0.045, 0.07], accent); // (the knot; the tails are simulated)
         }
         2 => {
             p.el(hd, [-0.02, 0.085, 0.0], [0.23, 0.172, 0.214], accent);
@@ -1812,6 +1798,8 @@ pub struct Game {
     looks: [Look; 2],
     /// bodies made lately, for the looks shown (pointing along the list of fights shows many)
     bodies: Vec<std::rc::Rc<SkinMesh>>,
+    /// each fighter's simulated cloth and hair
+    cloth: [Cloth; 2],
     pub scene: Scene,
 }
 
@@ -1837,7 +1825,7 @@ pub struct Hud<'a> {
 
 impl Game {
     pub fn new() -> Game {
-        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0)], last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: LOOKS, bodies: Vec::new(), scene: Scene::default() }
+        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0)], last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: LOOKS, bodies: Vec::new(), cloth: [Cloth::default(), Cloth::default()], scene: Scene::default() }
     }
 
     pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
@@ -2286,6 +2274,22 @@ impl Game {
             let o = Opts { glow: glow[k], flash: flash[k], time: time + k as f32 * 1.7, mirror: false };
             draw_fighter(sc_, k, x[k], &pose[k], &o, &self.looks[k]);
             draw_fighter(sc_, k, x[k], &pose[k], &Opts { mirror: true, ..o }, &self.looks[k]);
+        }
+        // the cloth and the hair: simulated in the world from the bones as posed, then drawn
+        if sc_.bones.len() < 2 * BONE_SLOTS {
+            sc_.bones.resize(2 * BONE_SLOTS, I4);
+        }
+        sc_.bones[31] = I4; // (the cloth's vertices are placed already: an identity bone)
+        for k in 0..2 {
+            let look = &self.looks[k];
+            if self.cloth[k].key != look_key(look) {
+                self.cloth[k] = cloth_for(look);
+            }
+            let bones = world_bones(k, x[k], &pose[k], time + k as f32 * 1.7, if look.elite { 1.05 } else { look.height });
+            if self.last_dt > 0.0 || !self.cloth[k].fresh {
+                self.cloth[k].step(&bones, look, self.last_dt);
+            }
+            draw_cloth(sc_, k, &self.cloth[k], x[k], glow[k] + flash[k]);
         }
         // soft shadows under the fighters
         for k in 0..2 {
@@ -3076,6 +3080,7 @@ fn rooftop(s: &mut Scene, t: f32, _cheer: f32) {
 }
 
 include!("fighter_body.rs");
+include!("fighter_cloth.rs");
 
 // ------------------------------------------------------------ tests
 
@@ -3297,6 +3302,93 @@ mod tests {
             let head = m.verts.iter().filter(|v| v.bones[0] as usize == B_HEAD && v.weights[0] > 0.9).count();
             assert!(head > 1500, "{name}: head {head}");
         }
+    }
+
+    /// a look with long hair, a headband and a gi (the skirt), for the cloth tests
+    fn cloth_look() -> Look {
+        let mut l = look_for("Mia Chen", 0);
+        l.hair_style = 6;
+        l.headwear = 0;
+        l.outfit = 0;
+        l.robot = false;
+        l.agent = false;
+        l
+    }
+
+    #[test]
+    fn hair_and_cloth_hang_swing_and_settle() {
+        let look = cloth_look();
+        let mut c = cloth_for(&look);
+        assert!(c.strands.len() >= 13 + 2 + 2 && c.sheets.len() == 1);
+        let bones = world_bones(0, 0.0, &STANCE, 0.0, 1.0);
+        for _ in 0..240 {
+            c.step(&bones, &look, 1.0 / 60.0);
+        }
+        let head = world(&bones[B_HEAD], [-0.01, 0.03, 0.0]);
+        for s in &c.strands {
+            for w in s.pts.windows(2) {
+                assert!((len3(sub(w[1], w[0])) - s.seg).abs() < 0.01);
+            }
+        }
+        // (long hair: its tips hang below its roots, and nothing is inside the head)
+        let hair = &c.strands[0];
+        assert!(hair.pts.last().unwrap()[1] < hair.pts[0][1] - 0.1);
+        for s in &c.strands[..13] {
+            for p in &s.pts[1..] {
+                assert!(len3(sub(*p, head)) > 0.105, "{}", len3(sub(*p, head)));
+            }
+        }
+        // (the skirt: its bottom row below its top, outside the thighs)
+        let sh = &c.sheets[0];
+        let top = sh.pts[0][1];
+        let bottom = sh.pts[sh.w * (sh.h - 1)][1];
+        assert!(bottom < top - 0.1);
+        // moving the fighter swings it; standing still again, it settles
+        let before = c.strands[0].pts.last().copied().unwrap();
+        let moved = world_bones(0, 0.3, &STANCE, 0.0, 1.0);
+        for _ in 0..6 {
+            c.step(&moved, &look, 1.0 / 60.0);
+        }
+        let swung = c.strands[0].pts.last().copied().unwrap();
+        // (the tip lags: it has moved less than the body's 0.3 so far)
+        assert!(swung[0] - before[0] < 0.29);
+        for _ in 0..400 {
+            c.step(&moved, &look, 1.0 / 60.0);
+        }
+        let settled = c.strands[0].pts.last().copied().unwrap();
+        assert!((settled[0] - before[0] - 0.3).abs() < 0.03, "{} {}", settled[0], before[0]);
+        // a jump (the playhead) starts it afresh where they are
+        let far = world_bones(0, 3.0, &STANCE, 0.0, 1.0);
+        c.step(&far, &look, 1.0 / 60.0);
+        assert!((c.strands[0].pts[0][0] - world(&far[B_HEAD], c.strands[0].rest[0])[0]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn garments_are_their_own_surfaces() {
+        // a gi: the skin and the gi are separate surfaces, the gi over the skin at the chest's
+        // sides and the skin showing in its V
+        let look = cloth_look();
+        let m = human_mesh(&look);
+        let gi = m.verts.iter().filter(|v| v.col[3] == M_CLOTH).count();
+        let skin = m.verts.iter().filter(|v| v.col[3] == M_SKIN).count();
+        assert!(gi > 1500 && skin > 1500, "gi {gi} skin {skin}");
+        // a front-centre chest point: the outermost surface there is skin (the V); at the back
+        // it's the gi
+        let bind = bind_pose();
+        let chest = world(&bind[B_TORSO], [0.0, 0.45, 0.0]);
+        let outer = |dir: V3| {
+            m.verts
+                .iter()
+                .filter(|v| {
+                    let d = sub(v.pos, chest);
+                    let along = dot3(d, dir);
+                    along > 0.0 && len3(sub(d, scale3(dir, along))) < 0.03
+                })
+                .max_by(|a, b| dot3(sub(a.pos, chest), dir).partial_cmp(&dot3(sub(b.pos, chest), dir)).unwrap())
+                .map(|v| v.col[3])
+        };
+        assert_eq!(outer([1.0, 0.0, 0.0]), Some(M_SKIN));
+        assert_eq!(outer([-1.0, 0.0, 0.0]), Some(M_CLOTH));
     }
 
     #[test]

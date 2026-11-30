@@ -70,9 +70,16 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   (`core/src/fighter_body.rs`): in sections (the torso, each arm, each leg, the head), each a set
   of shapes on the skeleton's bones (tapered limbs, muscles, the skull, jaw, nose, lips, ears,
   hair, beards) blended by their signed distances and meshed (surface nets, the head finer); the
-  sections overlap at the shoulders and hips rather than webbing. Clothing is the surface's colour;
-  every vertex is weighted to its nearest bones and the GPU deforms it from the same skeleton the
-  poses and the IK drive. Hard things stay rigid on their bones: shoes (on an ankle joint that
+  sections overlap at the shoulders and hips rather than webbing. The body is bare; garments are
+  surfaces of their own over it (trousers, shorts and their waistband, tops, sleeves), a little
+  larger and cut where the skin shows (a neckline, the gi's V, a tank top's armholes); every
+  vertex, body and garment, is weighted to its nearest bones and the GPU deforms it from the same
+  skeleton the poses and the IK drive, so the clothes bend with it. Hair has its own shading
+  (strands along its fall, a sheen across them); short styles are just that, on the head; long
+  hair and ponytails are simulated, as are a gi's skirt below the belt, a suit's tails, belt and
+  headband tails and a hoodie's strings (`core/src/fighter_cloth.rs`: Verlet chains and sheets
+  under gravity, held to the bones, keeping their shape near the roots, not passing into the
+  head, torso, thighs or arms). Hard things stay rigid on their bones: shoes (on an ankle joint that
   keeps them flat on the floor), gloves, belts, glasses, headwear; robots altogether. Skin and
   metal have their own shading (light under the skin; chrome's reflections).
   They move like fighters: feet planted by inverse kinematics (a two-bone solve per leg; the

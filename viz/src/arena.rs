@@ -109,7 +109,7 @@ fn vs_skin(i: SI) -> VO {
     var mode = 0.0;
     var spec = 0.06;
     if (code > 0.5 && code < 1.5) { mode = 6.0; spec = 0.4; }
-    else if (code > 1.5 && code < 2.5) { spec = 0.5; }
+    else if (code > 1.5 && code < 2.5) { mode = 8.0; spec = 0.5; }
     else if (code > 2.5 && code < 3.5) { spec = 0.45; }
     else if (code > 3.5) { spec = 0.08; }
     o.p = vec4<f32>(i.p.x, mode, spec, 0.0);
@@ -353,7 +353,18 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
         }
     }
     var c: vec3<f32>;
-    if (mode > 5.5 && mode < 6.5) {
+    if (mode > 7.5) {
+        // hair: fine strands down its fall, and a sheen across them (Kajiya-Kay)
+        let streak = noise(vec2<f32>(atan2(i.l.z, i.l.x) * 46.0 + i.l.y * 3.0, i.l.y * 5.0)) * 0.6 + noise(vec2<f32>(atan2(i.l.z, i.l.x) * 140.0, i.l.y * 11.0)) * 0.4;
+        let hair_albedo = albedo * (0.62 + 0.6 * streak);
+        c = shade(i.w, n, v, hair_albedo, 0.0);
+        let along = normalize(vec3<f32>(0.0, 1.0, 0.0) - n * n.y + vec3<f32>(0.0001, 0.0, 0.0));
+        let hk = normalize(u.key_dir.xyz + v);
+        let th = dot(along, hk);
+        let sheen = pow(sqrt(max(1.0 - th * th, 0.0)), 70.0);
+        c += u.key.rgb * sheen * 0.4 * (hair_albedo + vec3<f32>(0.12)) * (0.7 + 0.6 * streak);
+        albedo = hair_albedo;
+    } else if (mode > 5.5 && mode < 6.5) {
         c = skin(i.w, n, v, albedo, spec);
     } else if (mode > 6.5) {
         c = metal(i.w, n, v, albedo, spec);
@@ -463,6 +474,9 @@ pub struct Arena {
     bones: wgpu::Buffer,
     bones_group: wgpu::BindGroup,
     skin_gpu: [Option<(u64, wgpu::Buffer, wgpu::Buffer, u32)>; 2],
+    /// each fighter's simulated cloth: its vertex and index buffers (rewritten every frame), their
+    /// sizes, the triangles' count this frame
+    cloth_gpu: [Option<(wgpu::Buffer, wgpu::Buffer, usize, usize, u32)>; 2],
     skin_instances: wgpu::Buffer,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -620,7 +634,7 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
     queue.write_buffer(&vertices, 0, bytes_of(&verts));
     let capacity = 4096;
     let instances = instance_buffer(&device, capacity);
-    Ok(Arena { game: Game::new(), surface, device, queue, config, pipelines, skin_pipeline, bones, bones_group, skin_gpu: [None, None], skin_instances, uniforms, bind_group, vertices, mesh_ranges, instances, capacity, samples, targets: None, backend, dpr: 1.0, problem })
+    Ok(Arena { game: Game::new(), surface, device, queue, config, pipelines, skin_pipeline, bones, bones_group, skin_gpu: [None, None], cloth_gpu: [None, None], skin_instances, uniforms, bind_group, vertices, mesh_ranges, instances, capacity, samples, targets: None, backend, dpr: 1.0, problem })
 }
 
 #[wasm_bindgen]
@@ -799,6 +813,25 @@ impl Arena {
                 _ => {}
             }
         }
+        for k in 0..2 {
+            let (verts, idx) = &scene.cloth[k];
+            if idx.is_empty() {
+                if let Some(c) = self.cloth_gpu[k].as_mut() {
+                    c.4 = 0;
+                }
+                continue;
+            }
+            let need = (verts.len(), idx.len());
+            if self.cloth_gpu[k].as_ref().is_none_or(|c| c.2 < need.0 || c.3 < need.1) {
+                let vb = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("cloth"), size: (need.0 * 2 * std::mem::size_of::<SkinVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                let ib = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("cloth triangles"), size: (need.1 * 2 * 4) as u64, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                self.cloth_gpu[k] = Some((vb, ib, need.0 * 2, need.1 * 2, 0));
+            }
+            let c = self.cloth_gpu[k].as_mut().expect("made above");
+            self.queue.write_buffer(&c.0, 0, bytes_of(verts));
+            self.queue.write_buffer(&c.1, 0, bytes_of(idx));
+            c.4 = idx.len() as u32;
+        }
         if scene.bones.len() >= 2 * BONE_SLOTS {
             self.queue.write_buffer(&self.bones, 0, bytes_of(&scene.bones[..2 * BONE_SLOTS]));
         }
@@ -886,10 +919,17 @@ impl Arena {
                     pass.set_bind_group(1, &self.bones_group, &[]);
                     pass.set_vertex_buffer(1, self.skin_instances.slice(..));
                     for (j, (slot, _)) in scene.skins.iter().take(8).enumerate() {
-                        if let Some((_, vb, ib, n)) = &self.skin_gpu[*slot] {
-                            pass.set_vertex_buffer(0, vb.slice(..));
-                            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                            pass.draw_indexed(0..*n, 0, j as u32..j as u32 + 1);
+                        let buffers = if *slot < 2 {
+                            self.skin_gpu[*slot].as_ref().map(|g| (&g.1, &g.2, g.3))
+                        } else {
+                            self.cloth_gpu[*slot - 2].as_ref().map(|g| (&g.0, &g.1, g.4))
+                        };
+                        if let Some((vb, ib, n)) = buffers {
+                            if n > 0 {
+                                pass.set_vertex_buffer(0, vb.slice(..));
+                                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                                pass.draw_indexed(0..n, 0, j as u32..j as u32 + 1);
+                            }
                         }
                     }
                     pass.set_vertex_buffer(0, self.vertices.slice(..));
