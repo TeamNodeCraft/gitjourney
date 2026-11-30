@@ -70,7 +70,13 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   frame's scene (the fighters' poses, the rooms, the effects), and `viz/src/arena.rs` draws it
   with wgpu: lit, patterned and tone-mapped, a polished floor showing the fighters'
   reflections, 4× multisampled. `www/fighter.js` feeds it the playback's history and draws the
-  HUD. `cargo run --release -p gitjourney-core --example fight < log` replays a `git log` (see
+  HUD. Sound (`www/fighter-audio.js`, the Web Audio API, all synthesised, no files): fight sounds
+  timed to the blows (whooshes, punches, kicks, blasts, blocks, a clang when a robot is hit, the
+  K.O., the bell, a fanfare) and an announcer through the browser's speech; each room's ambience
+  (server fans and beeps, a boiler and drips, café chatter and cups, typing, a gaming rig's clicky
+  keys, wind and a crowd that cheers the big hits); and music made from a chord progression in a
+  style for each room (techno, dark, lo-fi, synthwave, an arcade theme). Sound and Music switch off
+  separately; nothing plays before a click. `cargo run --release -p gitjourney-core --example fight < log` replays a `git log` (see
   `core/examples/fight.rs`) through the rules.
 - **Project timeline:** commits per day (7-day average) wherever GitHub's daily data covers the
   view (the last 12 months), else per week (4-week average); lines added and removed, releases,

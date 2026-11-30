@@ -6,6 +6,7 @@
 // and draws the HUD over the picture: the bars, names, scores, announcer and captions.
 
 import { fightHistory, ensureHistory, loadViz } from './playback.js';
+import { audioStart, audioPause, audioFrame, audioReset, setRoom as audioRoom, setSound, setMusic, soundEnabled, musicEnabled } from './fighter-audio.js';
 
 const fmt = new Intl.NumberFormat();
 const el = (id) => document.getElementById(id);
@@ -108,6 +109,8 @@ function refreshRoster() {
 
 function startFight() {
   if (!arena) return;
+  audioStart();
+  audioReset();
   pull();
   const a = el('gf-p1').value, b = el('gf-p2').value;
   if (!a || !b || a === b || !arena.start(a, b)) return;
@@ -224,6 +227,7 @@ function frame(now) {
   try { arena.frame(dt); } catch (e) { el('gf-status').textContent = `gitFighter stopped: ${e?.message ?? e}`; return; }
   const h = arena.hud();
   showHud(h);
+  audioFrame(h, names, (n) => !!viz?.is_bot(n), +el('gf-speed').value, fighting && arena.playing());
   if (fighting) {
     const [i, count, , , , , , , , , , round, , , , ts, over, waiting] = h;
     const slider = el('gf-scrub');
@@ -251,6 +255,7 @@ function frame(now) {
 function kick() { if (!raf && visible && arena) { lastT = 0; raf = requestAnimationFrame(frame); } }
 
 async function open() {
+  audioStart();
   el('gf-intro').hidden = true;
   el('gf-main').hidden = false;
   ensureHistory();
@@ -269,7 +274,15 @@ export function initFighter() {
   rooms.addEventListener('change', () => {
     try { localStorage.setItem('gitfighter-room', rooms.value); } catch { /* (private mode: this time only) */ }
     arena?.set_room(+rooms.value);
+    audioRoom(+rooms.value);
   });
+  // sound and music, each on or off (remembered)
+  const toggles = [['gf-sound', soundEnabled, (on) => { setSound(on); if (on) audioStart(); }], ['gf-music', musicEnabled, setMusic]];
+  for (const [id, get, set] of toggles) {
+    const b = el(id);
+    b.setAttribute('aria-pressed', String(get()));
+    b.addEventListener('click', () => { set(!get()); b.setAttribute('aria-pressed', String(get())); });
+  }
   el('gf-open').addEventListener('click', open);
   el('gf-fight').addEventListener('click', startFight);
   el('gf-swap').addEventListener('click', () => {
@@ -287,7 +300,8 @@ export function initFighter() {
   c.addEventListener('pointermove', (e) => { if (down != null && arena) { arena.orbit(e.clientX - down); down = e.clientX; } });
   c.addEventListener('pointerup', () => { down = null; });
   c.addEventListener('dblclick', () => arena?.reset_view());
-  new IntersectionObserver((es) => { visible = es[0].isIntersecting; kick(); }).observe(el('gf-stage'));
+  new IntersectionObserver((es) => { visible = es[0].isIntersecting; audioPause(!visible || document.hidden); kick(); }).observe(el('gf-stage'));
+  document.addEventListener('visibilitychange', () => audioPause(!visible || document.hidden));
 }
 
 /** A new repository: back to the panel's start. */

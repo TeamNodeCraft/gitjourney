@@ -536,7 +536,11 @@
     #gf-caption { position: absolute; left: 12px; right: 12px; bottom: 10px; color: #e6e8ee; font-size: 12px; text-align: center; pointer-events: none;
       background: rgb(0 0 0 / .55); padding: 5px 10px; border-radius: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #gf-caption:empty { display: none; }
-    .gf-room-pick { margin-left: auto; display: flex; align-items: center; gap: 6px; color: var(--muted); }
+    .gf-audio { margin-left: auto; display: flex; gap: 6px; }
+    #fight-panel .gf-tog { font-size: 12px; padding: 3px 10px; }
+    #fight-panel .gf-tog[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+    #fight-panel .gf-tog[aria-pressed="false"] { opacity: .6; text-decoration: line-through; }
+    .gf-room-pick { display: flex; align-items: center; gap: 6px; color: var(--muted); }
     #fight-panel .chart-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     #gf-stage::after { content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 1;
       background: radial-gradient(ellipse at 50% 55%, transparent 55%, rgb(0 0 0 / .5)); }
@@ -706,7 +710,7 @@
     </div>
 
     <div class="panel" id="fight-panel">
-      <div class="chart-head"><h3>gitFighter</h3><span class="muted small" id="gf-backend" hidden></span><label class="gf-room-pick small">Room <select id="gf-room" aria-label="Room"></select></label></div>
+      <div class="chart-head"><h3>gitFighter</h3><span class="muted small" id="gf-backend" hidden></span><span class="gf-audio"><button type="button" id="gf-sound" class="gf-tog" title="Fight sounds and the room’s ambience">Sound</button><button type="button" id="gf-music" class="gf-tog" title="Background music">Music</button></span><label class="gf-room-pick small">Room <select id="gf-room" aria-label="Room"></select></label></div>
       <div id="gf-intro">
         <p class="muted small">Two authors fight through the project’s history, arcade style. Every commit is a move:
           overwriting the other’s work (changing or deleting a file they touched last) is an attack, harder the higher the attacker
