@@ -307,7 +307,8 @@ export function audioFrame(h, names, robot, speed, playing) {
     if (fast && dmg < 8 && !ko) return;
     if (t - st.lastSfx < 0.04) return;
     st.lastSfx = t;
-    const foe = names[1 - w];
+    // (whom the blow is aimed at: in the arena, the move's target, not simply 'the other one')
+    const foe = names[h[65] ?? 1 - w] ?? '';
     if (block && h[31] > 0) sfx.whoosh(t - 0.05, 1.2);
     else if (block) sfx.block(t);
     else if (kind === 'punch') sfx.punch(t, dmg);

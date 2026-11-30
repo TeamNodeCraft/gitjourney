@@ -389,7 +389,7 @@ function syncPlay() {
 const fmtDay = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 /** A name as shown: top AIs and bots with a robot arm, other AIs and bots with a robot, agents
  *  with sunglasses. */
-const label = (name) => (arena?.is_elite(name) ? `🦾 ${name}` : viz?.is_bot(name) ? `🤖 ${name}` : viz?.is_agent(name) ? `🕶️ ${name}` : name);
+const label = (name) => (!name ? '' : arena?.is_elite(name) ? `🦾 ${name}` : viz?.is_bot(name) ? `🤖 ${name}` : viz?.is_agent(name) ? `🕶️ ${name}` : name);
 const short = (p) => (p.length > 38 ? '…' + p.slice(-37) : p);
 
 /** The arena's figures from the HUD (see Arena.hud): how many fight, then for fighter k its
@@ -679,8 +679,21 @@ function endCard(h) {
   });
 }
 
+/** One frame of the arena and its HUD. An error in it is reported once and the next frame still
+ *  comes: one bad moment mustn't stop the whole fight (it would look frozen). */
+let frameError = '';
 function frame(now) {
   raf = 0;
+  try {
+    frameBody(now);
+  } catch (e) {
+    const what = String(e?.stack ?? e);
+    if (what !== frameError) { frameError = what; console.error('gitFighter: a frame failed:', e); }
+    if (!raf && arena && visible) raf = requestAnimationFrame(frame);
+  }
+}
+
+function frameBody(now) {
   if (!arena || !visible) return;
   const dt = Math.min(0.1, (now - (lastT || now)) / 1000);
   lastT = now;
@@ -691,7 +704,7 @@ function frame(now) {
   try { arena.frame(dt); } catch (e) { el('gf-status').textContent = `gitFighter stopped: ${e?.message ?? e}`; return; }
   const h = arena.hud();
   showHud(h);
-  audioFrame(h, names, (n) => !!viz?.is_bot(n), +el('gf-speed').value, fighting && arena.playing());
+  audioFrame(h, names, (n) => !!n && !!viz?.is_bot(n), +el('gf-speed').value, fighting && arena.playing());
   if (fighting) {
     const [i, count, , , , , , , , , , round, , , , ts, over, waiting] = h;
     const slider = el('gf-scrub');
