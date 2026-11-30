@@ -2593,6 +2593,18 @@ export function fightHistory(from = 0) {
   return { gen, repo, commits: out, upTo: fedLog.length, done, total: Math.max(listing.total, plan.length) };
 }
 
+/** What downloading the whole history would cost, for gitFighter to ask before it does: whether
+ *  it's started already or saved on this device (then little is asked), about how many commits and
+ *  GitHub requests it is, and how many requests are left this hour (null: not known yet). */
+export async function historyCost() {
+  if (!repo || !deps) return null;
+  const started = !!local || plan.length > 0 || $('#play-load').disabled;
+  const saved = !!(await cacheGet(`map:${repo.toLowerCase()}`));
+  const w = deps.weekly?.();
+  const commits = w ? w.commits.reduce((n, c) => n + c, 0) : 0;
+  return { started, saved, commits, requests: estimate(commits), left: deps.getRate()?.rem ?? null, token: deps.hasToken() };
+}
+
 /** Starts the playback's download if it hasn't started (gitFighter needs the history too). */
 export function ensureHistory() {
   if (repo && !plan.length && !$('#play-load').disabled) load();

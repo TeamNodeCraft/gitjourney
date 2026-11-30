@@ -553,6 +553,12 @@
     #fight-panel .gf-modes button + button { border-left: 0; }
     #fight-panel .gf-modes button[aria-pressed="true"] { color: #1a1022; background: linear-gradient(#fff36b, #f0c419 55%, #d99a0b); }
     #gf-pick.arena #gf-scene-label { display: none; }
+    /* before a big download: what it costs, and the button that starts it */
+    .gf-listwrap { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+    .gf-listwrap #gf-list { flex: 1 1 auto; }
+    #gf-ask { display: grid; justify-items: center; gap: 8px; text-align: center; }
+    #gf-ask[hidden] { display: none; }
+    #gf-ask p { margin: 0; font-size: 12px; color: #d6d9e2; max-width: 520px; line-height: 1.45; }
     /* (a battle's cast on a line of its own, its figures under it) */
     #fight-panel #gf-list button.multi { grid-template-columns: 1fr; }
     #fight-panel #gf-list button.multi .gf-vs { white-space: normal; }
@@ -939,7 +945,10 @@
                 </select></label>
                 <label id="gf-scene-label"><span>Scene</span><select id="gf-scene" aria-label="Scene" title="Where the fights you choose are fought (and their music); fights that play on by themselves get a new one at random"></select></label>
               </div>
-              <ol id="gf-list"></ol>
+              <div class="gf-listwrap">
+                <div id="gf-ask" hidden><p id="gf-ask-text"></p><button type="button" id="gf-ask-load" class="gf-go">Load history</button></div>
+                <ol id="gf-list"></ol>
+              </div>
               <div id="gf-status"></div>
             </div>
           </div>

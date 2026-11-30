@@ -5,7 +5,7 @@
 // wasm the history playback loads. This file feeds it the history the playback has downloaded,
 // and draws the HUD over the picture: the bars, names, scores, announcer and captions.
 
-import { fightHistory, ensureHistory, loadViz } from './playback.js';
+import { fightHistory, ensureHistory, historyCost, loadViz } from './playback.js';
 import { CALLS } from './fighter-calls.js';
 import { audioStart, audioPause, audioFrame, audioReset, setRoom as audioRoom, setSound, setMusic, soundEnabled, musicEnabled } from './fighter-audio.js';
 
@@ -318,7 +318,7 @@ function renderFights() {
   }
   const loading = hist.done ? '' : ` · history loading: ${fmt.format(hist.upTo)} of about ${fmt.format(hist.total || hist.upTo)} commits`;
   const all = listed(), what = mode === 'arena' ? 'battles' : 'fights';
-  el('gf-status').textContent = !hist.upTo ? 'Loading the history…'
+  el('gf-status').textContent = !hist.upTo ? (askingHistory ? '' : 'Loading the history…')
     : !all.length ? (mode === 'arena'
       ? `No battles yet: three or more contributors overwriting each other's work, each hitting and being hit (6 exchanges, no pause over 3 weeks)${loading}.`
       : `No fights yet: nobody has overwritten the same work back and forth (3 exchanges, no pause over 3 weeks)${loading}.`)
@@ -738,11 +738,32 @@ function frameBody(now) {
 
 function kick() { if (!raf && visible && arena) { lastT = 0; raf = requestAnimationFrame(frame); } }
 
+/** A history bigger than this (in GitHub requests to download it) is asked about first. */
+const ASK_OVER = 50;
+let askingHistory = false;
+/** Before a big download: what it costs, and a button to start it (gitFighter fights with what's
+ *  loaded; nothing is asked of GitHub until then). */
+function askHistory(cost) {
+  askingHistory = true;
+  const f = fmt.format;
+  const short = cost.left != null && cost.requests > cost.left;
+  el('gf-ask-text').textContent = `gitFighter needs this project's whole history: about ${f(cost.commits)} commits, about ${f(cost.requests)} GitHub requests`
+    + (cost.left != null ? ` (you have ${f(cost.left)} left this hour)` : '')
+    + '. It is saved in this browser afterwards, so it downloads once.'
+    + (short ? ` That's more than you have left: it will stop partway${cost.token ? '' : ' (a token gives 5,000 an hour)'}.` : '')
+    + ' Big commits can take a request each, so it may take more.';
+  el('gf-ask').hidden = false;
+  renderFights();
+}
+
 async function open() {
   audioStart();
   el('gf-intro').hidden = true;
   el('gf-main').hidden = false;
-  ensureHistory();
+  // (the history: at once if it's here, saved, or small; else asked about first)
+  const cost = await historyCost().catch(() => null);
+  if (cost && !cost.started && !cost.saved && cost.requests > ASK_OVER) askHistory(cost);
+  else ensureHistory();
   try { await ensureArena(); }
   catch (e) { el('gf-status').textContent = `gitFighter needs WebGPU or WebGL2: ${e?.message ?? e}`; return; }
   pull();
@@ -777,6 +798,12 @@ export function initFighter() {
   }
   el('gf-open').addEventListener('click', open);
   el('gf-next-play').addEventListener('click', playNext);
+  el('gf-ask-load').addEventListener('click', () => {
+    askingHistory = false;
+    el('gf-ask').hidden = true;
+    ensureHistory();
+    renderFights();
+  });
   // pair fights or the arena: which list the picker shows
   const setMode = (m) => {
     mode = m;
@@ -917,7 +944,10 @@ export function resetFighter() {
   if (!el('fight-panel')) return;
   backToPicker();
   fights = [];
+  battles = [];
   fightsAt = -1;
+  askingHistory = false;
+  el('gf-ask').hidden = true;
   el('gf-list').textContent = '';
   el('gf-name1').textContent = 'Player 1';
   el('gf-name2').textContent = 'Player 2';
