@@ -1741,34 +1741,93 @@ fn draw_endo(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
 
 // ------------------------------------------------------------ playing a fight
 
-// (each fighter's distance from the centre at rest: close enough that a blow is a step or two in)
-const GAP: f32 = 1.0;
-/// a stride's length: half a walk cycle covers it
-const STRIDE: f32 = 0.62;
+// (each fighter's distance from the centre at rest: close enough that a blow is a step in)
+const GAP: f32 = 0.85;
+/// a step's length: half a walk cycle covers it
+const STRIDE: f32 = 0.42;
+/// the leg's bones (the rig's): hip to knee, knee to ankle; the ankle's height above the sole
+const THIGH: f32 = 0.44;
+const SHIN: f32 = 0.44;
+const ANKLE_UP: f32 = 0.07;
+/// how much of the cycle a foot is planted (more than half: walking, both feet down at times)
+const STANCE_SHARE: f32 = 0.6;
 
-/// The walk cycle laid over a pose: `phase` runs with the distance walked (forwards or back),
-/// `amount` how much they're walking (0 standing, 1 striding out). Hips swing, the knee of the
-/// leg swinging through folds, the arms swing against the legs, the body bobs at each step and
-/// leans into the walk. Standing, they bounce lightly from foot to foot.
-fn stride(p: &mut Pose, phase: f32, amount: f32, time: f32) {
+/// Where the ankle is (from the hip joint, x forward, y up) for a hip and a knee angle.
+fn ankle_at(hip: f32, knee: f32) -> (f32, f32) {
+    (THIGH * hip.sin() + SHIN * (hip + knee).sin(), -THIGH * hip.cos() - SHIN * (hip + knee).cos())
+}
+
+/// Two-bone inverse kinematics: the hip and knee angles that put the ankle at (x, y) from the hip
+/// joint, the knee bending forward (out of reach: the leg straight, pointing at it).
+fn leg_ik(x: f32, y: f32) -> (f32, f32) {
+    let d = (x * x + y * y).sqrt().clamp(0.05, THIGH + SHIN - 1e-4);
+    let toward = x.atan2(-y);
+    let at_hip = ((THIGH * THIGH + d * d - SHIN * SHIN) / (2.0 * THIGH * d)).clamp(-1.0, 1.0).acos();
+    let at_knee = ((THIGH * THIGH + SHIN * SHIN - d * d) / (2.0 * THIGH * SHIN)).clamp(-1.0, 1.0).acos();
+    (toward + at_hip, -(PI - at_knee))
+}
+
+/// The hip joint's height above the floor, as the rig places it.
+fn hip_height(p: &Pose, rig_time: f32) -> f32 {
+    0.98 - p[CROUCH] * 0.5 + p[Y] + (rig_time * 4.0).sin() * 0.025 * (1.0 - p[FALL].abs().min(1.0))
+}
+
+/// Footwork over a pose: feet planted on the floor by inverse kinematics, and a walk where they
+/// move. `phase` runs with the distance walked (forwards or back), `amount` is how much they're
+/// walking (0 standing, 1 walking). Each foot is planted for 60% of the cycle, still on the floor
+/// while the body passes over it, then swings forward with a small lift; the feet are half a
+/// cycle apart. Hips drop where a planted foot couldn't reach. A leg raised on purpose (a kick, a
+/// jump) is left as it is; so is a fall. `rig_time` is the time the rig bobs to.
+fn footwork(p: &mut Pose, phase: f32, amount: f32, rig_time: f32) {
     let a = amount;
-    let (sn, cs) = phase.sin_cos();
-    p[HIPL] += a * 0.62 * sn;
-    p[HIPR] -= a * 0.62 * sn;
-    p[KNL] -= a * (0.12 + 0.85 * (-cs).max(0.0));
-    p[KNR] -= a * (0.12 + 0.85 * cs.max(0.0));
-    p[SHL] -= a * 0.24 * sn;
-    p[SHR] += a * 0.24 * sn;
-    p[TWIST] += a * 0.12 * sn;
-    p[Y] -= a * 0.045 * (1.0 - (2.0 * phase).cos().abs());
-    p[LEAN] += a * 0.08;
-    // (on the spot: a light bounce from foot to foot)
-    let idle = (1.0 - a) * 0.5;
-    let b = (time * 3.6).sin();
-    p[KNL] -= idle * 0.16 * b.max(0.0);
-    p[KNR] -= idle * 0.16 * (-b).max(0.0);
-    p[HIPL] += idle * 0.06 * b.max(0.0);
-    p[HIPR] += idle * 0.06 * (-b).max(0.0);
+    let sn = phase.sin();
+    // (the upper body: a calm swing against the legs)
+    p[SHL] -= a * 0.12 * sn;
+    p[SHR] += a * 0.12 * sn;
+    p[TWIST] += a * 0.06 * sn;
+    p[LEAN] += a * 0.03;
+    p[CROUCH] += a * 0.05;
+    if p[FALL] != 0.0 {
+        return;
+    }
+    let legs = [(HIPL, KNL, 0.0f32, 0.1f32), (HIPR, KNR, 0.5, -0.1)];
+    let mut feet = [(0.0f32, 0.0f32, false); 2];
+    let hip = hip_height(p, rig_time);
+    for (i, &(hi, ki, offset, base)) in legs.iter().enumerate() {
+        let (fx, fy) = ankle_at(p[hi], p[ki]);
+        // (a foot well off the floor in the pose is raised on purpose)
+        if hip + fy - ANKLE_UP > 0.25 {
+            continue;
+        }
+        let u = (phase / (2.0 * PI) + offset).rem_euclid(1.0);
+        let reach = STANCE_SHARE * STRIDE;
+        let (gx, lift) = if u < STANCE_SHARE {
+            (reach - u / STANCE_SHARE * 2.0 * reach, 0.0)
+        } else {
+            let v = (u - STANCE_SHARE) / (1.0 - STANCE_SHARE);
+            (-reach + ease(v) * 2.0 * reach, (v * PI).sin() * 0.08)
+        };
+        feet[i] = (fx + (base + gx - fx) * a, lift * a, true);
+    }
+    // (the hips come down so every planted foot reaches the floor)
+    let mut hip = hip;
+    for &(x, lift, planted) in &feet {
+        if planted {
+            let most = ((THIGH + SHIN - 0.005).powi(2) - x * x).max(0.0).sqrt() + ANKLE_UP + lift;
+            if hip > most {
+                p[Y] -= hip - most;
+                hip = most;
+            }
+        }
+    }
+    for (i, &(hi, ki, _, _)) in legs.iter().enumerate() {
+        let (x, lift, planted) = feet[i];
+        if planted {
+            let (h, k) = leg_ik(x, ANKLE_UP + lift - hip);
+            p[hi] = h;
+            p[ki] = k;
+        }
+    }
 }
 
 pub struct Game {
@@ -2145,10 +2204,10 @@ impl Game {
                 pose[1 - wi] = mix(&STANCE, &pose_of("ko"), ease(s / 0.8));
                 x[1 - wi] += if wi == 0 { 0.4 } else { -0.4 } * ease(s / 0.8);
                 cheer = 1.0;
-            } else if m.kind == Kind::Round && s < 1.0 {
+            } else if m.kind == Kind::Round && s < 1.5 {
                 // (walking in from the corners: the walk cycle strides them in)
-                let k = ease(s);
-                x = [-4.0 + (4.0 - GAP) * k, 4.0 - (4.0 - GAP) * k];
+                let k = ease(s / 1.5);
+                x = [-2.6 + (2.6 - GAP) * k, 2.6 - (2.6 - GAP) * k];
             }
         }
 
@@ -2167,14 +2226,15 @@ impl Game {
                 w.0 += dx * face / STRIDE * PI;
             }
             let speed = if dt > 0.0 && !teleport { dx.abs() / dt } else { 0.0 };
-            let target = if on_feet { (speed / 1.6).min(1.0) } else { 0.0 };
+            let target = if on_feet { (speed / 1.2).min(1.0) } else { 0.0 };
             // (it eases in and out over a few frames)
             w.2 += (target - w.2) * (1.0 - (-dt * 16.0).exp());
             if !on_feet {
                 w.2 = w.2.min(0.2);
             }
             let (phase, amount) = (w.0, w.2);
-            stride(&mut pose[k], phase, if on_feet { amount } else { 0.0 }, time + k as f32 * 0.9);
+            // (the rig bobs to the draw's time, `time + k × 1.7`: the feet must agree)
+            footwork(&mut pose[k], phase, if on_feet { amount } else { 0.0 }, time + k as f32 * 1.7);
         }
 
         // the camera: low, following the fighters, shaking on hits
@@ -3170,6 +3230,49 @@ mod tests {
         assert_eq!(core(&g), 0);
         // (the blast: rings, a pillar, sparks: many more glows than before it)
         assert!(glows(&g) > quiet + 30);
+    }
+
+    #[test]
+    fn feet_stay_on_the_floor() {
+        // standing, hit, punching: both feet on the floor
+        for name in ["", "hit", "punch", "block", "win", "charge"] {
+            let mut p = pose_of(name);
+            footwork(&mut p, 0.0, 0.0, 0.3);
+            let hip = hip_height(&p, 0.3);
+            for (h, k) in [(HIPL, KNL), (HIPR, KNR)] {
+                let (_, y) = ankle_at(p[h], p[k]);
+                assert!((hip + y - ANKLE_UP).abs() < 0.005, "{name}: {}", hip + y - ANKLE_UP);
+            }
+        }
+        // a kick leaves the kicking leg up
+        let mut p = pose_of("kick");
+        footwork(&mut p, 0.0, 0.0, 0.3);
+        let hip = hip_height(&p, 0.3);
+        assert!(hip + ankle_at(p[HIPR], p[KNR]).1 > 0.3);
+        // walking: while a foot is planted its place on the floor doesn't move as the body does
+        let (mut body, mut phase) = (0.0f32, 0.0f32);
+        let mut planted_at: Option<f32> = None;
+        for _ in 0..40 {
+            let dx = 0.01;
+            body += dx;
+            phase += dx / STRIDE * PI;
+            let mut p = STANCE;
+            footwork(&mut p, phase, 1.0, 0.0);
+            let hip = hip_height(&p, 0.0);
+            let (x, y) = ankle_at(p[HIPL], p[KNL]);
+            let on_floor = (hip + y - ANKLE_UP).abs() < 0.005;
+            let u = (phase / (2.0 * PI)).rem_euclid(1.0);
+            if u < STANCE_SHARE - 0.02 && u > 0.02 {
+                assert!(on_floor);
+                let world = body + x;
+                match planted_at {
+                    Some(w) => assert!((world - w).abs() < 0.01, "slid {} → {world}", w),
+                    None => planted_at = Some(world),
+                }
+            } else {
+                planted_at = None;
+            }
+        }
     }
 
     #[test]
