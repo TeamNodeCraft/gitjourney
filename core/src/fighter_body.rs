@@ -674,13 +674,38 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
     out
 }
 
+/// Fast zero-allocation FNV-1a hash of a fighter's Look + MakeHuman availability (called every frame).
 fn look_key(look: &Look) -> u64 {
-    // (and whether it's MakeHuman's body: a body made before it came is made again)
-    let text = format!("{look:?}{}", has_human_base());
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let mut v3 = |c: V3| {
+        for x in c {
+            mix(&x.to_bits().to_le_bytes());
+        }
+    };
+    v3(look.gi);
+    v3(look.trim);
+    v3(look.accent);
+    v3(look.skin);
+    v3(look.hair);
+    v3(look.belt);
+    v3(look.top);
+    v3(look.bottom);
+    mix(&[
+        look.hair_style, look.outfit, look.hands, look.headwear, look.facial, look.glasses as u8, look.robot_head,
+        look.robot as u8, look.agent as u8, look.elite as u8, look.moves, look.victory, look.lefty as u8, has_human_base() as u8,
+    ]);
+    for x in [
+        look.height, look.bulk, look.sway, look.tempo,
+        look.body.age, look.body.gender, look.body.muscle, look.body.weight,
+        look.body.height, look.body.african, look.body.asian, look.body.caucasian,
+    ] {
+        mix(&x.to_bits().to_le_bytes());
     }
     h
 }

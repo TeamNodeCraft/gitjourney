@@ -315,37 +315,41 @@ fn pbr(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, rough_in: f3
     var c = light(n, v, u.key_dir.xyz, u.key.rgb, diff, f0, a, nv, wrap) * dao;
     for (var i = 0; i < 8; i++) {
         let lc = u.light_cols[i];
+        if (lc.w <= 0.0001) { continue; }
         let lp = u.lights[i];
         let d = lp.xyz - w;
-        let dist = length(d);
-        let att = pow(clamp(1.0 - dist / max(lp.w, 0.001), 0.0, 1.0), 2.0) * lc.w;
-        if (att > 0.0) {
-            c += light(n, v, d / max(dist, 0.0001), lc.rgb * att, diff, f0, a, nv, wrap) * dao;
-        }
+        let r = max(lp.w, 0.001);
+        let d2 = dot(d, d);
+        if (d2 >= r * r) { continue; }
+        let dist = sqrt(d2);
+        let t = 1.0 - dist / r;
+        let att = t * t * lc.w;
+        c += light(n, v, d / max(dist, 0.0001), lc.rgb * att, diff, f0, a, nv, wrap) * dao;
     }
     let fe = env_brdf(f0, rough, nv);
     // (specular occlusion, Lagarde's: a crevice hides reflections too, more so the rougher)
     let so = clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
     c += diff * hemi(n) * (vec3<f32>(1.0) - fe) * ao;
-    // (the room's lamps in the reflection too, blurred by the roughness: what makes chrome read
-    // as chrome in a dim room)
+    // (the room's lamps in the reflection too, blurred by the roughness: skip on very matte surfaces)
     let r = reflect(-v, n);
-    let pw = mix(90.0, 3.0, rough * rough);
     var le = envr(r, rough);
-    if (u.bake.z > 0.5) {
-        // (the baked room itself in the reflection: sharp on the smooth, the old blur on the rough)
-        let h = world_hit(w, r, 3);
-        let wc = textureSampleLevel(world_cube, world_samp, normalize(h.xyz - u.cap.xyz), 0.0).rgb * u.bake.y;
-        let sm = (1.0 - rough) * (1.0 - rough);
-        le = mix(le, wc + le * 0.2, sm * 0.85);
-    }
-    for (var i = 0; i < 8; i++) {
-        let lc = u.light_cols[i];
-        let lp = u.lights[i];
-        let d = lp.xyz - w;
-        let dist = length(d);
-        let fall = clamp(1.0 - dist / max(lp.w * 3.0, 0.001), 0.0, 1.0);
-        le += lc.rgb * lc.w * fall * fall * pow(max(dot(r, d / max(dist, 0.0001)), 0.0), pw) * (pw + 2.0) / 16.0;
+    if (rough < 0.88 || metal > 0.05) {
+        let pw = mix(90.0, 3.0, rough * rough);
+        let pscale = (pw + 2.0) * 0.0625;
+        for (var i = 0; i < 8; i++) {
+            let lc = u.light_cols[i];
+            if (lc.w <= 0.0001) { continue; }
+            let lp = u.lights[i];
+            let d = lp.xyz - w;
+            let rad = max(lp.w * 3.0, 0.001);
+            let d2 = dot(d, d);
+            if (d2 >= rad * rad) { continue; }
+            let dist = sqrt(d2);
+            let rd = dot(r, d / max(dist, 0.0001));
+            if (rd <= 0.0) { continue; }
+            let fall = 1.0 - dist / rad;
+            le += lc.rgb * lc.w * fall * fall * pow(rd, pw) * pscale;
+        }
     }
     c += le * fe * so;
     return c;
@@ -386,13 +390,15 @@ fn skin(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, ao: f32, po
     var c = skin_one(n, v, u.key_dir.xyz, u.key.rgb, albedo, nv, pores) * dao;
     for (var i = 0; i < 8; i++) {
         let lc = u.light_cols[i];
+        if (lc.w <= 0.0001) { continue; }
         let lp = u.lights[i];
         let d = lp.xyz - w;
-        let dist = length(d);
-        let att = pow(clamp(1.0 - dist / max(lp.w, 0.001), 0.0, 1.0), 2.0) * lc.w;
-        if (att > 0.0) {
-            c += skin_one(n, v, d / max(dist, 0.0001), lc.rgb * att, albedo, nv, pores) * dao;
-        }
+        let r = max(lp.w, 0.001);
+        let d2 = dot(d, d);
+        if (d2 >= r * r) { continue; }
+        let dist = sqrt(d2);
+        let t = 1.0 - dist / r;
+        c += skin_one(n, v, d / max(dist, 0.0001), lc.rgb * (t * t * lc.w), albedo, nv, pores) * dao;
     }
     let rough = 0.72;
     let fe = env_brdf(vec3<f32>(0.028), rough, nv);
@@ -401,22 +407,18 @@ fn skin(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, ao: f32, po
     return c;
 }
 
-/// how much of the sky a sphere hides from a point facing n (Quilez's analytic occlusion)
+/// Fast analytic sphere occlusion with squared-distance early-out (no acos/atan/3x sqrt per pixel).
 fn sphere_occ(p: vec3<f32>, n: vec3<f32>, s: vec4<f32>) -> f32 {
     if (s.w <= 0.0) { return 0.0; }
     let di = s.xyz - p;
-    let l = length(di);
-    let nl = dot(n, di / l);
-    let h = max(l / s.w, 1.01);
-    let h2 = h * h;
-    let k2 = 1.0 - h2 * nl * nl;
-    var res = max(0.0, nl) / h2;
-    if (k2 > 0.001) {
-        res = nl * acos(clamp(-nl * sqrt((h2 - 1.0) / max(1.0 - nl * nl, 1e-4)), -1.0, 1.0)) - sqrt(k2 * (h2 - 1.0));
-        res = res / h2 + atan(sqrt(k2 / (h2 - 1.0)));
-        res = res / PI;
-    }
-    return clamp(res, 0.0, 1.0);
+    let d2 = dot(di, di);
+    let r2 = s.w * s.w;
+    if (d2 > r2 * 32.0) { return 0.0; }
+    let inv_l = inverseSqrt(max(d2, 1e-6));
+    let nl = dot(n, di * inv_l);
+    let inv_h = min(s.w * inv_l, 0.99);
+    let wrap = max((nl + inv_h) / (1.0 + inv_h), 0.0);
+    return clamp(wrap * inv_h * inv_h, 0.0, 1.0);
 }
 /// the fighters' occlusion of a point (the floor under them, a wall behind)
 fn fighters_ao(p: vec3<f32>, n: vec3<f32>) -> f32 {
@@ -547,13 +549,13 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
     if (mode > 0.5 && mode < 1.5) {
         // floors, in world x and z
         let q = i.w.xz;
-        // (relief: the height's slope by central differences bends the normal; grooves are cavities)
+        // (relief: 3-sample forward differences instead of 5-sample central; skipped far away)
         let e = 0.004;
         let h0 = floor_h(q, variant, fwq);
-        let hx = floor_h(q + vec2<f32>(e, 0.0), variant, fwq) - floor_h(q - vec2<f32>(e, 0.0), variant, fwq);
-        let hz = floor_h(q + vec2<f32>(0.0, e), variant, fwq) - floor_h(q - vec2<f32>(0.0, e), variant, fwq);
-        if (n.y > 0.5) {
-            n = normalize(n + vec3<f32>(-hx, 0.0, -hz) * (0.012 / (2.0 * e)));
+        if (n.y > 0.5 && dist < 14.0) {
+            let hx = floor_h(q + vec2<f32>(e, 0.0), variant, fwq) - h0;
+            let hz = floor_h(q + vec2<f32>(0.0, e), variant, fwq) - h0;
+            n = normalize(n + vec3<f32>(-hx, 0.0, -hz) * (0.012 / e));
         }
         ao *= clamp(1.0 + h0 * 0.8, 0.35, 1.0) * fighters_ao(i.w, n);
         if (variant < 0.5) {
@@ -623,9 +625,11 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
         let fw = fwa;
         let e = 0.004;
         let h0 = wall_h(a, variant, fw);
-        let hx = wall_h(a + vec2<f32>(e, 0.0), variant, fw) - wall_h(a - vec2<f32>(e, 0.0), variant, fw);
-        let hy = wall_h(a + vec2<f32>(0.0, e), variant, fw) - wall_h(a - vec2<f32>(0.0, e), variant, fw);
-        n = normalize(n - (tx * hx + ty * hy) * (0.012 / (2.0 * e)));
+        if (dist < 14.0) {
+            let hx = wall_h(a + vec2<f32>(e, 0.0), variant, fw) - h0;
+            let hy = wall_h(a + vec2<f32>(0.0, e), variant, fw) - h0;
+            n = normalize(n - (tx * hx + ty * hy) * (0.012 / e));
+        }
         ao *= clamp(1.0 + h0 * 0.8, 0.4, 1.0) * fighters_ao(i.w, n);
         if (variant > 0.5 && variant < 1.5) { rough = 0.92; }
         else if (variant < 2.5) { rough = 0.55 + 0.2 * noise(a * vec2<f32>(4.0, 30.0)); }
@@ -673,39 +677,36 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
         // fabric: its weave (faded out where it would be finer than a pixel), folds, mottling
         let code = i.p.w;
         let fine = 1.0 - smoothstep(0.004, 0.01, fwl);
-        let an = pow(abs(normalize(i.bn)), vec3<f32>(4.0));
-        let wsum = an.x + an.y + an.z + 1e-5;
         var weave = 0.0;
         var fleck = 0.0;
-        for (var ax = 0; ax < 3; ax++) {
-            var uv: vec2<f32>;
-            var wgt: f32;
-            if (ax == 0) { uv = i.l.zy; wgt = an.x; } else if (ax == 1) { uv = i.l.xz; wgt = an.y; } else { uv = i.l.xy; wgt = an.z; }
-            var f = 0.0;
-            var fl = 0.0;
-            if (code < 0.5) {
-                // cotton canvas: a plain weave, and slubs (thicker threads)
-                f = sin(uv.x * 620.0) * sin(uv.y * 620.0) * 0.6 + (noise(vec2<f32>(uv.x * 30.0, uv.y * 220.0)) - 0.5) * 0.7;
-            } else if (code > 4.5 && code < 5.5) {
-                // denim: a steep twill of blue warp over white weft; flecks
-                f = sin((uv.x * 2.2 + uv.y) * 420.0);
-                fl = step(0.9, hash2(floor(uv * vec2<f32>(320.0, 110.0))));
-            } else if (code > 6.5) {
-                // cotton twill
-                f = sin((uv.x + uv.y) * 520.0) * 0.8;
-            } else if (code > 5.5) {
-                // knit jersey: the ribs of its wales, and their loops
-                f = sin(uv.x * 520.0) * 0.75 + sin(uv.y * 900.0 + abs(sin(uv.x * 260.0)) * 3.0) * 0.25;
-            } else if (code > 3.5) {
-                // wool: herringbone
-                let band = select(-1.0, 1.0, fract(uv.x * 22.0) < 0.5);
-                f = sin((uv.x * band + uv.y) * 420.0) * 0.7;
+        if (fine > 0.005) {
+            let an = pow(abs(normalize(i.bn)), vec3<f32>(4.0));
+            let wsum = an.x + an.y + an.z + 1e-5;
+            for (var ax = 0; ax < 3; ax++) {
+                var uv: vec2<f32>;
+                var wgt: f32;
+                if (ax == 0) { uv = i.l.zy; wgt = an.x; } else if (ax == 1) { uv = i.l.xz; wgt = an.y; } else { uv = i.l.xy; wgt = an.z; }
+                var f = 0.0;
+                var fl = 0.0;
+                if (code < 0.5) {
+                    f = sin(uv.x * 620.0) * sin(uv.y * 620.0) * 0.6 + (noise(vec2<f32>(uv.x * 30.0, uv.y * 220.0)) - 0.5) * 0.7;
+                } else if (code > 4.5 && code < 5.5) {
+                    f = sin((uv.x * 2.2 + uv.y) * 420.0);
+                    fl = step(0.9, hash2(floor(uv * vec2<f32>(320.0, 110.0))));
+                } else if (code > 6.5) {
+                    f = sin((uv.x + uv.y) * 520.0) * 0.8;
+                } else if (code > 5.5) {
+                    f = sin(uv.x * 520.0) * 0.75 + sin(uv.y * 900.0 + abs(sin(uv.x * 260.0)) * 3.0) * 0.25;
+                } else if (code > 3.5) {
+                    let band = select(-1.0, 1.0, fract(uv.x * 22.0) < 0.5);
+                    f = sin((uv.x * band + uv.y) * 420.0) * 0.7;
+                }
+                weave += f * wgt;
+                fleck += fl * wgt;
             }
-            weave += f * wgt;
-            fleck += fl * wgt;
+            weave /= wsum;
+            fleck /= wsum;
         }
-        weave /= wsum;
-        fleck /= wsum;
         // (folds: soft, larger than the weave, and the cloth's mottling)
         let fold = noise(vec2<f32>(i.l.x * 13.0 + i.l.y * 4.0, i.l.z * 13.0 + i.l.y * 9.0)) * 0.65 + noise(vec2<f32>(i.l.y * 30.0, i.l.x * 22.0 + i.l.z * 22.0)) * 0.35;
         let mottle = noise(i.l.xy * 70.0 + i.l.zz * 50.0);
@@ -918,9 +919,9 @@ fn meshes() -> (Vec<[f32; 6]>, [(u32, u32); MESHES]) {
         }
     }
     ranges[0] = (start as u32, (v.len() - start) as u32);
-    // sphere
+    // sphere (10x18 = 360 tris, silky smooth with per-pixel PBR normals, 46% fewer verts than 14x24)
     let start = v.len();
-    let (lat, lon) = (14, 24);
+    let (lat, lon) = (10, 18);
     let pt = |i: usize, j: usize| {
         let th = i as f32 / lat as f32 * std::f32::consts::PI;
         let ph = j as f32 / lon as f32 * std::f32::consts::TAU;
@@ -940,9 +941,9 @@ fn meshes() -> (Vec<[f32; 6]>, [(u32, u32); MESHES]) {
         v.push([s, t, 0.0, 0.0, 0.0, 1.0]);
     }
     ranges[2] = (start as u32, (v.len() - start) as u32);
-    // cylinder, standing on y, with caps
+    // cylinder, standing on y, with caps (16 segments: smooth with per-pixel normals, 33% fewer verts)
     let start = v.len();
-    let seg = 24;
+    let seg = 16;
     for j in 0..seg {
         let a0 = j as f32 / seg as f32 * std::f32::consts::TAU;
         let a1 = (j + 1) as f32 / seg as f32 * std::f32::consts::TAU;
@@ -1557,9 +1558,13 @@ impl Arena {
         if scene.bones.len() >= BONE_TOTAL {
             self.queue.write_buffer(&self.bones, 0, bytes_of(&scene.bones[..BONE_TOTAL]));
         }
-        let skin_parts: Vec<Part> = scene.skins.iter().take(SKIN_DRAWS).map(|s| s.1).collect();
-        if !skin_parts.is_empty() {
-            self.queue.write_buffer(&self.skin_instances, 0, bytes_of(&skin_parts));
+        let mut skin_parts = [Part { m: [0.0; 16], color: [0.0; 4], p: [0.0; 4] }; SKIN_DRAWS];
+        let skin_n = scene.skins.len().min(SKIN_DRAWS);
+        for j in 0..skin_n {
+            skin_parts[j] = scene.skins[j].1;
+        }
+        if skin_n > 0 {
+            self.queue.write_buffer(&self.skin_instances, 0, bytes_of(&skin_parts[..skin_n]));
         }
         let size = (self.config.width, self.config.height);
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
@@ -1640,7 +1645,7 @@ impl Arena {
                     let (v0, vn) = self.mesh_ranges[mesh];
                     pass.draw(v0..v0 + vn, first..first + count);
                 }
-                if k == 0 && !skin_parts.is_empty() {
+                if k == 0 && skin_n > 0 {
                     // (the skinned bodies, among the opaque things)
                     pass.set_pipeline(&self.skin_pipeline);
                     pass.set_bind_group(1, &self.bones_group, &[]);

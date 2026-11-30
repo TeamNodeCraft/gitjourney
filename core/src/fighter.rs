@@ -1707,7 +1707,15 @@ fn knockdown(t: f32, power: f32, from: &Pose) -> (Pose, f32) {
     const ARM_G: [f32; 2] = [30.0, 27.0]; // (g over the arm's length: a quick fall)
     const FORE_G: f32 = 44.0;
     const ARM_DAMP: f32 = 3.2;
-    for _ in 0..((t.max(0.0) / DT) as usize).min(4000) {
+    // Cap integration at 2.6 s (settled by then) and early-exit once all springs & arms are at rest
+    for _ in 0..((t.clamp(0.0, 2.6) / DT) as usize) {
+        if down
+            && w == 0.0
+            && springs.iter().all(|s| s.0.abs() < 1e-4 && s.1.abs() < 1e-3)
+            && arms.iter().all(|a| a[1].abs() < 1e-3 && a[3].abs() < 1e-3 && a[4] == 0.0)
+        {
+            break;
+        }
         let mut acc = if down && w == 0.0 { 0.0 } else { g * th.sin().max(0.02) };
         w += acc * DT;
         th += w * DT;
