@@ -873,13 +873,26 @@ export function initFighter() {
     try { localStorage.setItem('gitfighter-room', rooms.value); } catch { /* (private mode: this time only) */ }
     applyScene(rooms.value === 'random' ? randomScene() : +rooms.value);
   });
-  // sound and music, each on or off (remembered)
-  const toggles = [['gf-sound', soundEnabled, (on) => { setSound(on); if (on) audioStart(); }], ['gf-music', musicEnabled, setMusic]];
-  for (const [id, get, set] of toggles) {
-    const b = el(id);
-    b.setAttribute('aria-pressed', String(get()));
-    b.addEventListener('click', () => { set(!get()); b.setAttribute('aria-pressed', String(get())); });
-  }
+  // sound and music (remembered): toggling Sound also turns Music on/off; turning Music on wakes audio
+  const soundBtn = el('gf-sound'), musicBtn = el('gf-music');
+  const syncAudioBtns = () => {
+    soundBtn.setAttribute('aria-pressed', String(soundEnabled()));
+    musicBtn.setAttribute('aria-pressed', String(musicEnabled()));
+  };
+  syncAudioBtns();
+  soundBtn.addEventListener('click', () => {
+    const on = !soundEnabled();
+    setSound(on);
+    setMusic(on);
+    if (on) audioStart();
+    syncAudioBtns();
+  });
+  musicBtn.addEventListener('click', () => {
+    const on = !musicEnabled();
+    setMusic(on);
+    if (on && !soundEnabled()) { setSound(true); audioStart(); }
+    syncAudioBtns();
+  });
   el('gf-open').addEventListener('click', open);
   el('gf-next-play').addEventListener('click', playNext);
   el('gf-ask-load').addEventListener('click', () => {
