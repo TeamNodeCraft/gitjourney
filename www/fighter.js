@@ -324,8 +324,8 @@ function renderFights() {
     b.querySelector('.gf-files').textContent = f.files.slice(0, 3).map(base).join(', ');
     b.title = f.files.join('\n');
     b.addEventListener('click', () => startFight(f));
-    // (pointing at a fight shows its fighters in the arena)
-    const peek = () => { if (!fighting) { arena?.preview(f.a, f.b); el('gf-name1').textContent = label(f.a); el('gf-name2').textContent = label(f.b); } };
+    // Hovering updates the HUD names without generating 3D fighter meshes until the user clicks
+    const peek = () => { if (!fighting) { el('gf-name1').textContent = label(f.a); el('gf-name2').textContent = label(f.b); } };
     b.addEventListener('pointerenter', peek);
     b.addEventListener('focus', peek);
     li.append(b);

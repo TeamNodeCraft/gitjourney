@@ -564,7 +564,7 @@ function schedule() {
   if (seq.next < ctx.currentTime - 0.2) seq.next = ctx.currentTime + 0.05;
   const { style } = seq;
   const sixteenth = 60 / style.bpm / 4;
-  while (seq.next < ctx.currentTime + 0.12) {
+  while (seq.next < ctx.currentTime + 0.35) {
     const s = seq.step;
     const bar = Math.floor(s / 16) % 4;
     const pos = s % 16;
