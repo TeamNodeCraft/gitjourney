@@ -27,7 +27,9 @@ let hist = { gen: -1, upTo: 0, done: false, total: 0 };
 let msgs = []; // each commit's message, by its index in the history
 let fighting = false, names = ['Player 1', 'Player 2'];
 let resume = null; // the fight to pick up again when the history reloads (the playback started over)
-let shownHud = '', shownCaption = -2, roster = [];
+let shownHud = '', shownCaption = -2;
+// the fights found in the history (see core's find_fights), the one playing, when last looked for
+let fights = [], current = null, fightsAt = -1, fightsTime = 0;
 
 async function ensureArena() {
   if (arena) return arena;
@@ -73,7 +75,7 @@ function pull() {
     hist = { gen: h.gen, upTo: 0, done: false, total: 0 };
     msgs = [];
     arena.reset();
-    if (fighting) { const again = [...names]; backToPicker(); resume = again; }
+    if (fighting) { const again = current; backToPicker(); resume = again; }
   }
   for (const c of h.commits) {
     arena.add_commit(c.ts, c.author, c.msg ?? '', !!c.rebased, c.paths, Uint8Array.from(c.actions));
@@ -83,38 +85,112 @@ function pull() {
   hist.total = h.total;
   if (h.done && !hist.done) arena.set_done(true);
   hist.done = h.done;
-  if (h.commits.length || !roster.length) refreshRoster();
-  if (resume && arena.start(resume[0], resume[1])) { begin(resume[0], resume[1]); resume = null; }
-}
-
-function refreshRoster() {
-  const list = arena.roster(60).split('\n').filter(Boolean).map((l) => { const [n, c] = l.split('\t'); return [n, +c]; });
-  const same = list.length === roster.length && list.every(([n], i) => roster[i][0] === n);
-  roster = list;
-  for (const [k, sel] of [[0, el('gf-p1')], [1, el('gf-p2')]]) {
-    const keep = sel.value;
-    if (!same || !sel.options.length) {
-      sel.textContent = '';
-      for (const [name] of list) sel.append(new Option(name, name));
-    }
-    list.forEach(([name, n], i) => { const op = sel.options[i]; if (op) op.textContent = `#${i + 1} ${label(name)} · ${fmt.format(n)}`; });
-    if (keep && list.some(([n]) => n === keep)) sel.value = keep;
-    else if (list[k]) sel.value = list[k][0];
+  refreshFights();
+  if (resume) {
+    const f = fights.find((x) => x.a === resume.a && x.b === resume.b && x.start === resume.start);
+    if (f && hist.done) { resume = null; startFight(f); }
   }
-  syncPicks();
-  el('gf-status').textContent = hist.done ? `${fmt.format(hist.upTo)} commits.`
-    : hist.upTo ? `History loading: ${fmt.format(hist.upTo)} of about ${fmt.format(hist.total || hist.upTo)} commits (the fight replays as it comes in).`
-      : 'Loading the history…';
 }
 
-function startFight() {
+const fmtShort = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+const base = (p) => p.split('/').pop();
+
+/** Looks for fights again when the history has grown (at most once a second while it loads). */
+function refreshFights(force = false) {
   if (!arena) return;
+  const now = performance.now();
+  if (!force && (hist.upTo === fightsAt || (!hist.done && now - fightsTime < 1000))) return;
+  fightsAt = hist.upTo;
+  fightsTime = now;
+  fights = arena.fights().split('\n').filter(Boolean).map((l) => {
+    const [i, a, b, start, end, ex, ha, hb, commits, files] = l.split('\t');
+    return { i: +i, a, b, start: +start, end: +end, ex: +ex, hits: [+ha, +hb], commits: +commits, files: files ? files.split('|') : [] };
+  });
+  // (the player filter: everyone in a fight, most fights first)
+  const count = new Map();
+  for (const f of fights) for (const n of [f.a, f.b]) count.set(n, (count.get(n) ?? 0) + 1);
+  const who = el('gf-who');
+  const keep = who.value;
+  const people = [...count].sort((x, y) => y[1] - x[1]);
+  who.textContent = '';
+  who.append(new Option(`Everyone (${fmt.format(people.length)})`, ''));
+  for (const [n, c] of people) who.append(new Option(`${label(n)} · ${fmt.format(c)}`, n));
+  who.value = count.has(keep) ? keep : '';
+  syncVs();
+  renderFights();
+}
+
+/** The opponent filter: whoever the chosen player fought (or everyone, if no one is chosen). */
+function syncVs() {
+  const who = el('gf-who').value, vs = el('gf-vs');
+  const keep = vs.value;
+  const count = new Map();
+  for (const f of fights) {
+    if (who && f.a !== who && f.b !== who) continue;
+    for (const n of who ? [f.a === who ? f.b : f.a] : [f.a, f.b]) count.set(n, (count.get(n) ?? 0) + 1);
+  }
+  vs.textContent = '';
+  vs.append(new Option('anyone', ''));
+  for (const [n, c] of [...count].sort((x, y) => y[1] - x[1])) if (n !== who) vs.append(new Option(`${label(n)} · ${fmt.format(c)}`, n));
+  vs.value = count.has(keep) && keep !== who ? keep : '';
+}
+
+const SORTS = {
+  big: (x, y) => y.ex - x.ex,
+  close: (x, y) => Math.abs(x.hits[0] - x.hits[1]) / x.ex - Math.abs(y.hits[0] - y.hits[1]) / y.ex || y.ex - x.ex,
+  latest: (x, y) => y.end - x.end,
+  earliest: (x, y) => x.start - y.start,
+  long: (x, y) => (y.end - y.start) - (x.end - x.start),
+};
+
+function renderFights() {
+  const who = el('gf-who').value, vs = el('gf-vs').value;
+  const file = el('gf-file').value.trim().toLowerCase();
+  const shown = fights.filter((f) => (!who || f.a === who || f.b === who)
+    && (!vs || f.a === vs || f.b === vs)
+    && (!file || f.files.some((p) => p.toLowerCase().includes(file))))
+    .sort(SORTS[el('gf-sort').value] ?? SORTS.big);
+  const list = el('gf-list');
+  list.textContent = '';
+  for (const f of shown.slice(0, 100)) {
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.type = 'button';
+    const days = Math.max(1, Math.round((f.end - f.start) / 86400));
+    b.innerHTML = '<span class="gf-vs"><b class="p1"></b> vs <b class="p2"></b></span><span class="gf-meta2"></span><span class="gf-files"></span>';
+    b.querySelector('.p1').textContent = label(f.a);
+    b.querySelector('.p2').textContent = label(f.b);
+    b.querySelector('.gf-meta2').textContent = `${fmt.format(f.ex)} exchanges · ${f.hits[0]}–${f.hits[1]} · ${fmtShort(f.start)} – ${fmtShort(f.end)} (${fmt.format(days)} day${days === 1 ? '' : 's'})`;
+    b.querySelector('.gf-files').textContent = f.files.slice(0, 3).map(base).join(', ');
+    b.title = f.files.join('\n');
+    b.addEventListener('click', () => startFight(f));
+    // (pointing at a fight shows its fighters in the arena)
+    const peek = () => { if (!fighting) { arena?.preview(f.a, f.b); el('gf-name1').textContent = label(f.a); el('gf-name2').textContent = label(f.b); } };
+    b.addEventListener('pointerenter', peek);
+    b.addEventListener('focus', peek);
+    li.append(b);
+    list.append(li);
+  }
+  // (before a fight, the arena shows the first listed fight's fighters)
+  if (!fighting && shown[0] && el('gf-name1').textContent === 'Player 1') {
+    arena.preview(shown[0].a, shown[0].b);
+    el('gf-name1').textContent = label(shown[0].a);
+    el('gf-name2').textContent = label(shown[0].b);
+  }
+  const loading = hist.done ? '' : ` · history loading: ${fmt.format(hist.upTo)} of about ${fmt.format(hist.total || hist.upTo)} commits`;
+  el('gf-status').textContent = !hist.upTo ? 'Loading the history…'
+    : !fights.length ? `No fights yet: nobody has overwritten the same work back and forth (3 exchanges, no pause over 3 weeks)${loading}.`
+      : `${fmt.format(shown.length)} of ${fmt.format(fights.length)} fights${shown.length > 100 ? ' (the first 100 shown)' : ''}${loading}`;
+}
+
+function startFight(f) {
+  if (!arena || !f) return;
   audioStart();
   audioReset();
   pull();
-  const a = el('gf-p1').value, b = el('gf-p2').value;
-  if (!a || !b || a === b || !arena.start(a, b)) return;
-  begin(a, b);
+  if (!arena.start_fight(f.i)) return;
+  current = f;
+  begin(f.a, f.b);
 }
 
 /** The HUD for a fight just started in the arena. */
@@ -130,17 +206,6 @@ function begin(a, b) {
   syncPlay();
 }
 
-/** The picked players: the Fight button, and their fighters shown in the arena (and named on the
- *  HUD) before the fight. */
-function syncPicks() {
-  const a = el('gf-p1').value, b = el('gf-p2').value;
-  el('gf-fight').disabled = !a || !b || a === b;
-  if (fighting || !arena || !a || !b) return;
-  arena.preview(a, b);
-  el('gf-name1').textContent = label(a);
-  el('gf-name2').textContent = label(b);
-}
-
 function backToPicker() {
   fighting = false;
   resume = null;
@@ -150,7 +215,8 @@ function backToPicker() {
   el('gf-announce').textContent = '';
   el('gf-caption').textContent = '';
   el('gf-wait').hidden = true;
-  if (arena) refreshRoster();
+  current = null;
+  if (arena) refreshFights(true);
 }
 
 function syncPlay() {
@@ -192,15 +258,23 @@ function caption(h) {
   const k = KIND[kind];
   if (k === 'final') {
     const st = h.slice(18);
-    return winner < 0 ? 'Level on rounds and points.' : `on ${byRounds ? 'rounds' : 'points'} · ${st[6]}–${st[7]} rounds · ${fmt.format(st[2])} vs ${fmt.format(st[3])} points`;
+    const by = byRounds === 1 ? `on rounds · ${st[6]}–${st[7]}` : byRounds === 2 ? `on health left · ${st[0]} to ${st[1]}` : `on points · ${fmt.format(st[2])} vs ${fmt.format(st[3])}`;
+    return winner < 0 ? 'Level on rounds, health and points.' : by;
   }
-  if (commit < 0) return '';
+  if (commit < 0) {
+    // (the opening: what the fight is about)
+    if (k === 'round' && i === 0 && current) {
+      return `${current.a} vs ${current.b} · ${fmt.format(current.ex)} exchanges over ${current.files.slice(0, 2).map(base).join(', ')} · ${fmtShort(current.start)} – ${fmtShort(current.end)}`;
+    }
+    return '';
+  }
   const who = names[w], foe = names[1 - w];
   const msg = msgs[commit] ?? '';
   const said = msg ? `“${msg.length > 90 ? msg.slice(0, 89) + '…' : msg}”` : '';
   if (k === 'charge') return `git commit · ${who} · meter +${METER_PER_COMMIT}  ${said}`;
-  if (k === 'undo') return `UNDO · ${who} reverted their own commit · +${heal}  ${said}`;
-  if (k === 'hotfix') return `HOTFIX · ${who} patches up · +${heal}  ${said}`;
+  const healed = heal > 0 ? `+${heal}` : 'already at full health';
+  if (k === 'undo') return `UNDO · ${who} reverted their own commit · ${healed}  ${said}`;
+  if (k === 'hotfix') return `HOTFIX · ${who} patches up · ${healed}  ${said}`;
   if (k === 'fumble') return `OOPS · ${who} trips over their own commit · ${heal}  ${said}`;
   const files = arena.move_files(i).split('\n').filter(Boolean);
   const them = n ? `${n === 1 ? 'a file' : `${fmt.format(n)} files`} of ${foe}’s${files[0] ? `: ${short(files[0])}${n > 1 ? ' …' : ''}` : ''}` : '';
@@ -305,12 +379,9 @@ export function initFighter() {
     b.addEventListener('click', () => { set(!get()); b.setAttribute('aria-pressed', String(get())); });
   }
   el('gf-open').addEventListener('click', open);
-  el('gf-fight').addEventListener('click', startFight);
-  el('gf-swap').addEventListener('click', () => {
-    const a = el('gf-p1').value; el('gf-p1').value = el('gf-p2').value; el('gf-p2').value = a;
-    syncPicks();
-  });
-  for (const id of ['gf-p1', 'gf-p2']) el(id).addEventListener('change', syncPicks);
+  el('gf-who').addEventListener('change', () => { syncVs(); renderFights(); });
+  for (const id of ['gf-vs', 'gf-sort']) el(id).addEventListener('change', renderFights);
+  el('gf-file').addEventListener('input', renderFights);
   el('gf-play').addEventListener('click', () => { if (arena && fighting) { arena.set_playing(!arena.playing()); syncPlay(); } });
   el('gf-speed').addEventListener('change', (e) => arena?.set_speed(+e.target.value));
   el('gf-scrub').addEventListener('input', (e) => { arena?.seek(+e.target.value); shownCaption = -2; });
@@ -421,7 +492,9 @@ function initFullscreen() {
 export function resetFighter() {
   if (!el('fight-panel')) return;
   backToPicker();
-  roster = [];
+  fights = [];
+  fightsAt = -1;
+  el('gf-list').textContent = '';
   el('gf-name1').textContent = 'Player 1';
   el('gf-name2').textContent = 'Player 2';
   el('gf-intro').hidden = false;

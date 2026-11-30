@@ -588,6 +588,24 @@ impl Arena {
     pub fn is_elite(&self, name: &str) -> bool {
         self.game.look_of(name, 0).elite
     }
+    /// The fights found in the history so far, one a line: index, first striker, the other, start
+    /// and end (Unix seconds), exchanges, each side's hits, commits it spans, its files ('|'-separated).
+    pub fn fights(&mut self) -> String {
+        let n = self.game.fights().len();
+        let mut out = String::with_capacity(n * 80);
+        for (i, e) in self.game.episodes.iter().enumerate() {
+            let files: Vec<&str> = e.files.iter().map(|&(p, _)| self.game.hist_path(p)).collect();
+            out.push_str(&format!(
+                "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                self.game.hist.author(e.a), self.game.hist.author(e.b), e.start, e.end, e.exchanges, e.hits[0], e.hits[1], e.until - e.from, files.join("|")
+            ));
+        }
+        out
+    }
+    /// Replays fight `i` (an index from `fights()`).
+    pub fn start_fight(&mut self, i: u32) -> bool {
+        self.game.start_episode(i as usize)
+    }
     /// Shows two players in the arena before their fight: each contributor's own fighter.
     pub fn preview(&mut self, p1: &str, p2: &str) {
         self.game.preview(p1, p2);
@@ -625,7 +643,7 @@ impl Arena {
     /// The moment, for the page's HUD: [move index, moves, seconds into it, its length, kind (0
     /// round, 1 charge, 2 punch, 3 kick, 4 sweep, 5 special, 6 super, 7 final, 8 rebase, 9 force
     /// push, 10 revert, 11 undo, 12 hotfix, 13 fumble), who moves, files
-    /// overwritten, damage, blocked, K.O., perfect, the round, winner (-1 a draw), by rounds,
+    /// overwritten, damage, blocked, K.O., perfect, the round, winner (-1 a draw), decided by (1 rounds, 2 health left, 0 points),
     /// commit index (-1 none), ts, over, waiting, then the state as shown: hp ×2, score ×2,
     /// meter ×2, rounds ×2, round, commits ×2].
     pub fn hud(&self) -> Vec<f64> {
@@ -634,7 +652,7 @@ impl Arena {
         let mut o = Vec::with_capacity(32);
         match h.mv {
             Some(m) => o.extend([
-                h.index as f64, h.count as f64, h.s, m.dur(), m.kind as u8 as f64, m.w as f64, m.n as f64, m.dmg as f64, b(m.block), b(m.ko), b(m.perfect), m.round as f64, m.winner as f64, b(m.by_rounds),
+                h.index as f64, h.count as f64, h.s, m.dur(), m.kind as u8 as f64, m.w as f64, m.n as f64, m.dmg as f64, b(m.block), b(m.ko), b(m.perfect), m.round as f64, m.winner as f64, if m.by_rounds { 1.0 } else if m.by_health { 2.0 } else { 0.0 },
                 if m.commit == u32::MAX { -1.0 } else { m.commit as f64 }, m.ts,
             ]),
             None => o.extend([0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, -1.0, f64::NAN]),

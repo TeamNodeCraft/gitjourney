@@ -1,8 +1,9 @@
 //! Replays a history through gitFighter's rules and prints each fight's outcome:
 //! `git log --reverse --topo-order --no-merges --no-renames --name-status --format='@@%H%x09%at%x09%an%x09%s'`
-//! piped into `cargo run --example fight -- [p1 p2]` (by default #1 vs #2, then #2 vs #3).
+//! piped into `cargo run --example fight -- [p1 p2]` (by default #1 vs #2, then #2 vs #3), or
+//! `-- --fights` to list the fights found in it.
 
-use gitjourney_core::fighter::{Fight, History, Kind};
+use gitjourney_core::fighter::{find_fights, Fight, History, Kind};
 use std::io::Read;
 
 fn main() {
@@ -29,6 +30,17 @@ fn main() {
         }
     }
     flush(cur.take(), &mut h);
+    if std::env::args().nth(1).as_deref() == Some("--fights") {
+        // the fights found in the history: how many, the biggest
+        let mut f = find_fights(&h);
+        println!("{} fights in {} commits", f.len(), h.len());
+        f.sort_by(|a, b| b.exchanges.cmp(&a.exchanges));
+        for e in f.iter().take(6) {
+            let files: Vec<&str> = e.files.iter().take(2).map(|&(p, _)| h.path(p)).collect();
+            println!("  {} vs {}: {} exchanges ({}–{}), commits {}..{}, {:?}", h.author(e.a), h.author(e.b), e.exchanges, e.hits[0], e.hits[1], e.from, e.until, files);
+        }
+        return;
+    }
     let top: Vec<String> = h.roster(5).iter().map(|(n, _)| n.to_string()).collect();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pairs = if args.len() == 2 { vec![(args[0].clone(), args[1].clone())] } else { vec![(top[0].clone(), top[1].clone()), (top[1].clone(), top[2].clone())] };

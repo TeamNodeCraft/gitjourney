@@ -529,8 +529,24 @@
     .gf-card { pointer-events: auto; display: grid; justify-items: center; gap: 12px; padding: 16px 20px 14px; max-width: calc(100% - 24px); border-radius: 10px;
       background: rgb(8 10 18 / .72); border: 1px solid rgb(255 255 255 / .16); backdrop-filter: blur(6px); color: #fff; box-shadow: 0 10px 40px rgb(0 0 0 / .5); }
     .gf-card-title { font-weight: 900; font-style: italic; text-transform: uppercase; letter-spacing: .06em; font-size: 18px; color: #ffd23f; text-shadow: 0 3px 0 #b3260f; }
-    .gf-card-row { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; }
-    #fight-panel .gf-card select, #fight-panel #gf-swap { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; height: 30px; padding: 0 8px; border-radius: 6px; color: #f2f3f6;
+    .gf-finder { width: min(680px, calc(100% - 24px)); max-height: calc(100% - 150px); grid-template-rows: auto auto minmax(0, 1fr) auto; justify-items: stretch; margin-top: 30px; }
+    .gf-finder .gf-card-title { justify-self: center; }
+    .gf-filters { display: flex; flex-wrap: wrap; gap: 6px 10px; justify-content: center; }
+    .gf-filters label { display: flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: #9aa0b2; }
+    #fight-panel .gf-filters select, #fight-panel .gf-filters input { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; height: 28px; padding: 0 8px; border-radius: 6px;
+      color: #f2f3f6; background: rgb(20 22 30 / .85); border: 1px solid rgb(255 255 255 / .22); max-width: 190px; }
+    #fight-panel .gf-filters input { width: 130px; }
+    #gf-list { list-style: none; margin: 0; padding: 0 2px 0 0; overflow-y: auto; min-height: 60px; scrollbar-width: thin; scrollbar-color: rgb(255 255 255 / .25) transparent; }
+    #gf-list li + li { margin-top: 4px; }
+    #fight-panel #gf-list button { width: 100%; display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; text-align: left; padding: 7px 10px; border-radius: 7px; cursor: pointer;
+      font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: #e8eaf0; background: rgb(255 255 255 / .05); border: 1px solid rgb(255 255 255 / .08); }
+    #fight-panel #gf-list button:hover, #fight-panel #gf-list button:focus-visible { background: rgb(255 210 63 / .12); border-color: rgb(255 210 63 / .5); outline: none; }
+    .gf-vs { font-weight: 800; font-style: italic; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .gf-vs .p1 { color: #9cc8ff; } .gf-vs .p2 { color: #ffa29a; }
+    .gf-meta2 { color: #b9bdc9; font-size: 11px; white-space: nowrap; }
+    .gf-files { grid-column: 1 / -1; color: #8b90a0; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    @container (max-width: 560px) { #fight-panel #gf-list button { grid-template-columns: 1fr; } .gf-meta2 { white-space: normal; } }
+    #fight-panel .gf-card select { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; height: 30px; padding: 0 8px; border-radius: 6px; color: #f2f3f6;
       background: rgb(20 22 30 / .8); border: 1px solid rgb(255 255 255 / .22); cursor: pointer; max-width: 230px; }
     #fight-panel .gf-go { font: 900 italic 18px ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .08em; padding: 8px 28px; border-radius: 8px;
       cursor: pointer; color: #1a1205; background: linear-gradient(#ffe066, #f0b400); border: 0; box-shadow: 0 3px 0 #a36b00; }
@@ -745,9 +761,9 @@
     <div class="panel" id="fight-panel">
       <div class="chart-head"><h3>gitFighter</h3><span class="muted small" id="gf-backend" hidden></span></div>
       <div id="gf-intro">
-        <p class="muted small">Two authors fight through the project’s history, arcade style. Every commit is a move:
-          overwriting the other’s work (changing or deleting a file they touched last) is an attack, harder the higher the attacker
-          stands on the leaderboard; other commits charge the super meter. Pick a room to fight in. Uses the playback’s history (it loads it if it hasn’t).</p>
+        <p class="muted small">Finds the fights in the project’s history (two authors changing the same files, overwriting each other’s work, back and forth)
+          and replays them arcade style. Filter them by player, opponent or file. Every commit in a fight is a move: an edit, a refactor, a force push, a rebase, a revert…
+          Uses the playback’s history (it loads it if it hasn’t).</p>
         <div class="play-row"><button type="button" id="gf-open" class="primary">Open gitFighter</button></div>
       </div>
       <div id="gf-main" hidden>
@@ -772,16 +788,19 @@
           <div id="gf-dmg" hidden></div>
           <div id="gf-wait" hidden>Waiting for more history…</div>
           <div id="gf-caption"></div>
-          <!-- before a fight: choose the fighters -->
+          <!-- before a fight: the fights found in the history, to replay -->
           <div id="gf-pick">
-            <div class="gf-card">
-              <div class="gf-card-title">Choose your fighters</div>
-              <div class="gf-card-row">
-                <label class="gf-sel p1"><span>Player 1</span><select id="gf-p1"></select></label>
-                <button type="button" id="gf-swap" title="Swap the players" aria-label="Swap the players">⇄</button>
-                <label class="gf-sel p2"><span>Player 2</span><select id="gf-p2"></select></label>
+            <div class="gf-card gf-finder">
+              <div class="gf-card-title">Fights in this history</div>
+              <div class="gf-filters">
+                <label><span>Player</span><select id="gf-who" aria-label="Player"><option value="">Everyone</option></select></label>
+                <label><span>vs</span><select id="gf-vs" aria-label="Opponent"><option value="">anyone</option></select></label>
+                <label><span>File</span><input id="gf-file" type="search" placeholder="any file" aria-label="File" autocomplete="off" spellcheck="false"></label>
+                <label><span>Sort</span><select id="gf-sort" aria-label="Sort">
+                  <option value="big">most exchanges</option><option value="close">closest</option><option value="latest">latest</option><option value="earliest">earliest</option><option value="long">longest</option>
+                </select></label>
               </div>
-              <button type="button" id="gf-fight" class="gf-go" disabled>Fight!</button>
+              <ol id="gf-list"></ol>
               <div id="gf-status"></div>
             </div>
           </div>

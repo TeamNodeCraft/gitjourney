@@ -211,6 +211,8 @@ pub struct Move {
     /// the final bell: 0, 1, or -1 for a draw; and whether rounds decided it (else points)
     pub winner: i32,
     pub by_rounds: bool,
+    /// (no K.O.s to tell them apart: the health left decided it, if it differed)
+    pub by_health: bool,
     /// the first few overwritten files
     pub files: Vec<u32>,
     /// hit points the mover gained (an undo, a hotfix), or lost to their own fumble (negative)
@@ -223,7 +225,7 @@ pub struct Move {
 
 impl Move {
     fn marker(kind: Kind, ts: f64, st: State) -> Move {
-        Move { kind, w: 0, ts, commit: u32::MAX, n: 0, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, files: Vec::new(), heal: 0, combo: 1, st }
+        Move { kind, w: 0, ts, commit: u32::MAX, n: 0, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: Vec::new(), heal: 0, combo: 1, st }
     }
     pub fn dur(&self) -> f64 {
         self.kind.dur() + if self.ko { KO_EXTRA } else { 0.0 }
@@ -244,18 +246,34 @@ pub struct Fight {
     subjects: HashMap<String, u32>,
     /// the combo going: who, their last hit's time, how many
     chain: Option<(usize, f64, u32)>,
+    /// a window of the history: commits before `from` only set the scene (who owns what, the
+    /// leaderboard); the fight ends after commit `until` (exclusive)
+    from: usize,
+    until: usize,
+    /// ordinary commits charge the meter without a move of their own (a fight's replay: only the
+    /// exchanges, heals, fumbles and supers play)
+    quiet: bool,
 }
 
 impl Fight {
     pub fn new(a: u32, b: u32) -> Fight {
-        Fight { fighters: [a, b], owner: Vec::new(), counts: Vec::new(), st: State::default(), moves: vec![Move::marker(Kind::Round, f64::NAN, State::default())], over: false, stepped: 0, subjects: HashMap::new(), chain: None }
+        Fight { fighters: [a, b], owner: Vec::new(), counts: Vec::new(), st: State::default(), moves: vec![Move::marker(Kind::Round, f64::NAN, State::default())], over: false, stepped: 0, subjects: HashMap::new(), chain: None, from: 0, until: usize::MAX, quiet: false }
     }
 
-    /// Plays the history's commits not yet played.
+    /// A fight over one stretch of the history, commits `from..until`: what came before sets the
+    /// scene, and the fight ends with the stretch.
+    pub fn window(a: u32, b: u32, from: usize, until: usize) -> Fight {
+        Fight { from, until, quiet: true, ..Fight::new(a, b) }
+    }
+
+    /// Plays the history's commits not yet played (up to the window's end, where it finishes).
     pub fn catch_up(&mut self, h: &History) {
-        while self.stepped < h.commits.len() {
+        while self.stepped < h.commits.len().min(self.until) {
             self.step(h, self.stepped);
             self.stepped += 1;
+        }
+        if self.stepped == self.until {
+            self.finish();
         }
     }
 
@@ -269,7 +287,7 @@ impl Fight {
         }
         self.counts[c.author as usize] += 1;
         let w = self.fighters.iter().position(|&f| f == c.author);
-        if let (Some(w), false) = (w, self.over) {
+        if let (Some(w), false) = (w, self.over || ci < self.from) {
             let o = 1 - w;
             let foe = self.fighters[o];
             let (mut hit, mut gone, mut defended) = (Vec::new(), 0u32, false);
@@ -306,10 +324,15 @@ impl Fight {
             let fumble = has(&["typo", "typos", "oops", "whoops", "forgot", "oopsie"]) || low.starts_with("fixup!") || low.starts_with("squash!");
             let base = if n > 0 { (28f64).min((4.0 + 3.0 * (n as f64).sqrt()) * power) } else { 0.0 };
 
+            let quiet = self.quiet;
             let st = &mut self.st;
             st.commits[w] += 1;
-            st.score[w] += round(10.0 * power) as i64;
-            let mut mv = Move { kind: Kind::Charge, w, ts: c.ts, commit: ci as u32, n, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, files: hit.iter().take(3).copied().collect(), heal: 0, combo: 1, st: *st };
+            // (in a fight's replay, ordinary commits neither score nor charge: only the exchanges do)
+            let commit_points = round(10.0 * power) as i64;
+            if !quiet {
+                st.score[w] += commit_points;
+            }
+            let mut mv = Move { kind: Kind::Charge, w, ts: c.ts, commit: ci as u32, n, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: hit.iter().take(3).copied().collect(), heal: 0, combo: 1, st: *st };
             let super_ready = st.meter[w] >= 100;
             // (the move, and its damage before blocks and combos)
             let mut dmg = 0.0;
@@ -394,12 +417,18 @@ impl Fight {
                         mv.heal = st.hp[w] - before;
                         st.meter[w] = (st.meter[w] + 5).min(100);
                     }
+                    _ if quiet => {}
                     _ => st.meter[w] = (st.meter[w] + METER_PER_COMMIT).min(100),
                 }
             }
+            if quiet && mv.kind != Kind::Charge {
+                st.score[w] += commit_points;
+            }
             mv.st = *st;
             let ko = mv.ko;
-            self.moves.push(mv);
+            if !(self.quiet && mv.kind == Kind::Charge) {
+                self.moves.push(mv);
+            }
             if ko {
                 self.chain = None;
                 st.round += 1;
@@ -424,8 +453,11 @@ impl Fight {
         self.over = true;
         let st = self.st;
         let by_rounds = st.rounds[0] != st.rounds[1];
+        let by_health = !by_rounds && st.hp[0] != st.hp[1];
         let winner = if by_rounds {
             if st.rounds[0] > st.rounds[1] { 0 } else { 1 }
+        } else if by_health {
+            if st.hp[0] > st.hp[1] { 0 } else { 1 }
         } else if st.score[0] != st.score[1] {
             if st.score[0] > st.score[1] { 0 } else { 1 }
         } else {
@@ -435,12 +467,110 @@ impl Fight {
         let mut m = Move::marker(Kind::Final, ts, st);
         m.winner = winner;
         m.by_rounds = by_rounds;
+        m.by_health = by_health;
         self.moves.push(m);
     }
 
     pub fn state(&self) -> &State {
         &self.st
     }
+}
+
+// ------------------------------------------------------------ the fights in a history
+
+/// A fight found in the history: two authors changing or deleting files the other touched last,
+/// back and forth, with no long pause between.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Episode {
+    /// who struck first, and who answered
+    pub a: u32,
+    pub b: u32,
+    /// the commits it spans (`from..until`) and its dates
+    pub from: usize,
+    pub until: usize,
+    pub start: f64,
+    pub end: f64,
+    /// commits that overwrote the other's work, and each side's share
+    pub exchanges: u32,
+    pub hits: [u32; 2],
+    /// the files fought over most: (path, times)
+    pub files: Vec<(u32, u32)>,
+}
+
+/// how long a fight can pause and still be the same fight
+pub const EPISODE_GAP_S: f64 = 21.0 * 86400.0;
+/// the fewest exchanges that make a fight (each side landing at least one)
+pub const EPISODE_MIN: u32 = 3;
+
+/// The fights in a history, oldest first: each run of exchanges between the same two authors
+/// (one changing or deleting files the other touched last) with no pause over three weeks,
+/// three exchanges at least and both sides landing one. Lockfiles don't count.
+/// Files everyone's builds rewrite (lockfiles): changing one isn't taking on anyone's work.
+fn churn(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    matches!(name, "Cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "Gemfile.lock" | "poetry.lock" | "composer.lock" | "go.sum" | "Pipfile.lock" | "flake.lock" | "bun.lockb" | "uv.lock")
+}
+
+pub fn find_fights(h: &History) -> Vec<Episode> {
+    struct Open {
+        e: Episode,
+        files: HashMap<u32, u32>,
+    }
+    let mut owner: Vec<Option<u32>> = vec![None; h.paths.len()];
+    let mut open: HashMap<(u32, u32), Open> = HashMap::new();
+    let mut done: Vec<Episode> = Vec::new();
+    let close = |o: Open, done: &mut Vec<Episode>| {
+        let mut e = o.e;
+        if e.exchanges >= EPISODE_MIN && e.hits[0] > 0 && e.hits[1] > 0 {
+            let mut f: Vec<(u32, u32)> = o.files.into_iter().collect();
+            f.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+            f.truncate(5);
+            e.files = f;
+            done.push(e);
+        }
+    };
+    for (ci, c) in h.commits.iter().enumerate() {
+        // whose work this commit overwrites, and which of their files
+        let mut victims: Vec<(u32, Vec<u32>)> = Vec::new();
+        for &(p, act) in &c.changes {
+            if act == 0 || churn(&h.paths[p as usize]) {
+                continue;
+            }
+            if let Some(y) = owner[p as usize] {
+                if y != c.author {
+                    match victims.iter_mut().find(|v| v.0 == y) {
+                        Some(v) => v.1.push(p),
+                        None => victims.push((y, vec![p])),
+                    }
+                }
+            }
+        }
+        for (y, paths) in victims {
+            let key = (c.author.min(y), c.author.max(y));
+            if open.get(&key).is_some_and(|o| c.ts - o.e.end > EPISODE_GAP_S) {
+                close(open.remove(&key).unwrap(), &mut done);
+            }
+            let o = open.entry(key).or_insert_with(|| Open {
+                e: Episode { a: c.author, b: y, from: ci, until: ci + 1, start: c.ts, end: c.ts, exchanges: 0, hits: [0, 0], files: Vec::new() },
+                files: HashMap::new(),
+            });
+            o.e.until = ci + 1;
+            o.e.end = c.ts;
+            o.e.exchanges += 1;
+            o.e.hits[if c.author == o.e.a { 0 } else { 1 }] += 1;
+            for p in paths {
+                *o.files.entry(p).or_insert(0) += 1;
+            }
+        }
+        for &(p, act) in &c.changes {
+            owner[p as usize] = if act == 2 { None } else { Some(c.author) };
+        }
+    }
+    for (_, o) in open {
+        close(o, &mut done);
+    }
+    done.sort_by(|x, y| x.from.cmp(&y.from).then(x.a.cmp(&y.a)).then(x.b.cmp(&y.b)));
+    done
 }
 
 // ------------------------------------------------------------ matrices (column-major)
@@ -1626,6 +1756,9 @@ pub struct Game {
     dist: f32,
     /// which room they fight in (see ROOMS)
     pub room: usize,
+    /// the fights found in the history (see find_fights), as of `episodes_at` commits
+    pub episodes: Vec<Episode>,
+    episodes_at: usize,
     /// the two fighters' looks: the fight's, or the players picked before it starts
     looks: [Look; 2],
     pub scene: Scene,
@@ -1653,7 +1786,7 @@ pub struct Hud<'a> {
 
 impl Game {
     pub fn new() -> Game {
-        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 2.0, time: 0.0, yaw: 0.0, dist: 7.0, room: 0, looks: LOOKS, scene: Scene::default() }
+        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 2.0, time: 0.0, yaw: 0.0, dist: 7.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: LOOKS, scene: Scene::default() }
     }
 
     pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
@@ -1688,6 +1821,29 @@ impl Game {
         if self.done {
             f.finish();
         }
+        self.fight = Some(f);
+        self.cur = 0;
+        self.clock = 0.0;
+        self.playing = true;
+        true
+    }
+
+    /// The fights found in the history so far (found again only when it has grown).
+    pub fn fights(&mut self) -> &[Episode] {
+        if self.episodes_at != self.hist.len() {
+            self.episodes = find_fights(&self.hist);
+            self.episodes_at = self.hist.len();
+        }
+        &self.episodes
+    }
+
+    /// Replays fight `i` (of `fights()`): its stretch of the history, its two authors.
+    pub fn start_episode(&mut self, i: usize) -> bool {
+        self.fights();
+        let Some(e) = self.episodes.get(i).cloned() else { return false };
+        self.looks = [self.look_of(self.hist.author(e.a), 0), self.look_of(self.hist.author(e.b), 1)];
+        let mut f = Fight::window(e.a, e.b, e.from, e.until);
+        f.catch_up(&self.hist);
         self.fight = Some(f);
         self.cur = 0;
         self.clock = 0.0;
@@ -2779,6 +2935,46 @@ mod tests {
         let mut f = Fight::new(h.author_index("ann").unwrap(), h.author_index("bob").unwrap());
         f.catch_up(&h);
         f
+    }
+
+    #[test]
+    fn fights_are_found_and_replayed() {
+        let day = 86400.0;
+        let mut h = History::default();
+        h.add(0.0, "ann", &[("a.rs", 0), ("b.rs", 0)]);
+        h.add(1.0 * day, "bob", &[("a.rs", 1)]); // bob hits ann
+        h.add(2.0 * day, "ann", &[("a.rs", 1)]); // ann hits back
+        h.add(3.0 * day, "bob", &[("b.rs", 2)]); // and bob again: a fight of 3
+        h.add(4.0 * day, "cat", &[("c.rs", 0)]);
+        // two months later, a lone exchange: no fight
+        h.add(70.0 * day, "ann", &[("a.rs", 1)]);
+        let f = find_fights(&h);
+        assert_eq!(f.len(), 1);
+        let e = &f[0];
+        assert_eq!((h.author(e.a), h.author(e.b)), ("bob", "ann"));
+        assert_eq!((e.from, e.until, e.exchanges, e.hits), (1, 4, 3, [2, 1]));
+        assert_eq!(h.path(e.files[0].0), "a.rs");
+        // replayed: the stretch's moves, ownership from before it, a winner at the end
+        let mut g = Game::new();
+        g.add_commit(0.0, "ann", &[("a.rs", 0), ("b.rs", 0)]);
+        g.add_commit(1.0 * day, "bob", &[("a.rs", 1)]);
+        g.add_commit(2.0 * day, "ann", &[("a.rs", 1)]);
+        g.add_commit(3.0 * day, "bob", &[("b.rs", 2)]);
+        assert_eq!(g.fights().len(), 1);
+        assert!(g.start_episode(0));
+        let fight = g.fight().unwrap();
+        assert!(fight.over);
+        let kinds: Vec<Kind> = fight.moves.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, [Kind::Round, Kind::Punch, Kind::Punch, Kind::Sweep, Kind::Final]);
+        // (lockfiles don't make a fight)
+        let mut h = History::default();
+        h.add(0.0, "ann", &[("Cargo.lock", 0)]);
+        for i in 1..6 {
+            h.add(i as f64 * 3600.0, if i % 2 == 1 { "bob" } else { "ann" }, &[("Cargo.lock", 1)]);
+        }
+        assert!(find_fights(&h).is_empty());
+        let end = fight.moves.last().unwrap();
+        assert!(end.by_health && end.winner == 0);
     }
 
     #[test]

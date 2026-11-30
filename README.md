@@ -47,8 +47,14 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
     path); Chrome and Edge keep the folders opened, so `file://name` (typed, or a bookmark)
     opens one again, the browser asking for permission when it must. Elsewhere it opens the
     picker.
-- **gitFighter**: pick two authors, Player 1 and Player 2, and they fight through the history,
-  early-arcade style, in a room of your choosing: Server room, Basement, Coffee shop, Bedroom,
+- **gitFighter**: finds the fights in the history and replays them, early-arcade style. A fight is
+  two authors changing or deleting files the other touched last, back and forth: at least 3
+  exchanges, each side landing one, no pause over 3 weeks (lockfiles don't count). The list shows
+  each fight's two authors, exchanges, hits each way, dates and the files fought over; filter it by
+  player, opponent or file, and sort it (most exchanges, closest, latest, earliest, longest).
+  A replay plays just that stretch, with who owns what and the leaderboard as they stood when it
+  began; ordinary commits in it neither score nor charge, so the exchanges decide it (rounds, then
+  health left, then points). In a room of your choosing: Server room, Basement, Coffee shop, Bedroom,
   Gaming PC or Rooftop (a sunny "San Francisco" behind a parapet, a backdrop a little too flat
   to be true). Every contributor has a fighter of their own, the same each time, all from
   their name: height and build; an outfit (a gi with or without sleeves, a tank top and cargo
