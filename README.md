@@ -49,7 +49,8 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
     picker.
 - **gitFighter**: pick two authors, Player 1 and Player 2, and they fight through the history,
   early-arcade style, in a room of your choosing: Server room, Basement, Coffee shop, Bedroom,
-  Gaming PC or Rooftop. Every contributor has a fighter of their own, the same each time, all from
+  Gaming PC or Rooftop (a sunny "San Francisco" behind a parapet, a backdrop a little too flat
+  to be true). Every contributor has a fighter of their own, the same each time, all from
   their name: height and build; an outfit (a gi with or without sleeves, a tank top and cargo
   trousers, a hoodie and jeans, boxer's trunks, a tracksuit) in its colours, with bare feet,
   trainers or boots to match; skin; hair colour and style (spiky, short, ponytail, bald, mohawk,
@@ -76,7 +77,7 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   ambience, quiet under the fight (the server room's air conditioning, hard drives and UPS beep;
   the basement's echoing drips, furnace and pipes; the café's grinder, steam wand, till and door
   bell; a clock, crickets and a passing car at 3 a.m.; the gaming rig's fans, coil whine, clicky
-  keys and chat pings; wind, a far siren and birds on the rooftop, whose crowd cheers big hits); and music made from a chord progression in a
+  keys and chat pings; a breeze, gulls and a far foghorn on the rooftop over the bay); and music made from a chord progression in a
   style for each room (techno, dark, lo-fi, synthwave, an arcade theme). Sound and Music switch off
   separately; nothing plays before a click. `cargo run --release -p gitjourney-core --example fight < log` replays a `git log` (see
   `core/examples/fight.rs`) through the rules.

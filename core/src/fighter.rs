@@ -1949,36 +1949,6 @@ fn string_lights(s: &mut Scene, a: V3, b: V3, n: usize, sag: f32, t: f32, colour
     }
 }
 
-/// Someone in a crowd, standing at `p` (their feet), `tall` of a 1.75 m person, arms raised
-/// `arms` radians (0 down): a jacket or a hoodie, trousers, a head with skin and hair.
-fn person(s: &mut Scene, i: u32, p: V3, tall: f32, arms: f32) {
-    const TOPS: [V3; 6] = [[0.12, 0.08, 0.1], [0.05, 0.08, 0.16], [0.16, 0.12, 0.06], [0.08, 0.12, 0.08], [0.35, 0.33, 0.3], [0.3, 0.05, 0.04]];
-    const SKINS: [V3; 5] = [[0.78, 0.56, 0.42], [0.62, 0.4, 0.27], [0.45, 0.27, 0.16], [0.28, 0.15, 0.09], [0.7, 0.5, 0.36]];
-    const HAIRS: [V3; 4] = [[0.015, 0.012, 0.012], [0.12, 0.06, 0.02], [0.45, 0.32, 0.12], [0.3, 0.3, 0.3]];
-    let top = TOPS[(hash(i + 1000) * 6.0) as usize % 6];
-    let skin = SKINS[(hash(i + 1001) * 5.0) as usize % 5];
-    let hair = HAIRS[(hash(i + 1002) * 4.0) as usize % 4];
-    let legs = [0.05, 0.05, 0.07];
-    let k = tall;
-    let base = at(p[0], p[1], p[2]);
-    let mut put = |mesh: usize, q: V3, d: V3, c: V3, mode: f32, taper: f32| {
-        s.put(OPAQUE, mesh, sc(&tr(&base, q[0] * k, q[1] * k, q[2] * k), d[0] * k, d[1] * k, d[2] * k), [c[0], c[1], c[2], 1.0], [0.0, mode, 0.15, taper]);
-    };
-    for z in [-0.1f32, 0.1] {
-        put(CYL, [0.0, 0.42, z], [0.15, 0.84, 0.15], legs, LIT, 0.25);
-    }
-    put(CYL, [0.0, 1.12, 0.0], [0.42, 0.56, 0.26], top, LIT, 0.2);
-    put(SPHERE, [0.0, 1.38, 0.0], [0.46, 0.18, 0.27], top, LIT, 0.0);
-    put(CYL, [0.0, 1.47, 0.0], [0.1, 0.1, 0.1], skin, SKIN, 0.0);
-    put(SPHERE, [0.0, 1.6, 0.0], [0.2, 0.24, 0.2], skin, SKIN, 0.0);
-    put(SPHERE, [0.0, 1.66, 0.0], [0.21, 0.16, 0.21], hair, LIT, 0.0);
-    for side in [-1.0f32, 1.0] {
-        let m = rx(&at(p[0], p[1] + 1.36 * k, p[2] + side * 0.24 * k), -side * arms);
-        s.put(OPAQUE, CYL, sc(&tr(&m, 0.0, -0.28 * k, 0.0), 0.11 * k, 0.56 * k, 0.11 * k), [top[0], top[1], top[2], 1.0], [0.0, LIT, 0.15, 0.2]);
-        s.put(OPAQUE, SPHERE, sc(&tr(&m, 0.0, -0.58 * k, 0.0), 0.09 * k, 0.1 * k, 0.09 * k), [skin[0], skin[1], skin[2], 1.0], [0.0, SKIN, 0.3, 0.0]);
-    }
-}
-
 fn room(s: &mut Scene, id: usize, t: f32, cheer: f32) {
     match id {
         0 => server_room(s, t, cheer),
@@ -2379,96 +2349,138 @@ fn gaming_pc(s: &mut Scene, t: f32, cheer: f32) {
     cyl(s, [4.5, 0.25, -2.6], 0.08, 0.5, [0.1, 0.1, 0.1], 1.0);
 }
 
-/// Rooftop, deploying on a Friday at dusk: the sky, mountains, the town lit up, a crowd behind
-/// the rail, lanterns, and the wooden stage.
-fn rooftop(s: &mut Scene, t: f32, cheer: f32) {
-    let mut env = Env::new([0.16, 0.07, 0.09], 140.0, [-0.4, 0.6, 0.7], [0.9, 0.55, 0.36], [0.11, 0.08, 0.17], [0.06, 0.03, 0.025]);
-    for &(px, pz) in &[(-6.4f32, -2.7f32), (6.4, -2.7), (-6.4, 2.7), (6.4, 2.7)] {
-        env.light([px, 2.3, pz], 5.0, [1.4, 0.45, 0.15]);
-    }
+/// a thin straight piece from a to b in the x-y plane (a bridge cable, a wire)
+fn strut(s: &mut Scene, a: V3, b: V3, w: f32, c: V3) {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let m = rz(&at((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0), dy.atan2(dx));
+    s.lit(CUBE, sc(&m, (dx * dx + dy * dy).sqrt(), w, w), c, 0.0, 0.6);
+}
+
+/// Rooftop: a bright "San Francisco" behind a white parapet, the city a backdrop a little too flat
+/// to be true (a green fringe here and there gives the composite away): office towers, a white
+/// pyramid, a bridge over the bay, the hills. On the roof: tar and gravel, a stairwell hut, an
+/// air-conditioning unit, a café table and chairs with a football on it, potted plants; gulls.
+fn rooftop(s: &mut Scene, t: f32, _cheer: f32) {
+    let mut env = Env::new([0.5, 0.58, 0.7], 260.0, [-0.5, 0.75, 0.6], [0.72, 0.66, 0.56], [0.16, 0.2, 0.28], [0.07, 0.065, 0.06]);
+    env.light([-6.8, 2.6, -2.0], 2.5, [0.6, 0.55, 0.4]);
     s.env = env;
-    // the sky, far behind everything
-    s.put(OPAQUE, QUAD, sc(&at(0.0, 12.0, -90.0), 420.0, 160.0, 1.0), [1.0; 4], [0.0, SKY, 0.0, 0.0]);
-    // mountains: dark, hazed
-    for i in 0..9 {
-        let x = -70.0 + i as f32 * 17.0 + hash(i) * 8.0;
-        let h = 10.0 + hash(i + 40) * 14.0;
-        let m = sc(&rz(&at(x, -2.0, -60.0 - hash(i + 7) * 10.0), PI / 4.0), h, h, 4.0);
-        s.lit(CUBE, m, [0.05, 0.035, 0.07], 0.0, 0.0);
+    // the sky; the bay; the hills across it
+    s.put(OPAQUE, QUAD, sc(&at(0.0, 20.0, -130.0), 520.0, 220.0, 1.0), [1.0; 4], [0.0, SKY, 0.0, 3.0]);
+    s.put(OPAQUE, QUAD, sc(&rx(&at(0.0, -6.0, -80.0), -PI / 2.0), 420.0, 120.0, 1.0), [0.1, 0.22, 0.34, 1.0], [0.0, LIT, 1.4, 0.0]);
+    for i in 0..8u32 {
+        ell(s, [-110.0 + i as f32 * 30.0 + hash(i + 10) * 12.0, -6.0, -100.0 - hash(i + 11) * 15.0], [40.0 + hash(i + 12) * 25.0, 12.0 + hash(i + 13) * 14.0, 24.0], [0.3, 0.32, 0.2], 0.0);
     }
-    // the town: buildings with lit windows, some pagoda roofs, a few neon signs
-    for i in 0..46 {
-        let fi = i as f32;
-        let x = -46.0 + fi * 2.05 + hash(i) * 1.2;
-        if x.abs() < 7.0 && hash(i + 3) < 0.6 {
+    // the bridge: two towers, the deck, the cables sagging between
+    let bz = -62.0;
+    let towers = [24.0f32, 44.0];
+    for &x in &towers {
+        bx(s, [x, 7.0, bz], [0.9, 26.0, 0.9], [0.55, 0.57, 0.6], 0.6);
+        for y in [11.0f32, 17.0] {
+            bx(s, [x, y, bz], [0.5, 0.5, 2.6], [0.55, 0.57, 0.6], 0.6);
+        }
+    }
+    bx(s, [34.0, 2.0, bz], [80.0, 0.7, 2.0], [0.5, 0.52, 0.55], 0.4);
+    let top = 19.5;
+    let cable = |x: f32| -> f32 {
+        if x < towers[0] {
+            2.4 + (top - 2.4) * ((x - (towers[0] - 20.0)) / 20.0).clamp(0.0, 1.0).powi(2)
+        } else if x > towers[1] {
+            2.4 + (top - 2.4) * (1.0 - (x - towers[1]) / 20.0).clamp(0.0, 1.0).powi(2)
+        } else {
+            let f = (x - towers[0]) / (towers[1] - towers[0]);
+            top - (top - 3.0) * (1.0 - (2.0 * f - 1.0).powi(2))
+        }
+    };
+    let mut x = towers[0] - 20.0;
+    while x < towers[1] + 20.0 {
+        let nx = x + 2.0;
+        strut(s, [x, cable(x), bz + 0.6], [nx, cable(nx), bz + 0.6], 0.12, [0.6, 0.62, 0.65]);
+        x = nx;
+    }
+    // the skyline: office towers, crisp and flat, a green fringe on a few
+    for i in 0..44u32 {
+        let x = -70.0 + i as f32 * 2.6 + hash(i + 40) * 2.0;
+        if (x + 8.0).abs() < 4.0 || x > 16.0 {
             continue;
         }
-        let z = -17.0 - hash(i + 100) * 14.0;
-        let w = 1.3 + hash(i + 200) * 1.6;
-        let h = 2.5 + hash(i + 300) * hash(i + 301) * 13.0;
-        wall(s, [x, h / 2.0 - 0.4, z], [w, h, w], [0.06, 0.045, 0.08], 0.0);
-        if hash(i + 400) > 0.55 {
-            s.lit(CUBE, sc(&at(x, h - 0.3, z), w * 1.5, 0.18, w * 1.5), [0.09, 0.03, 0.03], 0.0, 0.2);
-            s.lit(CUBE, sc(&at(x, h + 0.05, z), w * 0.8, 0.5, w * 0.8), [0.07, 0.04, 0.06], 0.0, 0.0);
-        }
-        if hash(i + 500) > 0.72 {
-            let c = [[1.0, 0.2, 0.5], [0.2, 0.9, 1.0], [1.0, 0.6, 0.1]][(i % 3) as usize];
-            let on = if (t * 1.3 + fi).sin() > -0.8 { 1.0 } else { 0.2 };
-            let y = 1.5 + hash(i + 600) * (h - 2.0).max(0.5);
-            s.put(ADD, QUAD, sc(&at(x, y, z + w / 2.0 + 0.05), w * 0.7, 0.35, 1.0), [c[0], c[1], c[2], 0.9 * on], [0.0, UNLIT, 0.0, 0.0]);
-            s.glow([x, y, z + w / 2.0 + 0.3], 2.2, c, 0.12 * on);
+        let z = -40.0 - hash(i + 41) * 16.0;
+        let w = 2.6 + hash(i + 42) * 4.0;
+        let h = 6.0 + hash(i + 43) * hash(i + 44) * 26.0;
+        let c = [[0.78, 0.76, 0.7], [0.7, 0.68, 0.62], [0.55, 0.56, 0.58], [0.82, 0.8, 0.76], [0.6, 0.55, 0.48]][(i % 5) as usize];
+        wall(s, [x, -6.0 + h / 2.0, z], [w, h, w * 0.8], c, 5.0);
+        if hash(i + 45) > 0.72 {
+            lamp(s, CUBE, [x + w / 2.0 + 0.08, -6.0 + h / 2.0, z + w * 0.4], [0.14, h, 0.06], [0.12, 0.6, 0.18]);
         }
     }
-    // the ground: stone, and a low wall behind the crowd
-    s.put(OPAQUE, QUAD, sc(&rx(&at(0.0, -0.4, -10.0), -PI / 2.0), 160.0, 60.0, 1.0), [0.09, 0.07, 0.07, 1.0], [0.0, FLOOR, 0.2, 1.0]);
-    bx(s, [0.0, 0.15, -5.6], [30.0, 1.1, 0.5], [0.16, 0.12, 0.11], 0.1);
-    bx(s, [0.0, 0.75, -5.6], [30.4, 0.12, 0.7], [0.12, 0.05, 0.04], 0.3);
-    // the crowd: people in jackets and hoodies, who jump and throw their arms up on the big hits
-    for i in 0..34u32 {
-        let fi = i as f32;
-        let x = -12.5 + fi * 0.75 + hash(i + 900) * 0.3;
-        let z = -3.9 - hash(i + 901) * 1.1;
-        let hop = (cheer * (0.12 + hash(i + 902) * 0.2)) * ((t * 11.0 + fi * 1.7).sin() * 0.5 + 0.5);
-        let arms_up = cheer > 0.4 && hash(i + 904) > 0.4;
-        person(s, i, [x, -0.4 + hop + (t * 1.5 + fi).sin() * 0.015, z], 0.85 + hash(i + 903) * 0.3, if arms_up { 2.7 + (t * 12.0 + fi).sin() * 0.25 } else { 0.15 });
+    // the white pyramid: four sides narrowing to a spire, its two wings
+    let (px, pz, ph) = (-8.0f32, -46.0f32, 36.0f32);
+    s.put(OPAQUE, CUBE, sc(&at(px, -6.0 + ph / 2.0, pz), 5.4, -ph, 5.4), [0.8, 0.79, 0.75, 1.0], [0.0, LIT, 0.5, 0.97]);
+    for side in [-1.0f32, 1.0] {
+        bx(s, [px + side * 2.0, 10.0, pz], [1.0, 11.0, 1.8], [0.8, 0.79, 0.75], 0.4);
     }
-    // the stage: its sides (no top: its floor, drawn blended, lets the reflections through)
-    let (w, d, h) = (14.0, 6.0, 0.4);
-    bx(s, [0.0, -h / 2.0, d / 2.0], [w, h, 0.08], [0.16, 0.09, 0.06], 0.2);
-    bx(s, [0.0, -h / 2.0, -d / 2.0], [w, h, 0.08], [0.16, 0.09, 0.06], 0.2);
+    cyl(s, [px, -6.0 + ph + 2.0, pz], 0.12, 4.0, [0.8, 0.79, 0.75], 0.4);
+    lamp(s, CUBE, [px + 2.75, -6.0 + ph * 0.4, pz + 0.5], [0.12, ph * 0.7, 0.05], [0.12, 0.6, 0.18]); // (the fringe)
+
+    // the roof: tar and gravel, a white parapet with a capping, low walls at the sides
+    floor(s, 3.0, [0.2, 0.19, 0.18], 1.0, 0.1);
+    wall(s, [0.0, 0.5, -4.6], [30.0, 1.0, 0.3], [0.6, 0.58, 0.55], 3.0);
+    bx(s, [0.0, 1.03, -4.6], [30.2, 0.06, 0.42], [0.6, 0.6, 0.6], 0.4);
     for sx in [-1.0f32, 1.0] {
-        bx(s, [sx * w / 2.0, -h / 2.0, 0.0], [0.08, h, d], [0.16, 0.09, 0.06], 0.2);
+        wall(s, [sx * 9.5, 0.5, 2.0], [0.3, 1.0, 13.0], [0.6, 0.58, 0.55], 3.0);
     }
-    s.lit(CUBE, sc(&at(0.0, -0.02, d / 2.0 + 0.04), w + 0.1, 0.05, 0.05), [0.8, 0.5, 0.15], 0.15, 1.0);
-    s.put(BLEND, QUAD, sc(&rx(&at(0.0, 0.0, 0.0), -PI / 2.0), w, d, 1.0), [0.32, 0.16, 0.08, 0.82], [0.0, FLOOR, 0.9, 0.0]);
-    // lanterns on posts, and a string of lights between them
-    for (i, &(px, pz)) in [(-6.4f32, -2.7f32), (6.4, -2.7), (-6.4, 2.7), (6.4, 2.7)].iter().enumerate() {
-        bx(s, [px, 1.1, pz], [0.14, 3.0, 0.14], [0.08, 0.04, 0.03], 0.3);
-        bx(s, [px, 2.62, pz], [0.5, 0.06, 0.5], [0.1, 0.05, 0.03], 0.3);
-        let flick = 0.85 + 0.15 * (t * 7.0 + i as f32 * 2.0).sin() * (t * 3.1 + i as f32).sin();
-        let m = rz(&at(px, 2.6, pz), (t * 1.2 + i as f32).sin() * 0.06);
-        s.lit(SPHERE, sc(&tr(&m, 0.0, -0.3, 0.0), 0.38, 0.48, 0.38), [0.9, 0.18, 0.06], 1.6 * flick, 0.0);
-        s.lit(CUBE, sc(&tr(&m, 0.0, -0.05, 0.0), 0.22, 0.05, 0.22), [0.15, 0.1, 0.02], 0.0, 0.8);
-        s.lit(CUBE, sc(&tr(&m, 0.0, -0.56, 0.0), 0.22, 0.05, 0.22), [0.15, 0.1, 0.02], 0.0, 0.8);
-        s.glow([px, 2.3, pz + 0.2], 2.8, [1.0, 0.35, 0.1], 0.32 * flick);
-        s.glow([px, 2.3, pz + 0.2], 0.9, [1.0, 0.7, 0.4], 0.45 * flick);
+    // the stairwell hut: white walls, a brown door, a lamp over it
+    wall(s, [-7.2, 1.4, -3.3], [2.8, 2.8, 2.0], [0.6, 0.58, 0.55], 3.0);
+    bx(s, [-7.2, 2.84, -3.3], [3.0, 0.1, 2.2], [0.35, 0.33, 0.3], 0.2);
+    bx(s, [-6.7, 1.02, -2.29], [1.0, 2.04, 0.04], [0.45, 0.45, 0.47], 0.4);
+    bx(s, [-6.7, 1.0, -2.27], [0.86, 1.94, 0.04], [0.3, 0.16, 0.08], 0.3);
+    ell(s, [-6.4, 1.0, -2.23], [0.06, 0.06, 0.04], [0.7, 0.6, 0.3], 1.5);
+    lamp(s, SPHERE, [-6.7, 2.3, -2.2], [0.18, 0.14, 0.14], [1.3, 1.2, 0.9]);
+    // the air conditioning unit, its fan turning; vent pipes
+    bx(s, [6.6, 0.6, -3.6], [1.8, 1.2, 1.1], [0.62, 0.62, 0.6], 0.6);
+    cyl(s, [6.6, 1.22, -3.6], 0.9, 0.04, [0.1, 0.1, 0.1], 0.4);
+    for b in 0..4 {
+        let m = ry(&at(6.6, 1.25, -3.6), t * 8.0 + b as f32 * PI / 2.0);
+        s.lit(CUBE, sc(&tr(&m, 0.2, 0.0, 0.0), 0.36, 0.01, 0.1), [0.3, 0.3, 0.3], 0.0, 0.5);
     }
-    string_lights(s, [-6.4, 2.45, -2.7], [6.4, 2.45, -2.7], 25, 0.55, t, |i| [[1.0, 0.8, 0.4], [1.0, 0.4, 0.3], [0.5, 0.8, 1.0]][i % 3]);
-    // the players' banners behind them
-    for (k, bxx) in [(0usize, -3.6f32), (1, 3.6)] {
-        let wave = (t * 1.7 + k as f32).sin() * 0.05;
-        bx(s, [bxx, 3.4, -3.3], [1.7, 0.06, 0.06], [0.1, 0.06, 0.03], 0.4);
-        let m = rx(&at(bxx, 3.4, -3.3), wave);
-        s.lit(CUBE, sc(&tr(&m, 0.0, -0.9, 0.0), 1.4, 1.8, 0.03), LOOKS[k].gi, 0.15, 0.1);
-        s.lit(SPHERE, sc(&tr(&m, 0.0, -0.75, 0.03), 0.6, 0.6, 0.02), LOOKS[k].trim, 0.3, 0.2);
-        s.lit(SPHERE, sc(&tr(&m, 0.0, -0.75, 0.04), 0.3, 0.3, 0.02), LOOKS[k].accent, 0.8, 0.2);
+    for (x, h) in [(4.8f32, 1.2f32), (5.2, 0.8)] {
+        cyl(s, [x, h / 2.0, -4.15], 0.22, h, [0.55, 0.55, 0.57], 1.2);
+        cyl(s, [x, h + 0.04, -4.15], 0.3, 0.08, [0.5, 0.5, 0.52], 1.2);
     }
-    // embers drifting up in the warm air
-    for i in 0..48u32 {
-        let ph = (t * (0.06 + hash(i) * 0.08) + hash(i + 50)).fract();
-        let x = -9.0 + hash(i + 100) * 18.0 + (t * 0.7 + i as f32).sin() * 0.4;
-        let z = -4.5 + hash(i + 150) * 6.5;
-        s.glow([x, ph * 6.0, z], 0.06 + hash(i + 200) * 0.05, [1.0, 0.5, 0.15], (1.0 - ph) * (ph * 8.0).min(1.0) * 0.9);
+    // a café table and two chairs, a football on the table
+    let (tx, tz) = (3.6f32, -3.0f32);
+    cyl(s, [tx, 0.74, tz], 1.0, 0.04, [0.85, 0.85, 0.83], 0.8);
+    cyl(s, [tx, 0.37, tz], 0.06, 0.74, [0.85, 0.85, 0.83], 0.8);
+    cyl(s, [tx, 0.02, tz], 0.5, 0.04, [0.85, 0.85, 0.83], 0.8);
+    for (dx, yaw) in [(-0.85f32, 0.3f32), (0.85, -0.3)] {
+        let m = ry(&at(tx + dx, 0.0, tz - 0.2), yaw);
+        s.lit(CUBE, sc(&tr(&m, 0.0, 0.46, 0.0), 0.45, 0.04, 0.45), [0.85, 0.85, 0.83], 0.0, 0.8);
+        s.lit(CUBE, sc(&tr(&m, 0.0, 0.75, -0.21), 0.45, 0.55, 0.03), [0.85, 0.85, 0.83], 0.0, 0.8);
+        for (lx, lz) in [(-0.19f32, -0.19f32), (0.19, -0.19), (-0.19, 0.19), (0.19, 0.19)] {
+            s.lit(CYL, sc(&tr(&m, lx, 0.23, lz), 0.03, 0.46, 0.03), [0.85, 0.85, 0.83], 0.0, 0.8);
+        }
+    }
+    s.lit(SPHERE, sc(&rz(&at(tx + 0.1, 0.85, tz + 0.1), 0.2), 0.3, 0.17, 0.17), [0.32, 0.14, 0.05], 0.0, 0.6);
+    for i in 0..4 {
+        bx(s, [tx + 0.03 + i as f32 * 0.035, 0.935, tz + 0.1], [0.012, 0.01, 0.05], [0.9, 0.9, 0.88], 0.2);
+    }
+    // potted plants along the parapet
+    for (i, x) in [-3.4f32, -1.0, 1.4, 8.3].into_iter().enumerate() {
+        cyl(s, [x, 0.3, -4.1], 0.6, 0.6, [0.55, 0.24, 0.11], 0.3);
+        for k in 0..7u32 {
+            let a = k as f32 * 2.4 + i as f32;
+            ell(s, [x + a.cos() * 0.22, 0.75 + hash(k + i as u32 * 9) * 0.45, -4.1 + a.sin() * 0.18], [0.34, 0.42, 0.3], [0.08, 0.24, 0.07], 0.2);
+        }
+    }
+    // gulls wheeling over the bay
+    for i in 0..4u32 {
+        let fi = i as f32;
+        let x = ((t * (1.2 + fi * 0.3) + fi * 17.0) % 70.0) - 35.0;
+        let y = 8.0 + fi * 1.4 + (t * 0.7 + fi).sin() * 0.6;
+        let z = -22.0 - fi * 4.0;
+        let flap = 0.35 + (t * 7.0 + fi).sin() * 0.35;
+        for side in [-1.0f32, 1.0] {
+            s.lit(CUBE, sc(&rz(&at(x + side * 0.22, y, z), side * flap), 0.45, 0.04, 0.12), [0.85, 0.85, 0.85], 0.0, 0.3);
+        }
     }
 }
 

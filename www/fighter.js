@@ -17,7 +17,7 @@ const ROOM_NAMES = [
   'Coffee shop · on café Wi-Fi',
   'Bedroom · 3 a.m. hotfix',
   'Gaming PC · RGB adds 10 fps',
-  'Rooftop · deploying on a Friday',
+  'Rooftop · San Francisco, allegedly',
 ];
 const KIND = ['round', 'charge', 'punch', 'kick', 'sweep', 'special', 'super', 'final'];
 const KO_EXTRA = 1.8;

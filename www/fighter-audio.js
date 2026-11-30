@@ -6,8 +6,8 @@
 // - Each room's own ambience, quiet under the fight: the server room's air conditioning, hard drives
 //   and UPS beep; the basement's echoing drips, furnace and pipes; the café's grinder, steam wand,
 //   till and door bell; a clock, crickets and a passing car at 3 a.m.; the gaming rig's fans, coil
-//   whine, clicky keys and chat pings; wind, a far siren and birds on the rooftop. (The rooftop's
-//   crowd and the café cheer the big hits.)
+//   whine, clicky keys and chat pings; gulls, a breeze and a far foghorn on the rooftop. (The café
+//   cheers the big hits.)
 // - Music: a loop made from a chord progression, with a style for each room (techno, dark, lo-fi,
 //   synthwave, an arcade fight theme), scheduled a little ahead on the audio clock.
 //
@@ -200,8 +200,8 @@ const sfx = {
 
 /** A crowd's reaction (the rooftop, the coffee shop): a swell of voices. */
 function cheer(t, size = 1) {
-  if (room !== 5 && room !== 2) return;
-  const peak = room === 5 ? 0.22 * size : 0.08 * size;
+  if (room !== 2) return;
+  const peak = 0.08 * size;
   for (const f of [500, 900, 1500]) hiss(t, 1.4 * size, peak / 2, sfxBus, { freq: f, q: 0.8, attack: 0.15 });
 }
 
@@ -429,12 +429,12 @@ const ROOMS = [
     every(0.8, 2.4, (t) => { hiss(t, 0.012, 0.08, ambBus, { type: 'highpass', freq: 2500 }); hiss(t + 0.08, 0.012, 0.06, ambBus, { type: 'highpass', freq: 2500 }); }),
     every(18, 40, (t) => { tone(880, 'sine', t, 0.18, 0.03, ambBus); tone(1320, 'sine', t + 0.1, 0.3, 0.03, ambBus); }),
   ],
-  // rooftop at dusk: gusts of wind, the city's hum below, a siren far off, birds going home
+  // rooftop over the bay: a breeze, the city's hum below, gulls, a foghorn far off
   () => [
-    bed(ambBus, { freq: 160, level: 0.12 }),
-    every(4, 10, (t) => swell(t, 1.2 + Math.random(), 2.5 + Math.random() * 2, 0.12, ambBus, { freq: 350 + Math.random() * 300, to: 700, q: 0.5 })),
-    every(30, 60, (t) => { const o = tone(700, 'sine', t, 6, 0.006, ambBus, { attack: 1.5 }); const l = ctx.createOscillator(); l.frequency.value = 0.4; const lg = gain(150); l.connect(lg); lg.connect(o.frequency); l.start(t); l.stop(t + 6.1); }),
-    every(6, 15, (t) => { const f = 3000 + Math.random() * 1500; for (let k = 0; k < 2 + Math.floor(Math.random() * 3); k++) tone(f, 'sine', t + k * 0.15, 0.08, 0.008, ambBus, { to: f * 1.3, attack: 0.005 }); }),
+    bed(ambBus, { freq: 170, level: 0.1 }),
+    every(5, 12, (t) => swell(t, 1.5 + Math.random(), 2.5 + Math.random() * 2, 0.07, ambBus, { freq: 350 + Math.random() * 300, to: 650, q: 0.5 })),
+    every(4, 11, (t) => { for (let k = 0; k < 1 + Math.floor(Math.random() * 3); k++) { const f = 1500 + Math.random() * 500; tone(f, 'sine', t + k * 0.35, 0.3, 0.012, ambBus, { to: f * 0.7, attack: 0.03 }); tone(f * 2.02, 'sine', t + k * 0.35, 0.25, 0.004, ambBus, { to: f * 1.4, attack: 0.03 }); } }),
+    every(40, 75, (t) => { for (const f of [87, 116]) tone(f, 'sawtooth', t, 3.2, 0.018, ambBus, { attack: 0.6 }); }),
   ],
 ];
 
@@ -455,7 +455,7 @@ const STYLES = [
   { key: 53, bpm: 82, prog: MAJOR, swing: 0.62, bass: 'triangle', arp: 'triangle', lead: false, four: false, pad: true, hats: 8, soft: true }, // lo-fi
   { key: 50, bpm: 76, prog: MAJOR, swing: 0.62, bass: 'sine', arp: 'sine', lead: false, four: false, pad: true, hats: 8, soft: true }, // lo-fi, later
   { key: 48, bpm: 110, prog: MINOR, swing: 0, bass: 'sawtooth', arp: 'sawtooth', lead: true, four: false, pad: true, hats: 16 }, // synthwave
-  { key: 50, bpm: 150, prog: MINOR, swing: 0, bass: 'square', arp: 'square', lead: true, four: false, pad: false, hats: 8 }, // arcade
+  { key: 50, bpm: 150, prog: MINOR, swing: 0, bass: 'square', arp: 'square', lead: true, four: false, pad: false, hats: 8 }, // arcade (the rooftop)
 ];
 const hz = (midi) => 440 * 2 ** ((midi - 69) / 12);
 

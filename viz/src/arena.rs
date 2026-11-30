@@ -174,6 +174,15 @@ fn sky(d: vec3<f32>, variant: f32) -> vec3<f32> {
     let h = d.y;
     let t = u.ground.w;
     var c: vec3<f32>;
+    if (variant > 2.5) {
+        // a bright, slightly too perfect day: blue overhead, hazy at the horizon, soft clouds
+        c = mix(vec3<f32>(0.62, 0.72, 0.85), vec3<f32>(0.16, 0.36, 0.78), smoothstep(-0.02, 0.45, h));
+        let cl = noise(vec2<f32>(d.x * 4.0 + t * 0.004, h * 10.0)) * 0.7 + noise(vec2<f32>(d.x * 11.0, h * 26.0)) * 0.3;
+        c = mix(c, vec3<f32>(0.92, 0.94, 0.97), smoothstep(0.55, 0.75, cl) * smoothstep(0.03, 0.15, h) * 0.85);
+        let sd = max(dot(d, normalize(vec3<f32>(-0.6, 0.5, -1.0))), 0.0);
+        c += vec3<f32>(1.0, 0.95, 0.85) * pow(sd, 60.0) * 0.6;
+        return c;
+    }
     if (variant < 0.5) {
         // dusk
         c = mix(vec3<f32>(1.0, 0.42, 0.18), vec3<f32>(0.42, 0.12, 0.3), smoothstep(-0.02, 0.22, h));
@@ -280,6 +289,15 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
             albedo = albedo * (0.8 + 0.35 * hash2(vec2<f32>(board, 1.0))) * (0.9 + 0.1 * sin(a.y * 30.0 + noise(a * 4.0) * 5.0)) * (1.0 - 0.6 * lines(a.x, 0.22, 0.01, fw));
         } else if (variant < 3.5) {
             albedo = albedo * (0.92 + 0.12 * noise(a * 3.0) + 0.05 * noise(a * 40.0));
+        } else if (variant > 4.5) {
+            // daytime office towers: a grid of dark glass in pale frames (on the sides; flat roofs)
+            if (abs(n.y) < 0.5) {
+                let f = fract(a / vec2<f32>(0.6, 0.75));
+                let win = step(0.18, f.x) * step(f.x, 0.82) * step(0.22, f.y) * step(f.y, 0.85);
+                let glass = mix(vec3<f32>(0.16, 0.22, 0.3), vec3<f32>(0.4, 0.5, 0.62), hash2(floor(a / vec2<f32>(0.6, 0.75))) * 0.5);
+                albedo = mix(albedo, glass, win);
+                spec = spec + win * 0.8;
+            }
         } else {
             // acoustic panels
             let f = fract(a / 0.7);
