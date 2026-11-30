@@ -139,10 +139,10 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   down), a winner who was down gets up; the room dims and a spotlight comes up on them, the
   camera swings round low to their front, confetti comes down, they raise a fist, pump it, hop;
   then the fight's stats come up beside them, row by row, counting up, the better of each in
-  gold, all from git: wipe-outs, files held at the end (of their stake), commits, overwrites, the
-  other's files changed and deleted, overwrites of work under 3 days old, the fastest reply (how
-  soon after the other touched a file they overwrote it), the most overwrites in a row, force
-  pushes, rebases, reverts of the other's and of their own, hotfixes and typo fixes. Rust throughout:
+  gold, just the ones that tell the fight, all from git: wipe-outs, files held at the end (of
+  their stake), commits, overwrites, the fastest reply (how soon after the other touched a file
+  they overwrote it), and force pushes when there were any. It's sized to the stage, clear of
+  the controls. Rust throughout:
   `core/src/fighter.rs` holds the rules (plain functions of the history, tested; the same
   history gives the same fight, so the scrubber jumps anywhere), the fight's playback and each
   frame's scene (the fighters' poses, the rooms, the effects), and `viz/src/arena.rs` draws it

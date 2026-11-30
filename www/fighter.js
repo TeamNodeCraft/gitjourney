@@ -325,23 +325,15 @@ const ago = (sec) => {
   const m = sec / 60, h = m / 60, d = h / 24;
   return d >= 2 ? `${Math.round(d)} days` : h >= 2 ? `${Math.round(h)} h` : m >= 2 ? `${Math.round(m)} min` : `${Math.round(sec)} s`;
 };
-// [label, value, extra text, lower is better, shown only if either has one, how to show it]
+// [label, value, extra text, lower is better, shown only if either has one, how to show it]:
+// just the ones that tell the fight (the rest are in the captions as it plays)
 const CARD_ROWS = [
   ['Wipe-outs', (s) => s.wipeOuts],
-  ['Files held', (s) => s.held, (s) => ` / ${s.stake}`],
+  ['Files held', (s) => s.held, (s) => ` / ${fmt.format(s.stake)}`],
   ['Commits', (s) => s.commits],
   ['Overwrites', (s) => s.overwrites],
-  ['Their files changed', (s) => s.files],
-  ['Their files deleted', (s) => s.deleted, null, false, true],
-  ['Overwrites within 3 days', (s) => s.editWar],
   ['Fastest reply', (s) => (s.fastestReply < 0 ? Infinity : s.fastestReply), null, true, false, ago],
-  ['Overwrites in a row', (s) => s.bestStreak],
-  ['git push --force', (s) => s.forcePushes, null, false, true],
-  ['git rebase', (s) => s.rebases, null, false, true],
-  ['git revert (theirs)', (s) => s.reverts, null, false, true],
-  ['git revert (own)', (s) => s.undos, null, true, true],
-  ['Hotfixes', (s) => s.hotfixes, null, false, true],
-  ['Typo fixes', (s) => s.typoFixes, null, true, true],
+  ['Force pushes', (s) => s.forcePushes, null, false, true],
 ];
 let card = null; // { index, stats, rows, winner }
 function endCard(h) {
@@ -391,11 +383,7 @@ function endCard(h) {
       box.append(row);
       return { row, cells, v, show };
     });
-    const foot = document.createElement('div');
-    foot.className = 'gf-foot';
-    foot.textContent = caption(h);
-    box.append(foot);
-    card = { index: i, rows: made, foot };
+    card = { index: i, rows: made };
     box.hidden = false;
   }
   const t = s - CARD_AT;
@@ -407,7 +395,6 @@ function endCard(h) {
     // (counts count up; a time is shown as it is)
     cells.forEach(({ b }, n) => { const shown = show ? (t >= at ? show(Number.isFinite(v[n]) ? v[n] : -1) : '') : fmt.format(Math.round(v[n] * e)); if (b.textContent !== shown) b.textContent = shown; });
   });
-  card.foot.classList.toggle('on', t >= 0.25 + card.rows.length * ROW_EVERY + 0.3);
 }
 
 function frame(now) {

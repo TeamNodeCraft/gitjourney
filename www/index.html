@@ -600,9 +600,9 @@
     .gf-hud, #gf-announce, #gf-dmg, #gf-wait, #gf-caption, #gf-card { z-index: 2; }
     /* the final scene: the winner's name goes up top, the fight's numbers come in under it */
     #gf-announce.win.top { top: 11%; font-size: clamp(22px, 5.5cqw, 52px); transition: top .5s, font-size .5s; }
-    #gf-card { position: absolute; right: 3%; top: 22%; width: min(440px, 50%); max-height: 64%; overflow: hidden; pointer-events: none;
+    #gf-card { position: absolute; right: 3%; top: 21%; width: min(420px, 46%); max-height: calc(79% - 64px); overflow: hidden; pointer-events: none;
       background: linear-gradient(180deg, rgb(14 10 28 / .86), rgb(8 6 16 / .9)); border: 2px solid #f4f4f4; box-shadow: 0 3px 0 #000, 0 0 0 2px #000 inset, 0 14px 40px rgb(0 0 0 / .6);
-      color: #fff; font-size: clamp(10px, 1.9cqw, 14px); padding: 10px 14px 8px; animation: gf-card-in .45s cubic-bezier(.2,1.4,.4,1) both; }
+      color: #fff; font-size: clamp(10px, min(1.6cqw, 2.4cqh), 15px); padding: .7em 1em .6em; animation: gf-card-in .45s cubic-bezier(.2,1.4,.4,1) both; }
     @keyframes gf-card-in { from { transform: translateX(24px) scale(.94); opacity: 0; } }
     #gf-card h4 { margin: 0 0 6px; text-align: center; font-style: italic; letter-spacing: .14em; color: #ffd23f; font-size: 1.05em; text-shadow: 0 2px 0 #b3260f; }
     #gf-card .gf-row { display: grid; grid-template-columns: 1fr minmax(8em, auto) 1fr; gap: 10px; align-items: center; padding: 2px 0; border-top: 1px solid rgb(255 255 255 / .08);
@@ -617,8 +617,8 @@
     #gf-card .gf-row .lost { color: #9aa0b4; }
     #gf-card .gf-foot { text-align: center; margin-top: 6px; color: #cfd3dc; font-size: .85em; opacity: 0; transition: opacity .4s; }
     #gf-card .gf-foot.on { opacity: 1; }
-    #gf-card .gf-row { padding: 1px 0; }
-    @container (max-height: 520px) { #gf-card .gf-row.minor { display: none; } }
+    #gf-card .gf-row { padding: .25em 0; }
+    #gf-card .gf-row small { color: #9aa0b4; }
     @container (max-width: 600px) { #gf-card { left: 4%; right: 4%; width: auto; top: auto; bottom: 48px; max-height: 50%; } }
     #gf-stage.idle #gf-caption { bottom: 10px; }
     /* the time bar: a gauge like the health bars, gold up to where the fight is, a diamond marker */
