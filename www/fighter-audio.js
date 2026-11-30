@@ -88,6 +88,9 @@ export function setMusic(on) {
 }
 
 /** The room changed: its ambience and its music. */
+/** The room whose ambience and music play (they follow the picture's: www/fighter.js sets both). */
+export const audioScene = () => room;
+
 export function setRoom(i) {
   room = i;
   if (!ctx || !active) return;

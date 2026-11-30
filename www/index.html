@@ -521,7 +521,6 @@
     #fight-panel .gf-btn:active { transform: translateY(1px); box-shadow: 0 1px 0 #000; }
     #fight-panel #gf-play { width: 36px; padding: 0; }
     #fight-panel #gf-fs { width: 32px; padding: 0; display: grid; place-items: center; }
-    #fight-panel #gf-room { max-width: 260px; }
     #fight-panel .gf-tog[aria-pressed="true"] { color: #5ee0ff; }
     #fight-panel .gf-tog[aria-pressed="false"] { opacity: .6; text-decoration: line-through; }
     #gf-stage.idle { cursor: none; }
@@ -653,7 +652,6 @@
       #fight-panel #gf-play { width: 28px; }
       #fight-panel #gf-fs { width: 26px; }
       #fight-panel #gf-new { white-space: nowrap; }
-      #fight-panel #gf-room { flex: 0 1 150px; min-width: 70px; }
       .gf-spacer { flex: 1 1 0; }
       #gf-scrub { min-width: 60px; }
       #gf-caption { font-size: 11px; }
@@ -675,8 +673,8 @@
       #fight-panel #gf-fs { width: 28px; }
       #fight-panel #gf-new { white-space: nowrap; }
       #gf-scrub { min-width: 60px; }
-      .gf-spacer { display: none; }
-      #fight-panel #gf-room { flex: 1 1 0; min-width: 0; max-width: none; }
+      #fight-panel #gf-sound { margin-left: auto; }
+      .gf-filters label:last-child { grid-column: 1 / -1; }
       #gf-pick { top: 70px; padding: 4px 8px; }
       .gf-finder { gap: 8px; padding: 10px 10px 8px; max-width: 100%; }
       .gf-card-title { font-size: 14px; white-space: nowrap; }
@@ -913,6 +911,7 @@
                 <label><span>Sort</span><select id="gf-sort" aria-label="Sort">
                   <option value="big">most exchanges</option><option value="close">closest</option><option value="latest">latest</option><option value="earliest">earliest</option><option value="long">longest</option>
                 </select></label>
+                <label><span>Scene</span><select id="gf-scene" aria-label="Scene" title="Where the fights you choose are fought (and their music); fights that play on by themselves get a new one at random"></select></label>
               </div>
               <ol id="gf-list"></ol>
               <div id="gf-status"></div>
@@ -927,7 +926,6 @@
               <button type="button" id="gf-new" class="gf-btn" title="Choose new fighters">New fight</button>
             </div>
             <span class="gf-spacer"></span>
-            <select id="gf-room" aria-label="Room" title="Room"></select>
             <button type="button" id="gf-sound" class="gf-btn gf-tog" title="Fight sounds and the room’s ambience">Sound</button>
             <button type="button" id="gf-music" class="gf-btn gf-tog" title="Background music">Music</button>
             <button type="button" id="gf-fs" class="gf-btn" aria-label="Full screen" title="Full screen (F)"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M1 5V1h4M9 1h4v4M13 9v4H9M5 13H1V9"/></svg></button>

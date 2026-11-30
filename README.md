@@ -54,9 +54,10 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   player, opponent or file, and sort it (most exchanges, closest, latest, earliest, longest).
   A replay plays just that stretch, with who owns what and the leaderboard as they stood when it
   began; ordinary commits in it neither score nor charge, so the exchanges decide it (wipe-outs,
-  then files held, then points). In a room of your choosing: Server room, Basement, Coffee shop, Bedroom,
-  Gaming PC or Rooftop (a sunny "San Francisco" behind a parapet, a backdrop a little too flat
-  to be true). Every contributor has a fighter of their own, the same each time, all from
+  then files held, then points). In a scene (chosen in the fight list, or random; a fight that
+  plays on by itself gets a new one at random), each with its own ambience and music: Server
+  room, Basement, Coffee shop, Bedroom, Gaming PC or Rooftop (a sunny "San Francisco" behind a
+  parapet, a backdrop a little too flat to be true). Every contributor has a fighter of their own, the same each time, all from
   their name: height and build; an outfit (a gi with or without sleeves, a tank top and cargo
   trousers, a hoodie and jeans, boxer's trunks, a tracksuit) in its colours, with bare feet,
   trainers or boots to match; skin; hair colour and style (spiky, short, ponytail, bald, mohawk,

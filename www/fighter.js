@@ -42,10 +42,11 @@ async function ensureArena() {
       viz = await loadViz();
       sizeCanvas();
       const a = await viz.create_arena(el('gf-canvas'));
-      a.set_room(room());
+      a.set_room(scene);
       a.set_speed(+el('gf-speed').value);
       el('gf-backend').textContent = `Drawn with wgpu on ${a.backend()}`;
       el('gf-backend').hidden = false;
+      audioRoom(scene);
       return a;
     })();
   }
@@ -66,8 +67,24 @@ function sizeCanvas() {
   arena?.resize(w, h, dpr);
 }
 
-function room() {
-  try { return Math.min(ROOM_NAMES.length - 1, Math.max(0, +(localStorage.getItem('gitfighter-room') ?? 0) || 0)); } catch { return 0; }
+// ---- the scene: chosen in the fight list (or left to chance), a new one at random when a fight
+// plays on by itself; the picture and the music always change together
+
+let scene = 0; // the room showing now
+/** The fight list's scene choice: a room's index, or -1 for random (remembered). */
+function scenePref() {
+  try {
+    const v = localStorage.getItem('gitfighter-room');
+    return v === null || v === 'random' ? -1 : Math.min(ROOM_NAMES.length - 1, Math.max(0, +v || 0));
+  } catch { return -1; }
+}
+/** A room at random, not the one showing. */
+const randomScene = () => (scene + 1 + Math.floor(Math.random() * (ROOM_NAMES.length - 1))) % ROOM_NAMES.length;
+/** Shows room `i`: the arena's picture and the music and ambience with it. */
+function applyScene(i) {
+  scene = i;
+  arena?.set_room(i);
+  audioRoom(i);
 }
 
 /** Feeds the arena what has come in since the last look. */
@@ -233,7 +250,7 @@ function playNext() {
   const f = next && next !== 'cancelled' ? next.f : null;
   next = null;
   el('gf-next').hidden = true;
-  if (f) startFight(f);
+  if (f) startFight(f, true);
 }
 function cancelNext() {
   next = 'cancelled';
@@ -276,8 +293,12 @@ function renderFights() {
       : `${fmt.format(shown.length)} of ${fmt.format(fights.length)} fights${shown.length > 100 ? ' (the first 100 shown)' : ''}${loading}`;
 }
 
-function startFight(f) {
+/** Plays fight `f`. Chosen from the list, it's in the list's scene (or a random one); played on by
+ *  itself (`auto`: the countdown, N), in a new random one. */
+function startFight(f, auto = false) {
   if (!arena || !f) return;
+  const pref = scenePref();
+  applyScene(auto || pref < 0 ? randomScene() : pref);
   audioStart();
   audioReset();
   pull();
@@ -311,6 +332,8 @@ function backToPicker() {
   el('gf-announce').textContent = '';
   el('gf-card').hidden = true;
   el('gf-stage').classList.remove('gf-ending');
+  // (back in the list: in the scene chosen there, if one was)
+  if (scenePref() >= 0 && scenePref() !== scene) applyScene(scenePref());
   card = null;
   next = null;
   el('gf-next').hidden = true;
@@ -368,7 +391,7 @@ function caption(h) {
   if (commit < 0) {
     // (the opening: what the fight is about)
     if (k === 'round' && i === 0 && current) {
-      return `${current.a} vs ${current.b} · ${fmt.format(current.ex)} exchanges over ${current.files.slice(0, 2).map(base).join(', ')} · ${fmtShort(current.start)} – ${fmtShort(current.end)}`;
+      return `${current.a} vs ${current.b} · ${fmt.format(current.ex)} exchanges over ${current.files.slice(0, 2).map(base).join(', ')} · ${fmtShort(current.start)} – ${fmtShort(current.end)} · ${ROOM_NAMES[scene]}`;
     }
     return '';
   }
@@ -585,13 +608,16 @@ export function initFighter() {
     new ResizeObserver(([e]) => el('gf-stage').style.setProperty('--gf-dock', `${Math.round(e.borderBoxSize?.[0]?.blockSize ?? e.target.offsetHeight)}px`)).observe(el('gf-dock'));
   }
   if (!el('fight-panel')) return;
-  const rooms = el('gf-room');
+  // the scene, in the fight list: random, or a room (shown at once behind the list)
+  const rooms = el('gf-scene');
+  rooms.append(new Option('random', 'random'));
   ROOM_NAMES.forEach((n, i) => rooms.append(new Option(n, String(i))));
-  rooms.value = String(room());
+  const pref = scenePref();
+  rooms.value = pref < 0 ? 'random' : String(pref);
+  scene = pref < 0 ? Math.floor(Math.random() * ROOM_NAMES.length) : pref;
   rooms.addEventListener('change', () => {
     try { localStorage.setItem('gitfighter-room', rooms.value); } catch { /* (private mode: this time only) */ }
-    arena?.set_room(+rooms.value);
-    audioRoom(+rooms.value);
+    applyScene(rooms.value === 'random' ? randomScene() : +rooms.value);
   });
   // sound and music, each on or off (remembered)
   const toggles = [['gf-sound', soundEnabled, (on) => { setSound(on); if (on) audioStart(); }], ['gf-music', musicEnabled, setMusic]];
@@ -705,7 +731,7 @@ function initFullscreen() {
       // (straight on to the next fight)
       e.preventDefault();
       const pick = nextFight();
-      if (pick) startFight(pick.f);
+      if (pick) startFight(pick.f, true);
     } else if (e.key === ' ' || e.key === 'k') {
       if (!arena || !fighting) return;
       e.preventDefault();
