@@ -52,7 +52,8 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   Gaming PC or Rooftop. Every contributor has a fighter of their own, the same each time (their
   gi, skin, hair and its style come from their name), with their side's colour on the headband
   and gloves; an AI or a bot (Claude, ChatGPT, Copilot, Codex, dependabot, renovate, anything
-  "[bot]"…) fights as a robot, and is marked 🤖 in the lists. Each of their commits is a move: changing or deleting files the other
+  "[bot]"…) fights as a robot, and is marked 🤖 in the lists; an "Agent …" wears a black suit
+  and sunglasses (🕶️). Each of their commits is a move: changing or deleting files the other
   touched last is an attack (a punch, a kick from 3 files, a blast from 8, a sweep when it is
   mostly deletions), harder for whoever is higher on the leaderboard at that moment; a file its
   owner touched in the last 3 days is blocked. Other commits charge the super meter (10 commits),

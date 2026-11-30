@@ -678,5 +678,11 @@ pub fn is_bot(name: &str) -> bool {
     gitjourney_core::fighter::is_bot(name)
 }
 
+/// Whether a contributor is an "Agent …": they fight in a black suit and sunglasses.
+#[wasm_bindgen]
+pub fn is_agent(name: &str) -> bool {
+    gitjourney_core::fighter::is_agent(name)
+}
+
 /// (Kind is in the HUD as its number; this keeps the numbering checked at compile time.)
 const _: () = assert!(Kind::Final as u8 == 7);

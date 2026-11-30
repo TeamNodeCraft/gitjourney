@@ -618,13 +618,15 @@ pub struct Look {
     pub hair_style: u8,
     /// an AI or a bot: drawn as a robot
     pub robot: bool,
+    /// an "Agent …": a black suit, a white shirt and tie, sunglasses
+    pub agent: bool,
 }
 
 /// the slots' own colours, for the headbands, gloves and effects: Player 1 blue, Player 2 orange
 const ACCENTS: [V3; 2] = [[0.2, 0.55, 1.0], [1.0, 0.42, 0.08]];
 const LOOKS: [Look; 2] = [
-    Look { gi: [0.05, 0.12, 0.42], trim: [0.75, 0.72, 0.62], accent: ACCENTS[0], skin: [0.55, 0.33, 0.22], hair: [0.015, 0.012, 0.012], belt: [0.02, 0.02, 0.025], hair_style: 0, robot: false },
-    Look { gi: [0.48, 0.04, 0.03], trim: [0.85, 0.6, 0.18], accent: ACCENTS[1], skin: [0.68, 0.45, 0.31], hair: [0.32, 0.17, 0.05], belt: [0.02, 0.02, 0.025], hair_style: 0, robot: false },
+    Look { gi: [0.05, 0.12, 0.42], trim: [0.75, 0.72, 0.62], accent: ACCENTS[0], skin: [0.55, 0.33, 0.22], hair: [0.015, 0.012, 0.012], belt: [0.02, 0.02, 0.025], hair_style: 0, robot: false, agent: false },
+    Look { gi: [0.48, 0.04, 0.03], trim: [0.85, 0.6, 0.18], accent: ACCENTS[1], skin: [0.68, 0.45, 0.31], hair: [0.32, 0.17, 0.05], belt: [0.02, 0.02, 0.025], hair_style: 0, robot: false, agent: false },
 ];
 
 /// An AI or an automated account, by its git name: Claude, ChatGPT, Copilot, Codex, Gemini, Devin,
@@ -640,10 +642,16 @@ pub fn is_bot(name: &str) -> bool {
     }
     let words: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     words.iter().any(|w| {
-        matches!(*w, "ai" | "gpt" | "llm" | "bot" | "bots" | "robot" | "agent" | "automation" | "autobot" | "ci")
+        matches!(*w, "ai" | "gpt" | "llm" | "bot" | "bots" | "robot" | "automation" | "autobot" | "ci")
             || (w.len() > 3 && w.ends_with("bot"))
             || (w.starts_with("gpt") && w[3..].chars().all(|c| c.is_ascii_digit() || c == 'o'))
     })
+}
+
+/// An "Agent …" (a word "agent" in the name, and not an AI or a bot): fights in a black suit and
+/// sunglasses.
+pub fn is_agent(name: &str) -> bool {
+    !is_bot(name) && name.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "agent" || w == "agents")
 }
 
 fn name_hash(name: &str) -> u32 {
@@ -685,6 +693,7 @@ pub fn look_for(name: &str, slot: usize) -> Look {
         belt: if pick(6) < 0.75 { [0.02, 0.02, 0.025] } else { [0.3, 0.17, 0.06] },
         hair_style: (pick(7) * 5.0) as u8 % 5,
         robot,
+        agent: is_agent(name),
     }
 }
 
@@ -713,7 +722,14 @@ fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &L
     }
     let face = if k == 0 { 1.0 } else { -1.0 };
     let dim = if o.mirror { 0.55 } else { 1.0 };
-    let (gi, trim, accent, skin, hair) = (shade(look.gi, dim), shade(look.trim, dim), shade(look.accent, dim), shade(look.skin, dim), shade(look.hair, dim));
+    let suit = look.agent;
+    let (gi, trim, accent, skin, hair) = if suit {
+        // (a black suit, a white shirt, dark slicked hair)
+        (shade([0.012, 0.012, 0.015], dim), shade([0.8, 0.8, 0.78], dim), shade(look.accent, dim), shade(look.skin, dim), shade([0.02, 0.016, 0.014], dim))
+    } else {
+        (shade(look.gi, dim), shade(look.trim, dim), shade(look.accent, dim), shade(look.skin, dim), shade(look.hair, dim))
+    };
+    let shoe = shade([0.01, 0.01, 0.01], dim);
     let g = o.glow + o.flash;
     let bob = (o.time * 4.0).sin() * 0.025 * (1.0 - pose[FALL].abs().min(1.0));
     let hip_y = 0.98 - pose[CROUCH] * 0.5 + pose[Y] + bob;
@@ -729,13 +745,19 @@ fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &L
     // legs: baggy trousers, bare feet
     for (z, h, kn) in [(-0.13, pose[HIPL], pose[KNL]), (0.13, pose[HIPR], pose[KNR])] {
         let m = rz(&tr(&hip, 0.0, 0.0, z), h);
-        limb(s, &m, 0.46, 0.25, 0.25, gi, g, 0.1);
+        let (tw, sw) = if suit { (0.19, 0.15) } else { (0.25, 0.2) };
+        limb(s, &m, 0.46, tw, tw, gi, g, 0.1);
         let m2 = rz(&tr(&m, 0.0, -0.44, 0.0), kn);
-        s.lit(SPHERE, sc(&m2, 0.2, 0.2, 0.2), gi, g, 0.1);
-        limb(s, &m2, 0.4, 0.2, 0.21, gi, g, 0.1);
-        s.lit(SPHERE, sc(&tr(&m2, 0.0, -0.38, 0.0), 0.24, 0.1, 0.24), gi, g, 0.1); // (the cuff)
-        s.lit(SPHERE, sc(&tr(&m2, 0.0, -0.44, 0.0), 0.1, 0.1, 0.1), skin, g, 0.3);
-        s.lit(SPHERE, sc(&tr(&m2, 0.08, -0.48, 0.0), 0.28, 0.08, 0.12), skin, g, 0.3);
+        s.lit(SPHERE, sc(&m2, sw, sw, sw), gi, g, 0.1);
+        limb(s, &m2, 0.4, sw, sw, gi, g, 0.1);
+        if suit {
+            // (polished black shoes)
+            s.lit(SPHERE, sc(&tr(&m2, 0.07, -0.47, 0.0), 0.3, 0.1, 0.13), shoe, g, 1.8);
+        } else {
+            s.lit(SPHERE, sc(&tr(&m2, 0.0, -0.38, 0.0), 0.24, 0.1, 0.24), gi, g, 0.1); // (the cuff)
+            s.lit(SPHERE, sc(&tr(&m2, 0.0, -0.44, 0.0), 0.1, 0.1, 0.1), skin, g, 0.3);
+            s.lit(SPHERE, sc(&tr(&m2, 0.08, -0.48, 0.0), 0.28, 0.08, 0.12), skin, g, 0.3);
+        }
     }
     // body: trousers, belt, the jacket open at the chest
     let torso = ry(&rz(&hip, -pose[LEAN]), pose[TWIST]);
@@ -747,17 +769,29 @@ fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &L
     for z in [-0.05, 0.05] {
         s.lit(CUBE, sc(&tr(&rz(&tr(&torso, 0.16, 0.06, z), 0.15 + sway), 0.0, -0.11, 0.0), 0.03, 0.22, 0.05), belt, g, 0.5);
     }
-    s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.44, 0.0), 0.31, 0.4, 0.52), gi, g, 0.1);
-    s.lit(SPHERE, sc(&tr(&torso, 0.08, 0.48, 0.0), 0.2, 0.26, 0.24), skin, g, 0.35); // (the chest)
-    for z in [-0.09, 0.09] {
-        s.lit(CUBE, sc(&tr(&rz(&tr(&torso, 0.13, 0.46, z), 0.0), 0.0, 0.0, 0.0), 0.04, 0.34, 0.035), trim, g, 0.2); // (the lapels)
+    s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.44, 0.0), 0.31, 0.4, 0.52), gi, g, if suit { 0.5 } else { 0.1 });
+    if suit {
+        // the shirt, a thin black tie, the lapels, a pocket square in the side's colour
+        s.lit(SPHERE, sc(&tr(&torso, 0.09, 0.5, 0.0), 0.18, 0.26, 0.17), trim, g, 0.3);
+        s.lit(CUBE, sc(&tr(&rz(&tr(&torso, 0.178, 0.46, 0.0), -0.12), 0.0, 0.0, 0.0), 0.02, 0.3, 0.045), shoe, g, 1.0);
+        s.lit(SPHERE, sc(&tr(&torso, 0.17, 0.6, 0.0), 0.04, 0.04, 0.05), shoe, g, 1.0);
+        for z in [-0.1f32, 0.1] {
+            s.lit(CUBE, sc(&tr(&rx(&tr(&torso, 0.155, 0.5, z), z.signum() * 0.25), 0.0, 0.0, 0.0), 0.03, 0.3, 0.06), gi, g, 0.6);
+        }
+        s.lit(CUBE, sc(&tr(&torso, 0.155, 0.56, -0.18), 0.02, 0.04, 0.07), accent, g + 0.3, 0.4);
+        s.lit(SPHERE, sc(&tr(&torso, 0.03, 0.66, 0.0), 0.17, 0.08, 0.17), trim, g, 0.3); // (the collar)
+    } else {
+        s.lit(SPHERE, sc(&tr(&torso, 0.08, 0.48, 0.0), 0.2, 0.26, 0.24), skin, g, 0.35); // (the chest)
+        for z in [-0.09, 0.09] {
+            s.lit(CUBE, sc(&tr(&rz(&tr(&torso, 0.13, 0.46, z), 0.0), 0.0, 0.0, 0.0), 0.04, 0.34, 0.035), trim, g, 0.2); // (the lapels)
+        }
     }
     // head
     s.lit(SPHERE, sc(&tr(&torso, 0.01, 0.68, 0.0), 0.13, 0.15, 0.13), skin, g, 0.3);
     let head = tr(&torso, 0.03, 0.83, 0.0);
     s.lit(SPHERE, sc(&head, 0.22, 0.26, 0.2), skin, g, 0.3);
     s.lit(SPHERE, sc(&tr(&head, 0.04, -0.07, 0.0), 0.16, 0.11, 0.15), skin, g, 0.3);
-    match look.hair_style {
+    match if suit { 1 } else { look.hair_style } {
         0 => {
             // spiky
             s.lit(SPHERE, sc(&tr(&head, -0.025, 0.065, 0.0), 0.235, 0.19, 0.22), hair, g, 0.5);
@@ -784,28 +818,49 @@ fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &L
             }
         }
     }
+    if suit {
+        // sunglasses: two dark lenses, a bridge, arms to the ears; an earpiece
+        for z in [-0.05f32, 0.05] {
+            s.lit(CUBE, sc(&tr(&head, 0.105, 0.01, z), 0.02, 0.045, 0.07), [0.005, 0.005, 0.006], 0.0, 3.0);
+            s.lit(CUBE, sc(&tr(&head, 0.03, 0.02, z * 2.1), 0.15, 0.012, 0.01), [0.005, 0.005, 0.006], 0.0, 2.0);
+        }
+        s.lit(CUBE, sc(&tr(&head, 0.11, 0.02, 0.0), 0.015, 0.012, 0.04), [0.005, 0.005, 0.006], 0.0, 2.0);
+        s.lit(SPHERE, sc(&tr(&head, -0.01, -0.02, 0.105), 0.03, 0.03, 0.02), [0.6, 0.6, 0.6], 0.0, 1.0);
+        s.lit(CYL, sc(&tr(&head, -0.03, -0.14, 0.1), 0.008, 0.22, 0.008), [0.5, 0.5, 0.5], 0.0, 0.5);
+    }
     for z in [-0.045f32, 0.045] {
+        if suit {
+            continue;
+        }
         s.lit(SPHERE, sc(&tr(&head, 0.095, 0.0, z), 0.03, 0.025, 0.03), [0.01, 0.01, 0.01], 0.0, 1.0);
         s.lit(CUBE, sc(&rz(&tr(&head, 0.1, 0.035, z), -0.25 * z.signum() * 0.0 + 0.15), 0.02, 0.016, 0.05), hair, g, 0.2);
     }
     s.lit(SPHERE, sc(&tr(&head, 0.115, -0.03, 0.0), 0.03, 0.04, 0.025), skin, g, 0.3);
-    // the headband and its tails, flying behind
+    // the headband and its tails, flying behind (not with a suit)
+    if !suit {
     s.lit(SPHERE, sc(&tr(&head, -0.005, 0.045, 0.0), 0.24, 0.055, 0.225), accent, g + 0.25, 0.4);
     for (i, z) in [-0.03f32, 0.03].into_iter().enumerate() {
         let wave = (o.time * 9.0 + i as f32 * 1.3).sin() * 0.25;
         let m = rz(&tr(&head, -0.11, 0.04, z), -1.1 + wave + i as f32 * 0.25);
         s.lit(CUBE, sc(&tr(&m, 0.0, -0.17, 0.0), 0.02, 0.34, 0.05), accent, g + 0.25, 0.3);
     }
+    }
     // arms: bare, with taped wrists and gloves
     for (z, sh, el) in [(-0.3, pose[SHL], pose[ELL]), (0.3, pose[SHR], pose[ELR])] {
         s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.58, z), 0.22, 0.2, 0.2), gi, g, 0.1);
         let m = rz(&tr(&torso, 0.0, 0.58, z), sh);
-        limb(s, &m, 0.29, 0.15, 0.15, skin, g, 0.35);
+        // (a suit's sleeves, white cuffs and bare fists; or bare arms, taped wrists and gloves)
+        let arm = if suit { gi } else { skin };
+        limb(s, &m, 0.29, 0.15, 0.15, arm, g, 0.35);
         let m2 = rz(&tr(&m, 0.0, -0.29, 0.0), el);
-        s.lit(SPHERE, sc(&m2, 0.11, 0.11, 0.11), skin, g, 0.35);
-        limb(s, &m2, 0.26, 0.12, 0.12, skin, g, 0.35);
+        s.lit(SPHERE, sc(&m2, 0.11, 0.11, 0.11), arm, g, 0.35);
+        limb(s, &m2, 0.26, 0.12, 0.12, arm, g, 0.35);
         s.lit(SPHERE, sc(&tr(&m2, 0.0, -0.24, 0.0), 0.12, 0.08, 0.12), trim, g, 0.2);
-        s.lit(SPHERE, sc(&tr(&m2, 0.01, -0.33, 0.0), 0.18, 0.17, 0.16), accent, g + 0.15, 0.8);
+        if suit {
+            s.lit(SPHERE, sc(&tr(&m2, 0.01, -0.32, 0.0), 0.13, 0.13, 0.12), skin, g, 0.35);
+        } else {
+            s.lit(SPHERE, sc(&tr(&m2, 0.01, -0.33, 0.0), 0.18, 0.17, 0.16), accent, g + 0.15, 0.8);
+        }
     }
 }
 
@@ -1907,6 +1962,8 @@ mod tests {
             assert!(!is_bot(n), "{n}");
         }
         assert!(look_for("Claude", 0).robot);
+        assert!(is_agent("Agent Smith") && look_for("agent-smith", 1).agent && !look_for("Agent Smith", 0).robot);
+        assert!(!is_agent("Cursor Agent") && !is_agent("Reagent") && !look_for("Ann", 0).agent);
         assert!(!look_for("Ann", 1).robot);
     }
 

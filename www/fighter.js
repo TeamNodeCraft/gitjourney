@@ -156,8 +156,8 @@ function syncPlay() {
 }
 
 const fmtDay = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
-/** A name as shown: AIs and bots with a robot. */
-const label = (name) => (viz?.is_bot(name) ? `🤖 ${name}` : name);
+/** A name as shown: AIs and bots with a robot, agents with sunglasses. */
+const label = (name) => (viz?.is_bot(name) ? `🤖 ${name}` : viz?.is_agent(name) ? `🕶️ ${name}` : name);
 const short = (p) => (p.length > 38 ? '…' + p.slice(-37) : p);
 
 function showHud(h) {
