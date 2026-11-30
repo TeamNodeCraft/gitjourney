@@ -7,7 +7,7 @@
 // The density bars come from the tracker's weekly stats, so the whole range shows without
 // listing it.
 
-import { initHistory, loadViz, cacheGet, commitFiles, estimate, setHistoryRepo, setHistoryLocal, startHistory, onHistory, appendHistory } from './history.js';
+import { initHistory, loadViz, cacheGet, commitFiles, estimate, stepFor, setHistoryRepo, setHistoryLocal, startHistory, onHistory, appendHistory } from './history.js';
 
 const $ = (s) => document.querySelector(s);
 /** real seconds of playback to have loaded ahead of the playhead: at least MIN_AHEAD commits,
@@ -281,7 +281,7 @@ function fromHistory(e) {
       const f = deps.fmt.format;
       const about = p.total;
       showLoading(p.mapping && about
-        ? `Mapping the history… ${f(Math.min(p.mapping * 300, about))} of about ${f(about)} commits\nabout ${f(estimate(about))} requests in all, ${f(spent)} so far · saved in this browser, so it downloads once`
+        ? `Mapping the history… ${f(Math.min(p.mapping * stepFor(about) * 100, about))} of about ${f(about)} commits\nabout ${f(estimate(about))} requests in all, ${f(spent)} so far · saved in this browser, so it downloads once`
         : 'Finding the start of the history…');
       return;
     }

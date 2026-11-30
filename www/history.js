@@ -68,10 +68,13 @@ export async function cachePut(key, value) {
 // ------------------------------------------------------------ GitHub's answers, plainly
 
 const PATCH = 'application/vnd.github.patch';
-const PATCH_MAX = 32e6; // (streamed with O(1) memory: 32 MB lets 600–1,000 commit patches finish in 1 request)
+// Streamed with O(1) memory: allow up to 80 MB total so heavy 600-commit patches (e.g. solidcore's
+// 45 MB / 599 commits) finish in 1 request, while aborting if any single commit exceeds 12 MB!
+const PATCH_MAX = 80e6;
+const PATCH_COMMIT_MAX = 12e6;
 
 /** Adaptive chunk size (pages of 100 commits) matching core/src/history.rs's `step_for`. */
-export const stepFor = (commits) => (commits > 4500 ? 10 : commits > 1800 ? 6 : 3);
+export const stepFor = (commits) => (commits > 8000 ? 8 : commits > 1800 ? 6 : 3);
 /** GitHub requests a whole history should take: a map step and a patch per adaptive chunk, and a few. */
 export const estimate = (commits) => Math.max(1, Math.ceil(commits / (stepFor(commits) * 100))) * 2 + 2;
 
@@ -166,7 +169,19 @@ function shellFor(s) {
       return (r.data?.commits ?? []).map(itemOf);
     },
     async patch(base, head, onText) {
-      await gh(`/repos/${repo}/compare/${base}...${head}`, { accept: PATCH, text: true, maxBytes: PATCH_MAX, onText: (t) => { onText(t); feedSoon(); } });
+      let sinceCommit = 0;
+      await gh(`/repos/${repo}/compare/${base}...${head}`, {
+        accept: PATCH,
+        text: true,
+        maxBytes: PATCH_MAX,
+        onText: (t) => {
+          onText(t);
+          feedSoon();
+          if (/(?:^|\n)From [0-9a-f]{40} /.test(t)) sinceCommit = 0;
+          else sinceCommit += t.length;
+          if (sinceCommit > PATCH_COMMIT_MAX) return false;
+        },
+      });
     },
     async commit(sha) {
       try {

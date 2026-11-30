@@ -255,7 +255,12 @@ async function gh(path, { stats = false, onWait, cache = true, accept = null, te
           ctl.abort();
           throw Object.assign(new Error(`GitHub's answer passed ${Math.round(maxBytes / 1e6)} MB.`), { status: 413 });
         }
-        if (dec) onText(dec.decode(value, { stream: true })); else parts.push(value);
+        if (dec) {
+          if (onText(dec.decode(value, { stream: true })) === false) {
+            ctl.abort();
+            throw Object.assign(new Error('A single commit patch exceeded the size limit.'), { status: 413 });
+          }
+        } else parts.push(value);
       }
       if (dec) { onText(dec.decode()); data = ''; } else data = await new Blob(parts).text();
     } else data = text ? await r.text() : await r.json();

@@ -149,11 +149,12 @@ pub trait Io: 'static {
 
 /// default listing pages (100 commits) between boundaries for small/medium repos
 pub const STEP: u32 = 3;
-/// Adaptive listing pages per chunk: larger repos use bigger chunks (up to 1,000 commits per
-/// patch request), cutting GitHub API requests by 3.3x on repos like makepad/relax (6,650 commits).
+/// Adaptive listing pages per chunk: larger repos use bigger chunks (600–800 commits per patch
+/// request, staying below GitHub's 422 "taking too long to generate" threshold on heavy repos like
+/// tangency-labs/solidcore while cutting requests 2–3x).
 pub fn step_for(commits: u32) -> u32 {
-    if commits > 4500 {
-        10
+    if commits > 8000 {
+        8
     } else if commits > 1800 {
         6
     } else {
@@ -267,6 +268,8 @@ struct State {
     running: bool,
     /// stretches being asked for now (another way to the same one waits, then takes what's saved)
     held: HashSet<String>,
+    /// live mapping step (pages per chunk): shrinks automatically if GitHub returns 422 on a chunk
+    live_step: u32,
 }
 
 /// A stretch held while it's asked for and its answer saved (not while its parts load: a hold never
@@ -341,6 +344,7 @@ impl<I: Io> Loader<I> {
                 cancelled: false,
                 running: false,
                 held: HashSet::new(),
+                live_step: STEP,
             }),
         })
     }
@@ -463,7 +467,6 @@ impl<I: Io> Loader<I> {
     async fn map_history(
         &self,
         head: &str,
-        step: u32,
         first_page: Option<(&[Listed], u32)>,
         found: &dyn Fn(&str, &str),
     ) -> Res<Option<(Vec<String>, Listed)>> {
@@ -477,6 +480,7 @@ impl<I: Io> Loader<I> {
         let mut rem_pages: Option<u32> = first_page.map(|(_, last)| last);
         loop {
             let b = chain.last().unwrap().clone();
+            let step = self.st.borrow().live_step.max(STEP);
             // Aim directly at the estimated last page when fewer than `step` pages remain,
             // instead of blindly requesting empty pages and scanning backwards one by one.
             let target = match rem_pages {
@@ -681,6 +685,12 @@ impl<I: Io> Loader<I> {
                 }
             }
             let refused = matches!(err.status, Some(422) | Some(406) | Some(413)) || err.status.is_some_and(|s| s >= 500) || unanswered;
+            // If GitHub refused a top-level chunk (e.g. 422 "taking too long to generate"), shrink
+            // future mapping chunks on the fly so remaining chunks succeed in 1 request!
+            if depth == 0 && err.status == Some(422) {
+                let mut s = self.st.borrow_mut();
+                s.live_step = (s.live_step / 2).max(STEP);
+            }
             let how = if err.status == Some(404) {
                 // (no common ancestor: a history of its own)
                 self.history_parts(&newer).await?
@@ -789,7 +799,7 @@ impl<I: Io> Loader<I> {
 
     /// A whole history of its own (a branch from another root, merged in): mapped like the main one.
     async fn history_parts(&self, head: &str) -> Res<Option<Saved>> {
-        let Some((chain, tail)) = self.map_history(head, STEP, None, &|_, _| {}).await? else { return Ok(None) };
+        let Some((chain, tail)) = self.map_history(head, None, &|_, _| {}).await? else { return Ok(None) };
         let mut bounds = vec![tail.sha.clone()];
         bounds.extend(chain.iter().rev().cloned());
         let parts = bounds.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect();
@@ -1112,9 +1122,9 @@ impl<I: Io> Loader<I> {
         } else {
             let head = head.clone();
             let first = items.clone();
-            let step = step_for(about);
+            self.st.borrow_mut().live_step = step_for(about);
             let me = self.clone();
-            walk = Some(Box::pin(async move { me.map_history(&head, step, Some((&first, last_page)), found_ref).await }));
+            walk = Some(Box::pin(async move { me.map_history(&head, Some((&first, last_page)), found_ref).await }));
         }
         // the chunks and the walk, side by side
         // (a saved map: the chunks wait until it's known whole, so they start oldest first)

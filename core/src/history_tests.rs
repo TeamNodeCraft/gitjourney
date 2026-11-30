@@ -613,14 +613,14 @@ fn a_stretch_reached_two_ways_at_once_is_asked_for_once() {
 
 #[test]
 fn large_repo_loads_under_unauthenticated_limit() {
-    // Simulates a ~6,650-commit repo (like makepad/relax): adaptive step_for(6650) = 10
-    // should map & load the entire history in ~16 requests (easily under GitHub's 60/hr limit!).
+    // Simulates a ~6,650-commit repo (like makepad/relax): adaptive step_for(6650) = 6
+    // should map & load the entire history in ~26 requests (well under GitHub's 60/hr limit!).
     let hub = Rc::new(graph(6650, 0));
     let p = load(&hub);
     assert!(p.done && p.failed.is_none(), "{p:?}");
     check_all(&hub);
     let reqs = hub.requests.get();
-    assert!(reqs <= 22, "large repo took {reqs} requests (expected <= 22)");
+    assert!(reqs <= 30, "large repo took {reqs} requests (expected <= 30)");
 }
 
 #[test]
