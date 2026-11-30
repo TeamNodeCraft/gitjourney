@@ -49,11 +49,14 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
     picker.
 - **gitFighter**: pick two authors, Player 1 and Player 2, and they fight through the history,
   early-arcade style, in a room of your choosing: Server room, Basement, Coffee shop, Bedroom,
-  Gaming PC or Rooftop. Every contributor has a fighter of their own, the same each time (their
-  gi, skin, hair and its style come from their name), with their side's colour on the headband
-  and gloves; an AI or a bot (Claude, ChatGPT, Copilot, Codex, dependabot, renovate, anything
-  "[bot]"…) fights as a humanoid robot (shells over metal actuators, a glass face, an LED eye
-  strip), marked 🤖; one near the top of the history's leaderboard (top 3, or a tenth of the
+  Gaming PC or Rooftop. Every contributor has a fighter of their own, the same each time, all from
+  their name: height and build; an outfit (a gi with or without sleeves, a tank top and cargo
+  trousers, a hoodie and jeans, boxer's trunks, a tracksuit) in its colours, with bare feet,
+  trainers or boots to match; skin; hair colour and style (spiky, short, ponytail, bald, mohawk,
+  afro, long, buzz cut, bun); facial hair; glasses; boxing gloves, hand wraps, fingerless gloves or
+  bare fists, and a headband, bandana or cap, in their side's colour; an AI or a bot (Claude, ChatGPT, Copilot, Codex, dependabot, renovate, anything
+  "[bot]"…) fights as a humanoid robot (shells in two paints over metal actuators, and one of
+  four heads: a helmet with a visor, one big eye, a box with two eyes, a glass dome), marked 🤖; one near the top of the history's leaderboard (top 3, or a tenth of the
   commits) is an elite chrome battle endoskeleton with red eyes, marked 🦾; an "Agent …" wears a
   black suit and sunglasses (🕶️). The bodies are smooth tapered limbs with muscles, hands and
   faces; skin and metal have their own shading (light under the skin; chrome's reflections). Each of their commits is a move: changing or deleting files the other
