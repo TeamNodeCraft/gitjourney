@@ -27,6 +27,7 @@ const CARD_AT = 3.8, ROW_EVERY = 0.16, COUNT_S = 0.7;
 let viz = null, arena = null, creating = null, raf = 0, lastT = 0, visible = true;
 let hist = { gen: -1, upTo: 0, done: false, total: 0, repo: '' };
 let msgs = []; // each commit's message, by its index in the history
+let shas = []; // and its hash (a link to it upstream, when the history came from GitHub)
 let fighting = false, names = ['Player 1', 'Player 2'];
 let resume = null; // the fight to pick up again when the history reloads (the playback started over)
 let shownHud = '', shownCaption = -2;
@@ -76,12 +77,14 @@ function pull() {
     h = fightHistory(0);
     hist = { gen: h.gen, upTo: 0, done: false, total: 0, repo: h.repo ?? '' };
     msgs = [];
+    shas = [];
     arena.reset();
     if (fighting) { const again = current; backToPicker(); resume = again; }
   }
   for (const c of h.commits) {
     arena.add_commit(c.ts, c.author, c.msg ?? '', !!c.rebased, c.paths, Uint8Array.from(c.actions));
     msgs.push(c.msg);
+    shas.push(c.sha ?? '');
   }
   hist.upTo = h.upTo;
   hist.total = h.total;
@@ -389,6 +392,29 @@ function caption(h) {
   return `${tag} · ${who} ${what} · −${dmg}${how}${combo > 1 ? ` · ${combo} HIT COMBO` : ''}${wiped}  ${said}`;
 }
 
+/** "owner/repo" when the history is GitHub's (a local folder has no upstream to link to). */
+const upstream = () => (/^[\w.-]+\/[\w.-]+$/.test(hist.repo) ? hist.repo : '');
+
+/** The caption, and the move's commit as a link to it upstream: click it to see the diff. */
+function showCaption(h) {
+  const box = el('gf-caption');
+  box.textContent = caption(h);
+  const commit = h[14], sha = commit >= 0 ? shas[commit] : '', repo = upstream();
+  if (!sha) return;
+  const a = document.createElement(repo ? 'a' : 'span');
+  a.className = 'gf-sha';
+  a.textContent = sha.slice(0, 7);
+  if (repo) {
+    a.href = `https://github.com/${repo}/commit/${sha}`;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.title = `Open this commit on GitHub (${sha.slice(0, 12)})`;
+    // (pause the fight while they look)
+    a.addEventListener('click', () => { if (arena?.playing()) { arena.set_playing(false); syncPlay(); } });
+  }
+  box.prepend(a, ' ');
+}
+
 function announce(h) {
   const [, , s, dur, kind, , , , , ko, perfect, round, winner] = h;
   const combo = h[30] ?? 1;
@@ -511,7 +537,7 @@ function frame(now) {
     slider.style.setProperty('--p', `${count > 1 ? (+slider.value / (count - 1)) * 100 : 0}%`);
     if (Number.isFinite(ts)) el('gf-date').textContent = fmtDay(ts);
     el('gf-round').textContent = `ROUND ${h[18 + 8] ?? round}`;
-    if (shownCaption !== i) { shownCaption = i; el('gf-caption').textContent = caption(h); }
+    if (shownCaption !== i) { shownCaption = i; showCaption(h); }
     announce(h);
     endCard(h);
     // (at the final bell's end: the next fight counts down, Netflix style)

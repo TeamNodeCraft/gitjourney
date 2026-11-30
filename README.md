@@ -146,7 +146,9 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   Cancel or Escape; N skips to it any time): the fights the picker's filters let through come
   first, in its order (a player, an opponent, a file), then one not yet watched, drawn at random
   but favouring long, close fights; once all have been seen, a rematch. Watched fights are
-  remembered in this browser, per repository. Rust throughout:
+  remembered in this browser, per repository. Each move's caption starts with its commit's short hash: for a
+  GitHub history it links to the commit there (in a new tab, pausing the fight); for a local
+  folder it's just the hash. Rust throughout:
   `core/src/fighter.rs` holds the rules (plain functions of the history, tested; the same
   history gives the same fight, so the scrubber jumps anywhere), the fight's playback and each
   frame's scene (the fighters' poses, the rooms, the effects), and `viz/src/arena.rs` draws it

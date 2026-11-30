@@ -594,6 +594,9 @@
     #gf-caption { position: absolute; left: 12px; right: 12px; bottom: 50px; color: #e6e8ee; font-size: 12px; text-align: center; pointer-events: none;
       background: rgb(0 0 0 / .55); padding: 5px 10px; border-radius: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #gf-caption:empty { display: none; }
+    #gf-caption .gf-sha { pointer-events: auto; color: #ffd23f; font-weight: 700; text-decoration: none; border-bottom: 1px dotted rgb(255 210 63 / .6); }
+    #gf-caption a.gf-sha:hover, #gf-caption a.gf-sha:focus-visible { color: #fff; border-bottom-style: solid; outline: none; }
+    #gf-caption a.gf-sha::after { content: ' ↗'; font-size: .85em; }
     #fight-panel .chart-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     #gf-stage::after { content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 1;
       background: radial-gradient(ellipse at 50% 55%, transparent 55%, rgb(0 0 0 / .5)); }
