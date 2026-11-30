@@ -1278,9 +1278,11 @@ fn pose_of(name: &str) -> Pose {
 
 /// A knockdown, as physics. The blow tips the body back over its heels: a rod pivoting on them
 /// under gravity (θ'' = 3g/2L · sin θ), the knees buckling as it goes; it lands on its back,
-/// bounces (losing most of its speed) and settles. The feet slide back under friction. The arms,
-/// the legs and the head lag behind the body's swing and flop when it lands: damped springs
-/// driven by its angular acceleration. `t` is seconds since the blow, `power` how hard it was
+/// bounces (losing most of its speed) and settles. The feet slide back under friction. The arms
+/// are a rag doll's: each upper arm and forearm a damped pendulum under gravity, thrown about by
+/// the body's swing, stopped by the floor and the elbow's limits, so they fall where gravity
+/// takes them and come to rest on the floor. The legs and the head lag behind the swing and flop
+/// when it lands: damped springs driven by its angular acceleration. `t` is seconds since the blow, `power` how hard it was
 /// (0..1), `from` the pose it starts in. Integrated from the blow each time, so the same moment
 /// always looks the same (scrubbing, replays). Returns the pose and how far the feet slid.
 fn knockdown(t: f32, power: f32, from: &Pose) -> (Pose, f32) {
@@ -1289,8 +1291,16 @@ fn knockdown(t: f32, power: f32, from: &Pose) -> (Pose, f32) {
     let g = 3.0 * 9.8 / (2.0 * 1.85);
     let (mut th, mut w) = (0.0f32, 1.1 + 1.4 * power);
     // (each spring: its offset and speed; stiffness, damping, how hard the swing drives it)
+    // ([0] is unused: the arms are pendulums of their own, below)
     let mut springs = [(0.0f32, 0.0f32, 55.0f32, 4.5f32, 0.22f32), (0.0, 0.0, 38.0, 5.0, 0.12), (0.0, 0.0, 90.0, 9.0, 0.08)];
     let mut down = false;
+    // (the arms: [shoulder angle, its speed, elbow angle, its speed], left and right, from how
+    // they were held; a little different each side, so they don't move as one)
+    // (and whether the forearm is sliding off sideways: see below)
+    let mut arms = [[from[SHL], 0.0f32, from[ELL], 0.0f32, 0.0f32], [from[SHR], 0.0, from[ELR], 0.0, 0.0]];
+    const ARM_G: [f32; 2] = [30.0, 27.0]; // (g over the arm's length: a quick fall)
+    const FORE_G: f32 = 44.0;
+    const ARM_DAMP: f32 = 3.2;
     for _ in 0..((t.max(0.0) / DT) as usize).min(4000) {
         let mut acc = if down && w == 0.0 { 0.0 } else { g * th.sin().max(0.02) };
         w += acc * DT;
@@ -1311,6 +1321,54 @@ fn knockdown(t: f32, power: f32, from: &Pose) -> (Pose, f32) {
             sp.1 += a * DT;
             sp.0 += sp.1 * DT;
         }
+        // the arms. In the torso's frame an arm at shoulder angle a points (sin a, −cos a) (0 hangs
+        // along the body, more raises it forward); with the body tipped back by θ, down is
+        // (−sin θ, −cos θ) there, so gravity swings it towards a = −θ: a'' = −g/L·sin(a + θ), and
+        // the forearm's weight pulls on it too (a double pendulum, roughly). The body's swing
+        // throws them the other way (−θ''). Once it's lying the floor stops an arm on either side
+        // of the shoulder: along the body (a + θ ≥ π/2) or above the head (a + θ ≤ 3π/2); the
+        // forearm the same, about an elbow that bends 0.05 to 2.5.
+        let (lo, hi) = (PI / 2.0 - th - 0.04, 1.5 * PI - th + 0.04);
+        let lying = th > 0.6;
+        for (side, arm) in arms.iter_mut().enumerate() {
+            let [a, va, e, ve, mut slide] = *arm;
+            let fore = -(a + e + th).sin();
+            let mut aa = -ARM_G[side] * (a + th).sin() + 0.6 * ARM_G[side] * fore - acc - ARM_DAMP * va;
+            let mut va = va + aa * DT;
+            let mut a = a + va * DT;
+            if lying && (a < lo || a > hi) {
+                // (held by the floor: it isn't moving, so the forearm feels no pull from it)
+                a = a.clamp(lo, hi);
+                va = -va * 0.25;
+                aa = 0.0;
+            }
+            let mut ae = FORE_G * fore - acc - aa - ARM_DAMP * 1.2 * ve;
+            // (lying, a forearm jammed against the elbow's limit with its weight still pushing it
+            // on would roll off sideways onto the floor (the joint here bends one way only): it
+            // slides off, straightening, until gravity takes it down flat)
+            if lying && e > 2.3 && fore > 0.0 {
+                slide = 1.0;
+            }
+            if slide > 0.0 {
+                // (until it's past upright (a + e + θ < π): then gravity lays it down)
+                if a + e + th < PI - 0.05 {
+                    slide = 0.0;
+                } else {
+                    ae = -18.0 - ARM_DAMP * ve;
+                }
+            }
+            let mut ve = ve + ae * DT;
+            let mut e = e + ve * DT;
+            if e < 0.05 || e > 2.5 {
+                e = e.clamp(0.05, 2.5);
+                ve = -ve * 0.2;
+            }
+            if lying && (a + e < lo || a + e > hi) {
+                e = ((a + e).clamp(lo, hi) - a).clamp(0.05, 2.5);
+                ve = -ve * 0.25;
+            }
+            *arm = [a, va, e, ve, slide];
+        }
     }
     let u = (th / LIE).clamp(0.0, 1.0);
     let mut lying = pose_of("ko");
@@ -1323,10 +1381,11 @@ fn knockdown(t: f32, power: f32, from: &Pose) -> (Pose, f32) {
     p[KNR] -= 0.55 * buckle;
     p[HIPL] += 0.35 * buckle;
     p[HIPR] += 0.25 * buckle;
-    p[SHL] += springs[0].0;
-    p[SHR] += springs[0].0 * 0.85;
-    p[ELL] += springs[0].0 * 0.5;
-    p[ELR] += springs[0].0 * 0.4;
+    // (the arms as they fell, not a pose: limp)
+    p[SHL] = arms[0][0];
+    p[ELL] = arms[0][2];
+    p[SHR] = arms[1][0];
+    p[ELR] = arms[1][2];
     p[HIPL] += springs[1].0;
     p[HIPR] += springs[1].0 * 0.8;
     p[KNL] -= springs[1].0.max(0.0) * 0.6;
@@ -4622,6 +4681,17 @@ mod tests {
         assert!(slide > 0.2 && slide < 1.0);
         // (the same moment always looks the same)
         assert_eq!(at(1.234).0, at(1.234).0);
+        // (a rag doll: lying still, the arms have fallen to the floor, not held up; and from a
+        // guard held high too, as in a hit)
+        for start in [start, STANCE, pose_of("win")] {
+            let (lying, _) = knockdown(4.0, 0.6, &start);
+            let b = world_bones(&Spot::lane(0, 0.0), &lying, 0.0, 1.0);
+            for i in 0..2 {
+                let elbow = world(&b[B_FORE[i]], [0.0; 3]);
+                let hand = world(&b[B_FORE[i]], [0.0, -0.27, 0.0]);
+                assert!(elbow[1] < 0.4 && hand[1] < 0.4, "arm {i} up: elbow {elbow:?} hand {hand:?}");
+            }
+        }
     }
 
     #[test]
