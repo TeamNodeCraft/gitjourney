@@ -326,6 +326,8 @@ function frame(now) {
     const slider = el('gf-scrub');
     slider.max = String(Math.max(0, count - 1));
     if (document.activeElement !== slider) slider.value = String(i);
+    // (the gauge's gold fill, up to where the fight is)
+    slider.style.setProperty('--p', `${count > 1 ? (+slider.value / (count - 1)) * 100 : 0}%`);
     if (Number.isFinite(ts)) el('gf-date').textContent = fmtDay(ts);
     el('gf-round').textContent = `ROUND ${h[18 + 8] ?? round}`;
     if (shownCaption !== i) { shownCaption = i; el('gf-caption').textContent = caption(h); }

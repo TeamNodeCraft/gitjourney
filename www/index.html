@@ -513,13 +513,16 @@
     #gf-controls[hidden] { display: none; }
     .gf-spacer { flex: 1 1 0; }
     #gf-controls:not([hidden]) + .gf-spacer { display: none; }
-    #fight-panel #gf-dock select, #fight-panel .gf-btn { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; height: 28px; padding: 0 10px; border-radius: 6px; cursor: pointer;
-      color: #f2f3f6; background: rgb(20 22 30 / .6); border: 1px solid rgb(255 255 255 / .2); backdrop-filter: blur(4px); }
-    #fight-panel .gf-btn:hover, #fight-panel #gf-dock select:hover { border-color: rgb(255 255 255 / .45); }
+    /* (the arcade look: square corners, white frames with a hard shadow, italic capitals, like the health bars) */
+    #fight-panel #gf-dock select, #fight-panel .gf-btn { font: 800 italic 12px ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .04em;
+      height: 28px; padding: 0 10px; border-radius: 2px; cursor: pointer; color: #fff; text-shadow: 0 1px 0 #000;
+      background: linear-gradient(#2a2f45, #141724); border: 2px solid #f4f4f4; box-shadow: 0 2px 0 #000; }
+    #fight-panel .gf-btn:hover, #fight-panel #gf-dock select:hover { background: linear-gradient(#3a4266, #1c2035); color: #ffd23f; }
+    #fight-panel .gf-btn:active { transform: translateY(1px); box-shadow: 0 1px 0 #000; }
     #fight-panel #gf-play { width: 36px; padding: 0; }
     #fight-panel #gf-fs { width: 32px; padding: 0; display: grid; place-items: center; }
     #fight-panel #gf-room { max-width: 260px; }
-    #fight-panel .gf-tog[aria-pressed="true"] { border-color: #5ee0ff; color: #5ee0ff; }
+    #fight-panel .gf-tog[aria-pressed="true"] { color: #5ee0ff; }
     #fight-panel .gf-tog[aria-pressed="false"] { opacity: .6; text-decoration: line-through; }
     #gf-stage.idle { cursor: none; }
     #gf-stage.idle #gf-dock { opacity: 0; pointer-events: none; }
@@ -596,7 +599,18 @@
       background: radial-gradient(ellipse at 50% 55%, transparent 55%, rgb(0 0 0 / .5)); }
     .gf-hud, #gf-announce, #gf-dmg, #gf-wait, #gf-caption { z-index: 2; }
     #gf-stage.idle #gf-caption { bottom: 10px; }
-    #gf-scrub { flex: 1; min-width: 120px; accent-color: var(--accent); }
+    /* the time bar: a gauge like the health bars, gold up to where the fight is, a diamond marker */
+    #gf-scrub { flex: 1; min-width: 120px; height: 28px; margin: 0; background: transparent; cursor: pointer; -webkit-appearance: none; appearance: none; --p: 0%; }
+    #gf-scrub:focus { outline: none; }
+    #gf-scrub::-webkit-slider-runnable-track { height: 14px; border: 2px solid #f4f4f4; box-shadow: 0 2px 0 #000; border-radius: 0;
+      background: linear-gradient(#fff36b, #f0c419 55%, #d99a0b) 0 0 / var(--p) 100% no-repeat, repeating-linear-gradient(90deg, transparent 0 9px, rgb(255 255 255 / .07) 9px 10px), #1a1022; }
+    #gf-scrub::-moz-range-track { height: 14px; border: 2px solid #f4f4f4; box-shadow: 0 2px 0 #000; border-radius: 0; background: repeating-linear-gradient(90deg, transparent 0 9px, rgb(255 255 255 / .07) 9px 10px), #1a1022; }
+    #gf-scrub::-moz-range-progress { height: 14px; background: linear-gradient(#fff36b, #f0c419 55%, #d99a0b); }
+    #gf-scrub::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 16px; height: 16px; margin-top: -3px; transform: rotate(45deg);
+      background: linear-gradient(135deg, #fff, #ffd23f); border: 2px solid #b3260f; box-shadow: 0 0 0 2px #000, 0 0 10px rgb(255 210 63 / .8); border-radius: 0; }
+    #gf-scrub::-moz-range-thumb { width: 14px; height: 14px; transform: rotate(45deg); background: linear-gradient(135deg, #fff, #ffd23f);
+      border: 2px solid #b3260f; box-shadow: 0 0 0 2px #000, 0 0 10px rgb(255 210 63 / .8); border-radius: 0; }
+    #gf-scrub:hover::-webkit-slider-thumb, #gf-scrub:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 2px #000, 0 0 16px #ffd23f; }
     @container (max-width: 520px) { .gf-top { font-size: 11px; } .gf-meta span:not(.gf-score) { display: none; } .gf-hud { gap: 6px; left: 8px; right: 8px; } }
   </style>
 </head>
