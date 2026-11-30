@@ -1818,7 +1818,7 @@ pub struct Hud<'a> {
 
 impl Game {
     pub fn new() -> Game {
-        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 2.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0)], last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: LOOKS, scene: Scene::default() }
+        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0)], last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: LOOKS, scene: Scene::default() }
     }
 
     pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
