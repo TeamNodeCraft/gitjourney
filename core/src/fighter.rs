@@ -1952,6 +1952,11 @@ impl Game {
         let mut ghosts: Option<(usize, f32, f32, f32)> = None;
         let mut heal_fx: Option<(usize, f32)> = None;
         let mut proj_kind = 0;
+        // (a force push: the orb (where, how big, whose, how formed), the blast (where, seconds since,
+        // whose), and the camera's punch in)
+        let mut orb: Option<(f32, f32, f32, usize, f32)> = None;
+        let mut blast: Option<(f32, f32, usize)> = None;
+        let mut punch = 0f32;
         if let Some(m) = &mv {
             if let Some(imp) = m.kind.impact() {
                 let (w, o) = (m.w, 1 - m.w);
@@ -1959,7 +1964,9 @@ impl Game {
                 let d = m.kind.dur() as f32;
                 let imp = imp as f32;
                 // (a hit stops time for a moment, as in the arcades)
-                let s = s - (s - imp * d).clamp(0.0, 0.09) * 0.8;
+                // (a force push holds the moment longer)
+                let hold = if m.kind == Kind::ForcePush { 0.28 } else { 0.09 };
+                let s = s - (s - imp * d).clamp(0.0, hold) * 0.8;
                 let t = (s / d).min(1.0);
                 let reach = match m.kind {
                     Kind::Kick => 1.35,
@@ -2002,7 +2009,23 @@ impl Game {
                         ghosts = Some((w, -face * GAP, x[w], dash));
                     }
                 }
-                if ranged {
+                if m.kind == Kind::ForcePush {
+                    // the orb forms between the palms, then flies; it bursts on them
+                    let hands = [x[w] + face * 0.62, 1.4 + pose[w][Y]];
+                    let launch = imp * 0.5;
+                    if t < launch {
+                        let g = ease(t / launch);
+                        orb = Some((hands[0], hands[1], 0.12 + 0.48 * g, w, g));
+                    } else if t < imp {
+                        let p = ease((t - launch) / (imp - launch));
+                        let to = x[o] - face * 0.25;
+                        orb = Some((hands[0] + (to - hands[0]) * p, hands[1] - 0.15 * p, 0.6, w, 1.0));
+                    }
+                    if t >= imp {
+                        blast = Some((x[o] - face * 0.25, (t - imp) * d, w));
+                    }
+                }
+                if ranged && m.kind != Kind::ForcePush {
                     let p = (t - imp * 0.4) / (imp * 0.6);
                     if p > 0.0 && p < 1.0 {
                         let k = match m.kind {
@@ -2027,6 +2050,13 @@ impl Game {
                     shake = (1.0 - after * 4.0).max(0.0) * if m.block { 0.02 } else { 0.05 + m.dmg as f32 / 350.0 };
                     light = if m.block { 0.0 } else { (1.0 - after * 6.0).max(0.0) * (0.3 + m.dmg as f32 / 60.0) };
                     cheer = (1.0 - after).max(0.0) * if m.block { 0.3 } else { 1.0 };
+                    if m.kind == Kind::ForcePush {
+                        // (the screen shakes hard, the light whites out, the camera punches in)
+                        let sa = after * d;
+                        shake = (1.0 - sa / 0.9).max(0.0).powi(2) * 0.3;
+                        light = (1.0 - sa / 0.5).max(0.0) * 1.6;
+                        punch = (1.0 - sa / 0.6).max(0.0);
+                    }
                     let sa = after * d;
                     if sa < 0.4 {
                         let y = match m.kind {
@@ -2096,8 +2126,8 @@ impl Game {
         // the camera: low, following the fighters, shaking on hits
         let mid = (x[0] + x[1]) / 2.0;
         let span = (x[1] - x[0]).abs();
-        let want = (4.6 + span * 1.05).max(5.8);
-        self.dist += (want - self.dist) * 0.08;
+        let want = (4.6 + span * 1.05).max(5.8) - punch * 1.6;
+        self.dist += (want - self.dist) * if punch > 0.0 { 0.35 } else { 0.08 };
         let sway = (time * 0.23).sin() * 0.06;
         let at_ = [mid * 0.8 + (time * 90.0).sin() * shake, 1.12 + (time * 77.0).cos() * shake, 0.0];
         let yaw = self.yaw + sway;
@@ -2159,15 +2189,93 @@ impl Game {
             }
             sc_.glow([x[w], 1.1, 0.0], 2.0, [0.3, 1.0, 0.45], 0.2 * bump(t, 0.0, 0.3, 1.0));
         }
-        if let (Some((px, _py, w, p)), 2) = (proj, proj_kind) {
-            // a force push: a wall of force rolling across the ring
+        if let Some((ox, oy, size, w, formed)) = orb {
+            // the force push's orb: a white-hot core in a shell of the player's colour, sparks
+            // circling on two tilted rings, lightning crackling off it; while it forms, sparks
+            // drawn in from around; in flight, a trail
             let c = LOOKS[w].accent;
-            for i in 0..10 {
-                let y = 0.15 + i as f32 * 0.22;
-                sc_.glow([px, y, 0.0], 0.9 + p * 0.6, c, 0.35);
-                sc_.glow([px, y, 0.0], 0.35, [1.0, 1.0, 1.0], 0.5);
+            let core = [c[0] * 0.4 + 1.2, c[1] * 0.4 + 1.2, c[2] * 0.4 + 1.2];
+            sc_.put(OPAQUE, SPHERE, sc(&at(ox, oy, 0.0), size * 0.5, size * 0.5, size * 0.5), [core[0], core[1], core[2], 1.0], [0.0, UNLIT, 0.0, 0.0]);
+            sc_.put(BLEND, SPHERE, sc(&rx(&ry(&at(ox, oy, 0.0), time * 3.0), time * 2.0), size * 0.85, size * 0.85, size * 0.85), [c[0], c[1], c[2], 0.35], [1.5, LIT, 2.0, 0.0]);
+            sc_.glow([ox, oy, 0.1], size * 2.4, c, 0.42);
+            sc_.glow([ox, oy, 0.1], size * 4.5, c, 0.12);
+            sc_.glow([ox, oy, 0.15], size * 1.1, [1.0, 1.0, 1.0], 0.45);
+            for ring in 0..2 {
+                let tilt = if ring == 0 { 0.5f32 } else { -0.7 };
+                for i in 0..10 {
+                    let a = i as f32 / 10.0 * PI * 2.0 + time * if ring == 0 { 9.0 } else { -11.0 };
+                    let r = size * 0.8;
+                    let (ca, sa) = (a.cos() * r, a.sin() * r);
+                    sc_.glow([ox + ca, oy + sa * tilt.cos(), sa * tilt.sin()], 0.07 + size * 0.06, [1.0, 1.0, 1.0], 0.9);
+                }
             }
-            proj = None;
+            // (lightning: jagged chains out from the core, new every few frames)
+            let flick = (time * 18.0) as u32;
+            for arc in 0..4u32 {
+                let a0 = hash(flick * 7 + arc) * PI * 2.0;
+                let mut p = [ox, oy, 0.0];
+                for seg in 1..6 {
+                    let f = seg as f32 / 5.0;
+                    let jitter = (hash(flick * 31 + arc * 7 + seg) - 0.5) * 0.5;
+                    let a = a0 + jitter;
+                    let r = size * (0.5 + f * 0.9);
+                    let q = [ox + a.cos() * r, oy + a.sin() * r, (hash(flick + arc * 13 + seg) - 0.5) * 0.4];
+                    for k in 0..3 {
+                        let g = k as f32 / 3.0;
+                        sc_.glow([p[0] + (q[0] - p[0]) * g, p[1] + (q[1] - p[1]) * g, p[2] + (q[2] - p[2]) * g], 0.05, [0.85, 0.9, 1.0], 0.9 * (1.0 - f * 0.6));
+                    }
+                    p = q;
+                }
+            }
+            if formed < 1.0 {
+                for i in 0..16 {
+                    let ph = (time * 2.2 + i as f32 / 16.0).fract();
+                    let a = i as f32 * 2.399;
+                    let r = (1.0 - ph) * 1.6;
+                    sc_.glow([ox + a.cos() * r, oy + a.sin() * r * 0.7, a.sin() * r * 0.4], 0.08, c, 0.8 * ph);
+                }
+            } else {
+                let back = if w == 0 { -1.0 } else { 1.0 };
+                for i in 1..8 {
+                    sc_.glow([ox + back * i as f32 * 0.18, oy, 0.0], size * (1.0 - i as f32 * 0.11), c, 0.35 - i as f32 * 0.04);
+                }
+            }
+        }
+        if let Some((bx, a, w)) = blast {
+            // the blast: a white flash, shockwave rings racing out over the floor, a pillar of
+            // light, debris and sparks thrown out and falling
+            let c = LOOKS[w].accent;
+            let fade = (1.0 - a / 1.1).max(0.0);
+            sc_.glow([bx, 1.3, 0.3], 1.5 + a * 9.0, [1.0, 1.0, 1.0], (1.0 - a / 0.22).max(0.0) * 0.75);
+            sc_.glow([bx, 1.3, 0.3], 1.0 + a * 5.0, c, fade * 0.4);
+            for (k, speed) in [(0, 7.0f32), (1, 4.5)] {
+                let r = a * speed;
+                let n = 44;
+                for i in 0..n {
+                    let t = i as f32 / n as f32 * PI * 2.0;
+                    sc_.glow([bx + t.cos() * r, 0.08, t.sin() * r * 0.8], 0.2 + a * 0.18, if k == 0 { [1.0, 1.0, 1.0] } else { c }, fade * if k == 0 { 0.4 } else { 0.45 });
+                }
+            }
+            let disc = sc(&rx(&at(bx, 0.03, 0.0), -PI / 2.0), 1.0 + a * 10.0, 0.8 + a * 8.0, 1.0);
+            sc_.put(ADD, QUAD, disc, [c[0], c[1], c[2], fade * 0.2], [0.0, DISC, 0.0, 0.0]);
+            for i in 0..12 {
+                let y = i as f32 * 0.45;
+                sc_.glow([bx, y, 0.0], 0.9 * fade + 0.2, c, fade * 0.25 * (1.0 - i as f32 / 12.0));
+            }
+            for i in 0..18u32 {
+                let ang = hash(i + 500) * PI * 2.0;
+                let v = 2.5 + hash(i + 501) * 4.0;
+                let up = 2.0 + hash(i + 502) * 5.0;
+                let px = bx + ang.cos() * v * a;
+                let pz = ang.sin() * v * a * 0.7;
+                let py = (0.4 + up * a - 4.9 * a * a).max(0.04);
+                let m = rz(&rx(&at(px, py, pz), a * 9.0 * hash(i + 503)), a * 7.0);
+                let size = 0.05 + hash(i + 504) * 0.09;
+                sc_.lit(CUBE, sc(&m, size, size * 0.7, size), [0.3, 0.29, 0.3], 0.0, 0.4);
+                if a < 0.5 {
+                    sc_.glow([px, py, pz], 0.1, [1.0, 0.8, 0.4], (1.0 - a * 2.0) * 0.9);
+                }
+            }
         }
         if let (Some((px, py, _w, _p)), 1) = (proj, proj_kind) {
             // a revert: a rewinding ring
@@ -2975,6 +3083,39 @@ mod tests {
         assert!(find_fights(&h).is_empty());
         let end = fight.moves.last().unwrap();
         assert!(end.by_health && end.winner == 0);
+    }
+
+    #[test]
+    fn a_force_push_forms_an_orb_and_bursts() {
+        let files: Vec<String> = (0..25).map(|i| format!("f{i}.rs")).collect();
+        let adds: Vec<(&str, u8)> = files.iter().map(|p| (p.as_str(), 0)).collect();
+        let edits: Vec<(&str, u8)> = files.iter().map(|p| (p.as_str(), 1)).collect();
+        let mut g = Game::new();
+        g.add_commit(0.0, "ann", &adds);
+        g.add_commit(9e5, "bob", &edits);
+        assert!(g.start("ann", "bob"));
+        let i = g.fight().unwrap().moves.iter().position(|m| m.kind == Kind::ForcePush).unwrap();
+        let glows = |g: &Game| g.scene.ranges[ADD][QUAD].1;
+        let at = |g: &mut Game, sec: f64| {
+            g.seek(i);
+            g.playing = true;
+            g.advance(sec / g.speed);
+            g.playing = false;
+            g.build(1.5);
+        };
+        // (the orb's white-hot core, while it forms and flies; gone when it bursts)
+        let core = |g: &Game| g.scene.parts.iter().filter(|p| p.p[1] == UNLIT && p.color[0] > 1.0).count();
+        g.seek(i - 1);
+        g.build(1.5);
+        let quiet = glows(&g);
+        for sec in [0.1, 0.3, 0.6, 0.85] {
+            at(&mut g, sec);
+            assert_eq!(core(&g), 1, "at {sec}s");
+        }
+        at(&mut g, 0.95);
+        assert_eq!(core(&g), 0);
+        // (the blast: rings, a pillar, sparks: many more glows than before it)
+        assert!(glows(&g) > quiet + 30);
     }
 
     #[test]

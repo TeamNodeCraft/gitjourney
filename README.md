@@ -74,7 +74,9 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   older than the one before it in history's order (a day, in a patch; an hour, against its
   parent locally) was placed there later, rebased or cherry-picked: it dashes in out of the past,
   unblockable), **git push --force** (20+ of the other's files at once, 10+ deleted, or "force push"
-  in the message: a shockwave across the ring), **git revert** (reverting the other's commit, by
+  in the message: an energy orb forms between the palms, crackling, and flies; it bursts with
+  a white flash, time held, the camera punching in and shaking, shockwave rings across the
+  floor, a pillar of light, debris and sparks), **git revert** (reverting the other's commit, by
   its subject; reverting your own is an **undo** that heals), **hotfix** (hotfix, urgent, critical,
   security: heals), **oops** ("fix typo", "oops", "fixup!", "forgot…": a stumble that costs a
   little), and **combos** (attacks with no reply between, within 30 minutes: each hit harder). Points come from commits and hits; a K.O. wins
