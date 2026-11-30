@@ -4,5 +4,6 @@
 
 pub mod activity;
 pub mod fighter;
+pub mod history;
 pub mod journeyview;
 pub mod timeline;

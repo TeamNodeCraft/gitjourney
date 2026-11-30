@@ -5,7 +5,7 @@
 // wasm the history playback loads. This file feeds it the history the playback has downloaded,
 // and draws the HUD over the picture: the bars, names, scores, announcer and captions.
 
-import { fightHistory, ensureHistory, historyCost, loadViz } from './playback.js';
+import { fightHistory, ensureHistory, historyCost, loadViz } from './history.js';
 import { CALLS } from './fighter-calls.js';
 import { audioStart, audioPause, audioFrame, audioReset, setRoom as audioRoom, setSound, setMusic, soundEnabled, musicEnabled } from './fighter-audio.js';
 

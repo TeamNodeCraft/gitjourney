@@ -166,7 +166,7 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   history gives the same fight, so the scrubber jumps anywhere), the fight's playback and each
   frame's scene (the fighters' poses, the rooms, the effects), and `viz/src/arena.rs` draws it
   with wgpu: lit, patterned and tone-mapped, a polished floor showing the fighters'
-  reflections, 4× multisampled. `www/fighter.js` feeds it the playback's history and draws the
+  reflections, 4× multisampled. `www/fighter.js` feeds it the shared history (www/history.js) and draws the
   HUD. Sound (`www/fighter-audio.js`, the Web Audio API, all synthesised, no files): fight sounds
   timed to the blows (whooshes, punches, kicks, blasts, blocks, a clang when a robot is hit, the
   K.O., the bell, a fanfare) and an announcer through the browser's speech, calling it in git's language (each round a `git checkout -b round-N`, then "Merge conflict!"; a wipe-out, or "Working tree clean" when the winner lost nothing; `git push --force`, `git rebase`, `git revert`, `git revert HEAD`, a squash, a hotfix, a `fixup!`, overwrites in a row; "Merged into main" for the winner), the banner showing the same words (one table, `www/fighter-calls.js`); each room's own
@@ -206,7 +206,16 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   api.github.com, and kept in the tab (or the device, if they tick Remember). Never put a token
   in the site itself: it is public. The page's Content-Security-Policy allows connections only to
   api.github.com.
-- **The playback's history.** A browser can't clone from github.com (its git endpoint sends no
+- **The history** (the playback's and gitFighter's: downloaded once for both, and kept). The
+  loader is Rust, `core/src/history.rs`: all of what follows, with no I/O of its own. Its I/O (GitHub
+  through the tracker's counted requests, the device's copy, the clock) is `www/history.js`, which
+  runs it in the page through `viz/src/history.rs`; so the loader, its splits and its brakes are
+  tested natively against a simulated GitHub (merges, side branches each before the other, answers
+  cut at the size, refusals, no answers, saved stretches that loop), without a request. The
+  playback and gitFighter each listen to it, so either can start it and the other takes what's
+  there; gitFighter doesn't need the playback's renderer.
+
+  A browser can't clone from github.com (its git endpoint sends no
   CORS header, and codeload's archives allow only GitHub's own origin), but the API's compare
   can answer as `git format-patch`: every commit in the range with the files it touched. So:
   First it maps the history from the newest commit back: each boundary is the commit 300 down
@@ -222,8 +231,11 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   always at once. Patches are read as they stream in: each commit goes to the picture as soon as
   it is whole, oldest first, so a 70 MB chunk shows within seconds, not after a minute. A patch
   past 8 MB (binary files come in full: fonts, images) is cut and asked for again from its last
-  whole commit (exact: a patch gives parents first), and a single commit bigger than that comes
-  as GitHub's answer for that one commit, which lists binary files without them. makepad/makepad
+  whole commit, while that brings commits the stretch hasn't had (from a commit on a side branch,
+  the other branches come again, and GitHub can put two side branches each before the other, so
+  the stretch is split exactly instead), and a single commit bigger than that comes as GitHub's
+  answer for that one commit, which lists binary files without them. A stretch reached two ways at
+  once (a merge's) is asked for once: the second way waits for the first's answer to be saved. makepad/makepad
   on real GitHub: the map in 5 s, 496 commits on screen at 8 s (was the first one at 51 s). What came is kept on the
   device (IndexedDB): the map, and each range's commits (or how it split); a range ends at
   commits, so what it holds never changes, and a later visit asks for the newest page (1
@@ -235,8 +247,10 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   their own, as in git log.
 
   Brakes: each load has a budget of requests (about twice what its size should need), a part
-  GitHub still can't make is skipped with a note rather than asked for again, and splitting has
-  limits. Requests for every commit (checked against each repository's own git history, GitHub
+  GitHub still can't make is skipped with a note rather than asked for again, splitting has
+  limits, a few requests without an answer stop the load (the network), and a saved stretch that
+  leads back into itself is passed over, not followed. A load stopped by the hour's requests
+  carries on where it was on the next play. Requests for every commit (checked against each repository's own git history, GitHub
   simulated): makepad/relax (5,188 commits, one chunk GitHub can't make) 112;
   bevyengine/bevy (12,625) 89; tangency-labs/solidcraft (16,441, two roots and thousands of
   merges) 254. The download is the patches' code as well: ~4.7 MB per 300 of relax's commits.
@@ -248,8 +262,8 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
 ```
 core/     the processing, the playback simulation and gitFighter: plain Rust, no dependencies
 web/      the tracker's wasm: extern "C" exports over core (no wasm-bindgen)
-viz/      the playback's and gitFighter's renderers: wgpu + wasm-bindgen over core
-www/      the site: index.html, tracker.js, playback.js, fighter.js, brand/ (the wordmark, light and dark)
+viz/      the playback's and gitFighter's renderers, and the history loader's bridge: wgpu + wasm-bindgen over core
+www/      the site: index.html, tracker.js, history.js, playback.js, fighter.js, brand/ (the wordmark, light and dark)
 brand-source/   the traced wordmark; scripts/wordmark.py cleans its Journey into www/brand/ and
                 sets git in Baloo 2 ExtraBold (OFL; pass the font with --font)
 scripts/icon.py   cuts the cursive J out of the wordmark: the icon (www/brand/icon*.svg, icon-180.png)

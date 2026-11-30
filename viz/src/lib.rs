@@ -10,6 +10,7 @@
 use wasm_bindgen::prelude::*;
 
 mod arena;
+mod history;
 use gitjourney_core::journeyview::{Action, Instance, Sim};
 
 const SHADER: &str = r#"

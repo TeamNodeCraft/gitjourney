@@ -1,18 +1,13 @@
 // History playback: a Gource-style animation of which files each commit touched, simulated in
 // Rust (core/src/journeyview.rs) and drawn with wgpu (viz/), both loaded only when someone opens it.
 //
-// It covers the repository's whole history (its default branch), all loaded lazily:
-// - The commit list: GitHub's first answer says how many pages of 100 there are, and the oldest
-//   page comes next, so 2 requests give the whole time range. Further pages are listed (pinned to
-//   the head commit, so the pages stay put) only as the loading below needs them.
-// - Each commit's files (1 request per commit): always as one run from the oldest commit (the
-//   picture at any moment is everything before it), and only
-//   - while playing: just ahead of the playhead (a few seconds of playback, at most MAX_AHEAD);
-//   - when the playhead is moved past what has loaded: up to there, then it jumps there;
-//   - while paused: never.
-// A commit's files never change, so each one fetched is kept on this device (IndexedDB) and never
-// asked for again, here or on a later visit. The density bars come from the tracker's weekly
-// stats, so the whole range shows without listing it.
+// It covers the repository's whole history (its default branch), from www/history.js: downloaded
+// once (a request per 300 commits or so) and kept on this device, shared with gitFighter. The
+// picture starts as soon as the oldest commits are in, and plays on as the rest arrive, in order.
+// The density bars come from the tracker's weekly stats, so the whole range shows without
+// listing it.
+
+import { initHistory, loadViz, cacheGet, commitFiles, estimate, setHistoryRepo, setHistoryLocal, startHistory, onHistory, appendHistory } from './history.js';
 
 const $ = (s) => document.querySelector(s);
 /** real seconds of playback to have loaded ahead of the playhead: at least MIN_AHEAD commits,
@@ -68,6 +63,7 @@ let recovering = false;
 
 export function initPlayback(d) {
   deps = d;
+  initHistory(d);
   $('#play-load').addEventListener('click', () => load());
   $('#play-toggle').addEventListener('click', togglePlay);
   $('#play-live').addEventListener('click', () => { if (live) liveOptOut = true; setLive(!live); });
@@ -95,14 +91,12 @@ export function initPlayback(d) {
 function clearHistory() {
   gen++;
   Object.assign(listing, { head: null, nextPage: 0, total: 0, busy: false });
-  chunks = [];
+  unhear?.();
+  unhear = null;
   fromCache = 0;
-  cachedSeen = new Set();
-  unansweredCount = 0;
   mapped = false;
-  feedAt = -1;
-  loadingChunks = 0;
-  budget = Infinity; spent = skipped = slow = 0; overBudget = null;
+  spent = skipped = slow = 0;
+  seen.clear();
   planIndex.clear();
   range = null;
   plan = [];
@@ -131,6 +125,7 @@ export function resetPlayback(newRepo) {
   hideLoader(false);
   repo = newRepo;
   local = null;
+  setHistoryRepo(newRepo);
   $('#play-stage').hidden = true;
   $('#play-controls').hidden = true;
   $('#play-scrub-wrap').hidden = true;
@@ -144,12 +139,11 @@ export function resetPlayback(newRepo) {
 export function playLocal(name, commits) {
   resetPlayback(`${name} (local)`);
   local = commits;
+  setHistoryLocal(`${name} (local)`, commits);
   $('#play-cost').textContent = `${deps.fmt.format(commits.length)} commits, read from this computer: no requests to GitHub.`;
   load();
 }
 
-/** GitHub requests a whole history should take: a map step and a patch per 300 commits, and a few. */
-const estimate = (commits) => Math.ceil(commits / 300) * 2 + 3;
 
 async function showCost() {
   const rate = deps.getRate();
@@ -170,18 +164,6 @@ async function showCost() {
 /** Status of the tracker changed (a token was added or removed, or a request was made). */
 export function playbackTokenChanged() {
   if (deps) showCost();
-}
-
-let vizReady = null;
-/** The renderers' wasm (the playback's and gitFighter's), fetched and started once: two inits at
- *  the same moment would each start their own instance and break the other's callbacks. */
-export function loadViz() {
-  vizReady ??= (async () => {
-    const m = await import('./viz/gitjourney_viz.js');
-    await m.default();
-    return m;
-  })().catch((e) => { vizReady = null; throw e; });
-  return vizReady;
 }
 
 async function ensurePlayer() {
@@ -225,82 +207,6 @@ function resize() {
   player.resize(w, h, dpr);
 }
 
-// ------------------------------------------------------------ the device cache (IndexedDB)
-
-const memo = new Map();
-let dbOpen = null;
-function db() {
-  if (!dbOpen) {
-    dbOpen = new Promise((resolve) => {
-      try {
-        const r = indexedDB.open('gitjourney-playback', 1);
-        r.onupgradeneeded = () => r.result.createObjectStore('commits');
-        r.onsuccess = () => resolve(r.result);
-        r.onerror = () => resolve(null);
-        r.onblocked = () => resolve(null);
-      } catch {
-        resolve(null);
-      }
-    });
-  }
-  return dbOpen;
-}
-async function cacheGet(key) {
-  if (memo.has(key)) return memo.get(key);
-  const d = await db();
-  if (!d) return undefined;
-  return new Promise((resolve) => {
-    try {
-      const q = d.transaction('commits').objectStore('commits').get(key);
-      q.onsuccess = () => { if (q.result) memo.set(key, q.result); resolve(q.result); };
-      q.onerror = () => resolve(undefined);
-    } catch {
-      resolve(undefined);
-    }
-  });
-}
-async function cachePut(key, value) {
-  memo.set(key, value);
-  const d = await db();
-  if (!d) return;
-  try { d.transaction('commits', 'readwrite').objectStore('commits').put(value, key); } catch {}
-}
-
-function statusOf(file) {
-  switch (file.status) {
-    case 'added': return 0;
-    case 'removed': return 2;
-    default: return 1;
-  }
-}
-
-/** A commit's API answer → what the player needs (renames are a removal and an addition). */
-function strip(c) {
-  const when = Date.parse(c.commit?.author?.date ?? c.commit?.committer?.date ?? '');
-  const author = c.commit?.author?.name ?? c.author?.login ?? 'unknown';
-  const paths = [], actions = [];
-  for (const f of c.files ?? []) {
-    if (f.status === 'renamed' && f.previous_filename) {
-      paths.push(f.previous_filename); actions.push(2);
-      paths.push(f.filename); actions.push(0);
-    } else {
-      paths.push(f.filename); actions.push(statusOf(f));
-    }
-  }
-  return { ts: Number.isNaN(when) ? null : when / 1000, author, paths: paths.join('\n'), actions };
-}
-
-/** A commit's files: from this device if it has them, else one request. */
-async function commitFiles(sha) {
-  const key = `${repo}@${sha}`;
-  const hit = await cacheGet(key);
-  if (hit) { fromCache++; return hit; }
-  const r = await api(`/repos/${repo}/commits/${sha}`, { cache: false });
-  const d = strip(r.data);
-  cachePut(key, d);
-  return d;
-}
-
 // ------------------------------------------------------------ the listing
 
 function entryOf(c) {
@@ -315,223 +221,16 @@ function entryOf(c) {
 }
 
 const seen = new Set();
-/** Adds a page of the listing (newest first, as GitHub gives it) to the end of the plan. */
-function appendPage(items) {
-  const page = items.map(entryOf).filter((c) => !Number.isNaN(c.ts) && !seen.has(c.sha)).sort((a, b) => a.ts - b.ts);
-  let k = plan.length ? plan[plan.length - 1].k : -Infinity;
-  for (const c of page) {
-    seen.add(c.sha);
-    k = Math.max(k, c.ts);
-    c.k = k;
-    planIndex.set(c.sha, plan.length);
-    plan.push(c);
-  }
-}
 
-function lastPageOf(link) {
-  const m = /[?&]page=(\d+)>;\s*rel="last"/.exec(link ?? '');
-  return m ? +m[1] : 1;
-}
+// ------------------------------------------------------------ the history (www/history.js)
 
-// ------------------------------------------------------------ the patch loader
-//
-// The files come from GitHub's compare in `format-patch` form: one request gives ~300 commits,
-// each with the files it touched (the page reads the file headers and skips the code).
-//
-// First the history is mapped, from the newest commit back: each boundary is the commit 300 down
-// the previous boundary's own listing, so it is that boundary's ancestor, and the oldest is the
-// last commit of the last listing. Consecutive boundaries then cut the history into chunks with
-// nothing missed and nothing twice: a chunk is everything the newer boundary has that the older
-// one hasn't (a two-dot range, as the compare of an ancestor gives). Merge-heavy histories, and
-// several roots, are fine that way; date order, which the listing uses, would not be.
-//
-// The whole history downloads at once, CONCURRENT chunks at a time, from as soon as the map finds
-// them (it walks from the newest); once it reaches the oldest, the oldest still waiting go first,
-// so the picture can start. They are fed to the player strictly oldest first. What came is kept
-// on this device: the map, and each range's commits (or how it split); a range ends at commits,
-// so what it holds never changes, and a later visit only asks for what is new. A chunk GitHub can't make in time (422) splits into exact parts (splitParts); a
-// part whose ends share no ancestor (404) loads as a history of its own.
-// Merges have no files of their own, as in git log, and don't join the plan.
-
-const PATCH = 'application/vnd.github.patch';
-const STEP = 3; // listing pages (100 commits) between boundaries
-// Brakes: a load stops at a budget of requests (about twice what its size should need), a part
-// GitHub can't make is skipped rather than asked for again, and splitting has limits.
-const MAX_DEPTH = 16, MAX_SPLITS = 40;
-const PIECES = 6; // a refused part splits into about this many along its main line
-// A patch carries the code, and binary files in full (fonts, images): past this size it is given
-// up and the part split; a part of at most PER_COMMIT_MAX commits still too big comes commit by
-// commit instead (GitHub's answer for one commit lists binary files without their contents).
-const PATCH_MAX = 8e6, PER_COMMIT_MAX = 30;
-const PARTS_AT_ONCE = 4;
 let slow = 0; // parts GitHub refused, being split now (said under the picture)
-let budget = Infinity, spent = 0, skipped = 0, overBudget = null;
-
-/** A request to GitHub for the playback, counted against the load's budget. */
-async function api(path, opts) {
-  for (let attempt = 0; ; attempt++) {
-    if (overBudget) throw overBudget;
-    if (spent >= budget) {
-      overBudget = new Error(`Stopped after ${deps.fmt.format(spent)} requests: more than this history should need, so something is wrong. Nothing more will be asked for this load.`);
-      throw overBudget;
-    }
-    spent++;
-    try {
-      return await deps.gh(path, opts);
-    } catch (e) {
-      // (GitHub failing for a moment (5xx), or the network: asked again twice, after 1 s and 3 s;
-      // not a patch, where a 5xx means it's too much to make, and the part splits)
-      const passing = e.status >= 500 || e instanceof TypeError;
-      if (!passing || opts?.accept === PATCH || attempt >= 2) throw e;
-      await new Promise((r) => setTimeout(r, attempt ? 3000 : 1000));
-    }
-  }
-}
-const CONCURRENT = 4; // chunks downloading at once
-// the chunks, in the order the map finds them (newest first): { older, newer } or { root } (the
-// oldest commit), each 'queued', 'loading' or 'done', with its commits in `sink` until fed
-let chunks = [];
-let mapped = false; // the map is whole (its oldest end found)
-let fromCache = 0; // commits this load took from the device (each once)
-// requests that failed outright this load (split like refusals, up to a few: see loadRange)
-let unansweredCount = 0;
-const UNANSWERED_MAX = 4;
-let cachedSeen = new Set();
-/** Counts commits taken from the device, each once (saved stretches can overlap, a merge's parts
- *  sharing commits). */
-function tookFromCache(commits) {
-  for (const c of commits) if (!cachedSeen.has(c.sha)) { cachedSeen.add(c.sha); fromCache++; }
-}
-let feedAt = -1; // the next chunk to feed, counting down to the newest (0)
-let loadingChunks = 0;
+let spent = 0, skipped = 0, fromCache = 0;
+let mapped = false;
+let unhear = null;
 const planIndex = new Map(); // sha → index in plan
 
-/** A git path as a diff header writes it: bare, or "quoted" with C escapes (octal bytes). */
-function unquote(s) {
-  if (!s.startsWith('"')) return s;
-  const bytes = [];
-  for (let i = 1; i < s.length - 1; i++) {
-    const ch = s[i];
-    if (ch !== '\\') { for (const b of new TextEncoder().encode(ch)) bytes.push(b); continue; }
-    const n = s[++i];
-    if (/[0-7]/.test(n)) { bytes.push(parseInt(s.substr(i, 3), 8)); i += 2; }
-    else bytes.push(({ n: 10, t: 9, r: 13, '"': 34, '\\': 92, a: 7, b: 8, f: 12, v: 11 })[n] ?? n.charCodeAt(0));
-  }
-  return new TextDecoder().decode(new Uint8Array(bytes));
-}
-
-/** The path in `diff --git a/P b/P` (renames and copies name theirs on their own lines). */
-function diffPath(rest) {
-  if (rest.endsWith('"')) {
-    const q = rest.lastIndexOf(' "');
-    return unquote(rest.slice(q + 1)).replace(/^b\//, '');
-  }
-  // (a/P b/P with the same P: the space in the middle splits them, even if P has spaces)
-  const mid = (rest.length - 1) / 2;
-  if (Number.isInteger(mid) && rest[mid] === ' ' && rest.slice(2, mid) === rest.slice(mid + 3)) return rest.slice(mid + 3);
-  const b = rest.lastIndexOf(' b/');
-  return b >= 0 ? rest.slice(b + 3) : rest;
-}
-
-/** An RFC 2047 header word (=?UTF-8?q?…?= or ?b?), as format-patch writes non-ASCII names. */
-function mimeWords(s) {
-  return s.replace(/=\?([^?]+)\?([qQbB])\?([^?]*)\?=\s*/g, (_, cs, enc, txt) => {
-    try {
-      const bytes = /b/i.test(enc)
-        ? Uint8Array.from(atob(txt), (c) => c.charCodeAt(0))
-        : Uint8Array.from(txt.replace(/_/g, ' ').replace(/=([0-9A-Fa-f]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16))), (c) => c.charCodeAt(0));
-      return new TextDecoder(cs).decode(bytes);
-    } catch { return txt; }
-  });
-}
-
-/** format-patch text → [{ sha, ts, author, msg, paths, actions }], in the patch's order. */
-/** format-patch text, read as it streams in: `push(text)` pieces in, each commit handed to `emit`
- *  once it is whole (the next commit's header has begun, or the text has ended: `end()`).
- *  `current` is the sha of the commit being read (whole or not). */
-export class PatchStream {
-  constructor(emit) {
-    this.emit = emit;
-    this.rest = '';
-    this.cur = null; this.head = false; this.field = ''; this.file = null;
-    this.current = null;
-  }
-  endFile() {
-    const { file, cur } = this;
-    if (!file || !cur) return;
-    if (file.from != null && file.to != null) {
-      if (file.copy) { cur.paths.push(file.to); cur.actions.push(0); }
-      else { cur.paths.push(file.from, file.to); cur.actions.push(2, 0); }
-    } else { cur.paths.push(file.path); cur.actions.push(file.act); }
-    this.file = null;
-  }
-  endCommit() {
-    this.endFile();
-    const c = this.cur;
-    if (!c) return;
-    c.msg = mimeWords(c.msg).replace(/^\[PATCH[^\]]*\]\s*/, '').trim();
-    c.author = c.author || 'unknown';
-    this.cur = null;
-    this.emit(c);
-  }
-  line(l) {
-    if (l.startsWith('From ') && /^From [0-9a-f]{40} /.test(l)) {
-      this.endCommit();
-      this.cur = { sha: l.slice(5, 45), ts: NaN, author: '', msg: '', paths: [], actions: [] };
-      this.current = this.cur.sha;
-      this.head = true; this.field = '';
-      return;
-    }
-    const cur = this.cur;
-    if (!cur) return;
-    if (this.head) {
-      if (l === '') { this.head = false; return; }
-      if (l[0] === ' ' || l[0] === '\t') { if (this.field === 'msg') cur.msg += l.replace(/^\s+/, ' '); return; }
-      if (l.startsWith('From: ')) { this.field = 'author'; cur.author = mimeWords(l.slice(6)).replace(/\s*<[^>]*>\s*$/, '').replace(/^"(.*)"$/, '$1'); }
-      else if (l.startsWith('Date: ')) { this.field = 'date'; cur.ts = Date.parse(l.slice(6)) / 1000; }
-      else if (l.startsWith('Subject: ')) { this.field = 'msg'; cur.msg = l.slice(9); }
-      else this.field = '';
-      return;
-    }
-    if (l.startsWith('diff --git ')) { this.endFile(); this.file = { path: diffPath(l.slice(11)), act: 1, from: null, to: null, copy: false }; return; }
-    const file = this.file;
-    if (!file) return;
-    // (the header lines before the hunks; hunk lines all start with ' ', '+', '-', '@' or '\\')
-    if (l.startsWith('new file mode')) file.act = 0;
-    else if (l.startsWith('deleted file mode')) file.act = 2;
-    else if (l.startsWith('rename from ')) file.from = unquote(l.slice(12));
-    else if (l.startsWith('rename to ')) file.to = unquote(l.slice(10));
-    else if (l.startsWith('copy from ')) { file.from = unquote(l.slice(10)); file.copy = true; }
-    else if (l.startsWith('copy to ')) { file.to = unquote(l.slice(8)); file.copy = true; }
-  }
-  push(text) {
-    const lines = (this.rest + text).split('\n');
-    this.rest = lines.pop(); // (a line not yet whole waits for the next piece)
-    for (const l of lines) this.line(l);
-  }
-  end() {
-    if (this.rest) { this.line(this.rest); this.rest = ''; }
-    this.endCommit();
-  }
-}
-
-/** format-patch text → [{ sha, ts, author, msg, paths, actions }], in the patch's order. */
-export function parsePatch(text) {
-  const out = [];
-  const p = new PatchStream((c) => out.push(c));
-  p.push(text);
-  p.end();
-  return out;
-}
-
-/** The oldest commit (or an extra root), by its own request, as a patch gives a commit. */
-async function rootCommit(item) {
-  const d = await commitFiles(item.sha);
-  const e = entryOf(item);
-  return { sha: item.sha, ts: e.ts, author: e.author, msg: e.msg, paths: d.paths ? d.paths.split('\n') : [], actions: d.actions ?? [] };
-}
-
-/** A patch's commits into the plan: those listed already get their files, the rest join it. */
+/** The history's commits into the plan (in order: www/history.js hands them on oldest first). */
 function addPatched(commits) {
   const fresh = [];
   // (a commit a day older than the one before it, in the order the patch gave them (parents
@@ -541,7 +240,7 @@ function addPatched(commits) {
   for (const c of commits) {
     const rebased = c.rebased ?? (lastTs - c.ts > 86400);
     if (!Number.isNaN(c.ts)) lastTs = c.ts;
-    const d = { ts: Number.isNaN(c.ts) ? null : c.ts, author: c.author, paths: c.paths.join('\n'), actions: c.actions, rebased };
+    const d = { ts: Number.isNaN(c.ts) ? null : c.ts, author: c.author, paths: Array.isArray(c.paths) ? c.paths.join('\n') : c.paths, actions: c.actions, rebased };
     const at = planIndex.get(c.sha);
     if (at !== undefined) {
       if (got[at] === undefined || got[at] === PENDING) got[at] = d;
@@ -549,7 +248,6 @@ function addPatched(commits) {
       fresh.push({ c, d });
     }
   }
-  fresh.sort((a, b) => a.c.ts - b.c.ts);
   let k = plan.length ? plan[plan.length - 1].k : -Infinity;
   for (const { c, d } of fresh) {
     seen.add(c.sha);
@@ -560,331 +258,39 @@ function addPatched(commits) {
   }
 }
 
-/** Walks back from the head, a boundary every STEP pages: [head, …, the oldest boundary], and
- *  the oldest commit (the last of the last listing). */
-async function mapHistory(my, onStep = () => {}, head = listing.head, onChunk = null) {
-  const chain = [head];
-  let tail = null;
-  for (;;) {
-    const b = chain[chain.length - 1];
-    const r = await api(`/repos/${repo}/commits?sha=${b}&per_page=100&page=${STEP}`, { cache: false });
-    if (my !== gen) return null;
-    const items = Array.isArray(r.data) ? r.data : [];
-    if (items.length === 100) { chain.push(items[99].sha); onStep(chain.length); onChunk?.(items[99].sha, b); continue; }
-    if (items.length) { tail = items[items.length - 1]; break; }
-    // (fewer than 200 behind it: the last of its last page)
-    for (let p = STEP - 1; p >= 1 && !tail; p--) {
-      const q = await api(`/repos/${repo}/commits?sha=${b}&per_page=100&page=${p}`, { cache: false });
-      if (my !== gen) return null;
-      const it = Array.isArray(q.data) ? q.data : [];
-      if (it.length) tail = it[it.length - 1];
-    }
-    break;
-  }
-  return tail ? { chain, tail } : null;
-}
-
-/** Whether `old` is in `head`'s history (the head only moved on since): 1 request. */
-async function isBehind(old, head) {
-  try {
-    const r = await api(`/repos/${repo}/compare/${old}...${head}?per_page=1`, { cache: false });
-    return r.data?.status === 'ahead' || r.data?.status === 'identical';
-  } catch { return false; }
-}
-
-/** Whether `base` is in `head`'s history (1 small request; no common ancestor: no). */
-async function contains(base, head) {
-  if (base === head) return true;
-  try {
-    const r = await api(`/repos/${repo}/compare/${base}...${head}?per_page=1`, { cache: false });
-    return r.data?.status === 'ahead' || r.data?.status === 'identical';
-  } catch (e) {
-    if (e.status === 404) return false;
-    throw e;
-  }
-}
-
-/** Everything `newer` has that the merge base of the two hasn't: one patch, or in parts. */
-async function loadRange(older, newer, my, depth, sink, path = null) {
-  if (older === newer) return;
-  if (depth > MAX_DEPTH) throw Object.assign(new Error('GitHub could not make a patch for part of this history.'), { skip: true });
-  const key = `range2:${repo.toLowerCase()}:${older}...${newer}`;
-  const saved = await cacheGet(key);
-  if (my !== gen) return;
-  if (saved?.commits) { tookFromCache(saved.commits); sink.out.push(...saved.commits); return; }
-  // (saved in parts: each a stretch of its own. A part that leads back to this very stretch (it,
-  // or one of the stretches this one is a part of) was saved by a version that could write one,
-  // and following it would loop for ever, freezing the page: such an entry is passed over and
-  // this stretch asked for again. A stretch reached twice by different ways (a merge's parts can
-  // share one) is no loop; an empty part is fine too: it's nothing to load)
-  const within = new Set(path ?? []).add(key);
-  const keyOf = (a, b) => `range2:${repo.toLowerCase()}:${a}...${b}`;
-  const loops = saved?.parts?.some(([a, b]) => within.has(keyOf(a, b)));
-  if (saved?.parts && !loops) return loadParts(saved, my, depth, sink, within);
-  if (saved?.list) return loadList(older, newer, my, sink, key);
-  // the patch, read as it streams in: each commit into the sink (and on to the picture) as soon
-  // as it is whole
-  const got = [];
-  const ps = new PatchStream((c) => { got.push(c); sink.out.push(c); feedSoon(); });
-  try {
-    await api(`/repos/${repo}/compare/${older}...${newer}`, { cache: false, accept: PATCH, text: true, maxBytes: PATCH_MAX, onText: (t) => ps.push(t) });
-    ps.end();
-  } catch (e) {
-    if (my !== gen) return;
-    if (e.status === 413) {
-      // Past the size (binary files come in full): what came is kept, and the rest is asked for
-      // from the last whole commit on: exact, since a patch gives parents before children. A
-      // commit bigger than it all by itself comes by its own (small) answer instead.
-      let from = got.length ? got[got.length - 1].sha : null;
-      if (!from && ps.current) {
-        const c = ps.cur ?? { sha: ps.current, ts: NaN, author: 'unknown', msg: '' };
-        const d = await commitFiles(ps.current);
-        if (my !== gen) return;
-        const one = { sha: c.sha, ts: Number.isNaN(c.ts) ? d.ts : c.ts, author: c.author || d.author, msg: mimeWords(c.msg).replace(/^\[PATCH[^\]]*\]\s*/, '').trim(), paths: d.paths ? d.paths.split('\n') : [], actions: d.actions ?? [] };
-        got.push(one); sink.out.push(one); feedSoon();
-        from = one.sha;
-      }
-      // (everything up to `newer` came (before the cut, or the one big commit by itself): that's
-      // the whole stretch, kept as it is, not as parts: the second would be empty and the first
-      // this very stretch, a loop for whoever loads it from this device later)
-      if (from === newer) {
-        cachePut(key, { commits: got });
-        return;
-      }
-      if (from) {
-        cachePut(`range2:${repo.toLowerCase()}:${older}...${from}`, { commits: got });
-        cachePut(key, { parts: [[older, from], [from, newer]] });
-        return loadRange(from, newer, my, depth, sink);
-      }
-    }
-    let how = null;
-    // (refused, or GitHub failing on it: in smaller parts)
-    // (a request that fails outright, with no answer to read, is most often GitHub giving up on a
-    // slow patch (a gateway timeout the browser can't show): it's split like a refusal)
-    // A few at most: more failing like that in one load is the network itself, and the load stops
-    // (as when the hour's requests run out) instead of splitting everything into ever more requests
-    const unanswered = e.status == null && /fetch|network|load failed/i.test(e?.message ?? '');
-    if (unanswered && ++unansweredCount > UNANSWERED_MAX) throw Object.assign(new Error('The network failed: GitHub could not be reached.'), { network: true });
-    const refused = e.status === 422 || e.status === 406 || e.status === 413 || e.status >= 500 || unanswered;
-    if (e.status === 404) how = await historyParts(newer, my); // (no common ancestor: its own history)
-    else if (refused) {
-      if (++sink.ctx.splits > MAX_SPLITS) throw Object.assign(new Error('GitHub could not make a patch for part of this history.'), { skip: true });
-      slow++; // (said under the picture until this part is in)
-    } else throw e;
-    try {
-      if (refused) how = await splitParts(older, newer, my);
-      if (my !== gen) return;
-      if (!how) throw Object.assign(e, { skip: true });
-      cachePut(key, how);
-      if (how.list) return await loadList(older, newer, my, sink, key);
-      return await loadParts(how, my, depth + 1, sink);
-    } finally {
-      if (refused && my === gen) slow--;
+/** What the history says: its commits so far (on the end of the plan), and where it stands. */
+function fromHistory(e) {
+  const p = e.progress;
+  if (e.commits.length) addPatched(e.commits);
+  mapped = p.mapped;
+  spent = p.requests; slow = p.slow; skipped = p.skipped; fromCache = p.fromDevice;
+  if (p.done) { listing.nextPage = 0; listing.total = plan.length; }
+  else { listing.nextPage = 1; listing.total = Math.max(p.total, plan.length); }
+  if (p.failed && !failed && !p.done) failed = new Error(p.failed);
+  if (!range) {
+    if (p.mapped && (plan.length || !local) && p.t0 > 0) {
+      range = { t0: p.t0, t1: Math.max(p.t1, p.t0 + 60) };
+      applySpeed();
+      showDate(range.t0);
+      drawScrub();
+      tick();
+    } else if (p.failed || (local && p.mapped)) {
+      stopWith(new Error(p.failed ?? 'This repository has no commits on its current branch.'));
+      return;
+    } else {
+      const f = deps.fmt.format;
+      const about = p.total;
+      showLoading(p.mapping && about
+        ? `Mapping the history… ${f(Math.min(p.mapping * 300, about))} of about ${f(about)} commits\nabout ${f(estimate(about))} requests in all, ${f(spent)} so far · saved in this browser, so it downloads once`
+        : 'Finding the start of the history…');
+      return;
     }
   }
-  if (my !== gen) return;
-  cachePut(key, { commits: got });
-}
-
-/** A range commit by commit: its commits (the compare's own list), each by its own request (kept
- *  on this device), PARTS_AT_ONCE … at a time. */
-async function loadList(older, newer, my, sink, key = null) {
-  const items = [];
-  for (let page = 1; page <= 10; page++) {
-    const r = await api(`/repos/${repo}/compare/${older}...${newer}?per_page=100&page=${page}`, { cache: false });
-    if (my !== gen) return;
-    const cs = r.data?.commits ?? [];
-    items.push(...cs);
-    if (cs.length < 100) break;
-  }
-  const keep = items.filter((c) => (c.parents?.length ?? 1) < 2); // (merges: no files of their own)
-  const out = new Array(keep.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < keep.length && my === gen) {
-      const i = next++, it = keep[i];
-      const d = await commitFiles(it.sha);
-      const e = entryOf(it);
-      out[i] = { sha: it.sha, ts: e.ts, author: e.author, msg: e.msg, paths: d.paths ? d.paths.split('\n') : [], actions: d.actions ?? [] };
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(PARTS_AT_ONCE * 2, keep.length) }, worker));
-  const got = out.filter(Boolean);
-  sink.out.push(...got);
-  // (all of it in: kept as the stretch's commits, so a later load needs no request for it at all,
-  // not even for its list)
-  if (key && my === gen && got.length === keep.length) cachePut(key, { commits: got });
-}
-
-/** A range in parts: any commits of their own first (an extra root), then each part in order. */
-async function loadParts(how, my, depth, sink, path = null) {
-  for (const item of how.adds ?? []) if (my === gen) sink.out.push(await rootCommit(item));
-  // (the parts at once, PARTS_AT_ONCE at a time, each into its own list, then in order: a part
-  // GitHub refuses costs it ~7.5 s, and those waits overlap instead of queueing)
-  // (the first part straight into this sink, so it streams on to the picture; the others wait)
-  const lists = how.parts.map((_, i) => (i === 0 ? sink : { out: [], ctx: sink.ctx }));
-  let next = 0;
-  const worker = async () => {
-    while (next < how.parts.length && my === gen) {
-      const i = next++;
-      await loadRange(how.parts[i][0], how.parts[i][1], my, depth, lists[i], path);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(PARTS_AT_ONCE, how.parts.length) }, worker));
-  for (const l of lists.slice(1)) sink.out.push(...l.out);
-}
-
-/** A whole history of its own (a branch from another root, merged in): mapped like the main one. */
-async function historyParts(head, my) {
-  const map = await mapHistory(my, undefined, head);
-  if (my !== gen || !map) return null;
-  const bounds = [map.tail.sha, ...map.chain.slice().reverse()];
-  const parts = [];
-  for (let i = 0; i + 1 < bounds.length; i++) parts.push([bounds[i], bounds[i + 1]]);
-  return { adds: [map.tail], parts };
-}
-
-/** A part too big for one patch, in exact parts: every part is a range from a commit to one with
- *  it in its history, so no part takes in what came before its start (which, split after split,
- *  would load the old history again and again).
- *  - A branch (older not in newer's history): the same commits from where it forked.
- *  - Along newer's first-parent line, which has `older` in its history for a stretch and then
- *    doesn't: a few probes find how far, and the parts end at points on that stretch.
- *  - Newer a merge whose first parent lacks `older`: older up to the parent that has it, and the
- *    other parents' branches against that one. */
-async function splitParts(older, newer, my) {
-  let r;
-  try { r = await api(`/repos/${repo}/compare/${older}...${newer}?per_page=1`, { cache: false }); } catch (e) { if (e.status === 404) return null; throw e; }
-  if (my !== gen) return null;
-  if (r.data?.status !== 'ahead' && r.data?.status !== 'identical') {
-    const mb = r.data?.merge_base_commit?.sha;
-    return mb && mb !== older ? { parts: [[mb, newer]] } : null;
-  }
-  if ((r.data?.total_commits ?? Infinity) <= PER_COMMIT_MAX) return { list: true };
-  const items = [];
-  // (the line down from `newer`, a page at a time, only as far as it needs: to `older`, or past as
-  // many commits as the stretch has)
-  const total = r.data?.total_commits ?? Infinity;
-  for (let page = 1; page <= STEP; page++) {
-    const q = await api(`/repos/${repo}/commits?sha=${newer}&per_page=100&page=${page}`, { cache: false });
-    if (my !== gen) return null;
-    const it = Array.isArray(q.data) ? q.data : [];
-    items.push(...it);
-    if (it.length < 100 || it.some((c) => c.sha === older) || items.length > total + 1) break;
-  }
-  const byId = new Map(items.map((c) => [c.sha, c]));
-  const line = [];
-  for (let c = byId.get(newer); c; c = byId.get(c.parents?.[0]?.sha)) line.push(c.sha);
-  const parentsOf = (sha) => (byId.get(sha)?.parents ?? []).map((p) => p.sha);
-  // (about PIECES parts, ending at points down the line from `from` to newer)
-  const along = (start, from) => {
-    const at = new Set([from, 0]);
-    for (let i = 1; i < PIECES - 1; i++) at.add(from - Math.round((i * from) / (PIECES - 1)));
-    const seq = [start, ...[...at].sort((a, b) => b - a).map((i) => line[i])];
-    const parts = [];
-    for (let i = 0; i + 1 < seq.length; i++) if (seq[i] !== seq[i + 1]) parts.push([seq[i], seq[i + 1]]);
-    return { parts };
-  };
-  const on = line.indexOf(older);
-  if (on >= 2) return along(older, on);
-  if (on === 1) { const ps = parentsOf(newer).slice(1).map((q) => [line[1], q]); return ps.length ? { parts: ps } : null; }
-  // how far down the line still has `older` in its history
-  let k;
-  if (await contains(older, line[line.length - 1])) k = line.length - 1;
-  else {
-    let lo = 0, hi = line.length - 1;
-    while (hi - lo > 1) {
-      const m = (lo + hi) >> 1;
-      if (await contains(older, line[m])) lo = m; else hi = m;
-      if (my !== gen) return null;
-    }
-    k = lo;
-  }
-  if (my !== gen) return null;
-  if (k >= 2) return along(older, k);
-  if (k === 1) return { parts: [[older, line[1]], [line[1], newer]] };
-  const ps = parentsOf(newer);
-  for (const p of ps) {
-    if (await contains(older, p)) return { parts: [[older, p], ...ps.filter((q) => q !== p).map((q) => [p, q])] };
-    if (my !== gen) return null;
-  }
-  return null;
-}
-
-/** Starts chunks downloading, up to CONCURRENT: the ones the map has found, and once it is whole,
- *  the oldest still waiting first. */
-function fill() {
-  if (failed) return;
-  const my = gen;
-  // (while the map is walked, one chunk at a time: the walk comes first, since the picture can't
-  // start before it reaches the oldest commit; after, CONCURRENT, and the chunk the picture waits
-  // on, or the next, starts at once whatever else is downloading)
-  for (;;) {
-    let i = -1;
-    if (mapped) { for (let j = chunks.length - 1; j >= 0; j--) if (chunks[j].state === 'queued') { i = j; break; } }
-    else i = chunks.findIndex((c) => c.state === 'queued');
-    if (i < 0) return;
-    const urgent = mapped && i >= feedAt - 1;
-    if (loadingChunks >= (mapped ? CONCURRENT : 1) && !urgent) return;
-    const c = chunks[i];
-    c.state = 'loading';
-    c.sink = { out: [], ctx: { splits: 0 } };
-    c.taken = 0;
-    loadingChunks++;
-    (c.root ? rootCommit(c.root).then((x) => { c.sink.out.push(x); }) : loadRange(c.older, c.newer, my, 0, c.sink)).then(
-      () => { if (my === gen) c.state = 'done'; },
-      (e) => {
-        if (my !== gen) return;
-        // (only running out of requests stops the load: the hour's, or this load's budget; any
-        // other failure leaves this part out, with a note, and the rest carries on)
-        const stop = e === overBudget || e?.network || /rate limit|refused|token|limit/i.test(e?.message ?? '');
-        if (e.skip || !stop) {
-          // (a part GitHub can't give: left out, not asked for again)
-          skipped++;
-          console.warn('gitJourney: skipped part of the history:', c.older, c.newer, e);
-          c.sink.out = [];
-          c.state = 'done';
-        } else {
-          c.state = 'queued'; // (asked again on the next play or move)
-          failed ??= e;
-        }
-      },
-    ).finally(() => {
-      if (my !== gen) return;
-      loadingChunks--;
-      feed();
-      fill();
-      showProgress();
-    });
-  }
-}
-
-/** Feeds the player the chunks that are in, strictly oldest first. */
-/** Feeds soon (a few times a second while commits stream in, not per commit). */
-let feedTimer = 0;
-function feedSoon() {
-  if (feedTimer) return;
-  const my = gen;
-  feedTimer = setTimeout(() => { feedTimer = 0; if (my === gen) { feed(); showProgress(); } }, 200);
-}
-
-function feed() {
-  if (!mapped) return;
-  // (the oldest unfinished chunk as far as it has come: its commits arrive in order)
-  while (feedAt >= 0) {
-    const c = chunks[feedAt];
-    const out = c.sink?.out;
-    if (out && (c.taken ?? 0) < out.length) { addPatched(out.slice(c.taken ?? 0)); c.taken = out.length; }
-    if (c.state !== 'done') break;
-    c.sink = null;
-    feedAt--;
-  }
-  listing.nextPage = feedAt + 1;
-  nextAsk = plan.length;
-  listing.total = feedAt < 0 ? plan.length : Math.max(listing.total, plan.length);
-  if (feedAt < 0) budget = Infinity; // (all in: live mode asks as it needs)
+  range.t1 = Math.max(range.t1, p.t1);
   if (skipped) $('#play-msg').textContent = `GitHub could not give ${skipped === 1 ? 'one part' : `${skipped} parts`} of this history; the rest is here.`;
+  nextAsk = plan.length;
   flush();
+  showProgress();
 }
 
 // ------------------------------------------------------------ the loader
@@ -914,7 +320,7 @@ function loadedThrough(ts) {
 /** Carries on downloading (after a stop, on the next play or move). */
 function pump() {
   if (failed) return;
-  fill();
+  startHistory();
 }
 
 /** Feeds the player the commits that have arrived, in order. */
@@ -1000,7 +406,6 @@ function cancelPending() {
 async function load() {
   if (!repo) return;
   clearHistory();
-  seen.clear();
   const my = gen;
   const msg = $('#play-msg');
   msg.textContent = '';
@@ -1021,82 +426,12 @@ async function load() {
   msg.textContent = '';
   player.reset();
   resize();
-  // a local repository: its whole history is here already
-  if (local) {
-    addPatched(local);
-    if (!plan.length) { stopWith(new Error('This repository has no commits on its current branch.')); return; }
-    mapped = true;
-    nextAsk = plan.length;
-    listing.nextPage = 0;
-    listing.total = plan.length;
-    range = { t0: plan[0].ts, t1: Math.max(plan[plan.length - 1].k, plan[0].ts + 60) };
-    applySpeed();
-    showDate(range.t0);
-    drawScrub();
-    tick();
-    flush();
-    return;
-  }
-  showLoading('Finding the start of the history…');
-
-  // the newest page (the head, and about how many commits there are), then the map
-  try {
-    const first = await api(`/repos/${repo}/commits?per_page=100`, { cache: false });
-    if (my !== gen) return;
-    const items = Array.isArray(first.data) ? first.data : [];
-    if (!items.length) { stopWith(new Error('This repository has no commits.')); return; }
-    listing.head = items[0].sha;
-    const lastPage = lastPageOf(first.link);
-    const about = lastPage > 1 ? (lastPage - 1) * 100 + 50 : items.length;
-    // (a map step and a patch per 300 commits, with room for splits: relax, whose one chunk
-    // GitHub can't make, needs 112 of its 175)
-    budget = Math.ceil(about / 300) * 5 + 60 + Math.ceil(about / 4); // (and a quarter, commit by commit)
-    const newest = Math.max(...items.map((c) => entryOf(c).ts).filter((t) => !Number.isNaN(t)));
-    // the map, each chunk downloading as soon as it is known (while the walk goes on)
-    const found = (older, newer) => { if (older !== newer) { chunks.push({ older, newer, state: 'queued' }); fill(); } };
-    // (saved on this device from an earlier visit, and extended by the commits since when the old
-    // head is behind the new one; else walked afresh)
-    const mapKey = `map:${repo.toLowerCase()}`;
-    const saved = await cacheGet(mapKey);
-    if (my !== gen) return;
-    let map = null;
-    if (saved?.chain?.length && saved.tail) {
-      if (saved.chain[0] === listing.head) map = saved;
-      else if (items.some((c) => c.sha === saved.chain[0]) || (await isBehind(saved.chain[0], listing.head))) map = { chain: [listing.head, ...saved.chain], tail: saved.tail };
-      if (my !== gen) return;
-    }
-    if (map) for (let i = 0; i + 1 < map.chain.length; i++) found(map.chain[i + 1], map.chain[i]);
-    else {
-      const f = deps.fmt.format;
-      const say = (n) => showLoading(`Mapping the history… ${f(Math.min(n * STEP * 100, about))} of about ${f(about)} commits\nabout ${f(estimate(about))} requests in all, ${f(spent)} so far · saved in this browser, so it downloads once`);
-      say(1);
-      map = await mapHistory(my, say, listing.head, found);
-    }
-    if (my !== gen) return;
-    if (!map) { stopWith(new Error('This repository has no commits.')); return; }
-    cachePut(mapKey, { chain: map.chain, tail: map.tail });
-    // (the last stretch, from the oldest commit to the oldest boundary, then that commit itself)
-    found(map.tail.sha, map.chain[map.chain.length - 1]);
-    chunks.push({ root: map.tail, state: 'queued' });
-    const t0 = entryOf(map.tail).ts;
-    if (Number.isNaN(t0)) { stopWith(new Error('This repository has no dated commits.')); return; }
-    mapped = true;
-    feedAt = chunks.length - 1;
-    listing.nextPage = chunks.length;
-    listing.total = about;
-    range = { t0, t1: Math.max(newest, t0 + 60) };
-    fill();
-  } catch (e) {
-    if (my === gen) stopWith(e);
-    return;
-  }
-  got = [];
-  applySpeed();
-  showDate(range.t0);
-  drawScrub();
-  tick();
-  // (chunks that came in while the map was walked: in now; the rest arriving)
-  feed();
+  if (!local) showLoading('Finding the start of the history…');
+  // the history (www/history.js): what's in already at once, the rest as it comes
+  // (started first: after a stop, that carries on, and what's heard then isn't the old stop)
+  startHistory();
+  unhear?.();
+  unhear = onHistory((e) => { if (my === gen) fromHistory(e); });
   aim({ min: MIN_AHEAD });
 }
 
@@ -1908,7 +1243,7 @@ async function pollLive() {
       const r = await deps.gh(`/repos/${repo}/commits?since=${encodeURIComponent(since)}&per_page=20`, { cache: false });
       for (const item of (r.data ?? []).map(entryOf).reverse()) {
         if ((knownShas ??= new Set(plan.map((p) => p.sha))).has(item.sha)) continue;
-        const d = await commitFiles(item.sha);
+        const d = await commitFiles(repo, item.sha);
         fresh.push({ sha: item.sha, ts: d.ts ?? item.ts, author: item.author ?? d.author, msg: item.msg, paths: d.paths, actions: d.actions });
       }
     }
@@ -1932,11 +1267,15 @@ function appendLive(commits) {
     knownShas.add(c.sha);
     const ts = Math.max(c.ts, now + added * 0.05);
     k = Math.max(k, ts);
+    seen.add(c.sha);
+    planIndex.set(c.sha, plan.length);
     plan.push({ sha: c.sha, ts, k, author: c.author, msg: c.msg });
     got[plan.length - 1] = { ts, author: c.author, msg: c.msg, paths: c.paths, actions: c.actions };
     added++;
   }
   if (!added) return;
+  // (gitFighter hears of them too)
+  appendHistory(commits);
   nextAsk = plan.length;
   listing.total = plan.length;
   range.t1 = Math.max(range.t1, k);
@@ -2577,35 +1916,4 @@ function drawScrub() {
       c.setAttribute('aria-valuetext', fmtDateTime(now));
     }
   }
-}
-
-// ------------------------------------------------------------ for gitFighter
-
-/** The history as far as it has come in, oldest first: what the renderer has been given (gitFighter
- *  replays it; `paths` '\n'-separated, as the renderers take them). `gen` changes with another repository. */
-export function fightHistory(from = 0) {
-  const out = [];
-  for (let i = from; i < fedLog.length; i++) {
-    const c = fedLog[i];
-    out.push({ sha: c.sha, ts: c.ts, author: c.author, msg: c.msg ?? '', paths: c.paths ?? '', actions: c.actions ?? [], rebased: !!c.rebased });
-  }
-  const done = mapped && feedAt < 0 && fed >= plan.length && plan.length > 0;
-  return { gen, repo, commits: out, upTo: fedLog.length, done, total: Math.max(listing.total, plan.length) };
-}
-
-/** What downloading the whole history would cost, for gitFighter to ask before it does: whether
- *  it's started already or saved on this device (then little is asked), about how many commits and
- *  GitHub requests it is, and how many requests are left this hour (null: not known yet). */
-export async function historyCost() {
-  if (!repo || !deps) return null;
-  const started = !!local || plan.length > 0 || $('#play-load').disabled;
-  const saved = !!(await cacheGet(`map:${repo.toLowerCase()}`));
-  const w = deps.weekly?.();
-  const commits = w ? w.commits.reduce((n, c) => n + c, 0) : 0;
-  return { started, saved, commits, requests: estimate(commits), left: deps.getRate()?.rem ?? null, token: deps.hasToken() };
-}
-
-/** Starts the playback's download if it hasn't started (gitFighter needs the history too). */
-export function ensureHistory() {
-  if (repo && !plan.length && !$('#play-load').disabled) load();
 }
