@@ -528,7 +528,7 @@
     #gf-stage.idle #gf-dock { opacity: 0; pointer-events: none; }
     /* before a fight: the fighters to choose, over the arena */
     /* (between the health bars at the top and the control bar at the bottom; the list scrolls inside) */
-    #gf-pick { position: absolute; left: 0; right: 0; top: 80px; bottom: 58px; z-index: 3; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 4px 12px; box-sizing: border-box; pointer-events: none; }
+    #gf-pick { position: absolute; left: 0; right: 0; top: 80px; bottom: calc(var(--gf-dock, 54px) + 4px); z-index: 3; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 4px 12px; box-sizing: border-box; pointer-events: none; }
     #gf-pick[hidden] { display: none; }
     .gf-card { pointer-events: auto; display: grid; justify-items: center; gap: 12px; padding: 16px 20px 14px; max-width: calc(100% - 24px); border-radius: 10px;
       background: rgb(8 10 18 / .72); border: 1px solid rgb(255 255 255 / .16); backdrop-filter: blur(6px); color: #fff; box-shadow: 0 10px 40px rgb(0 0 0 / .5); }
@@ -594,7 +594,7 @@
     #gf-dmg.heal { color: #5dff8a; text-shadow: 0 2px 0 #0b4a1e, 0 0 6px #000; }
     #gf-dmg { position: absolute; left: 0; top: 0; pointer-events: none; color: #fff; font-weight: 900; font-size: 22px; text-shadow: 0 2px 0 #b3260f, 0 0 6px #000; }
     #gf-wait { position: absolute; left: 0; right: 0; top: 60%; text-align: center; color: #cfd3dc; font-size: 12px; pointer-events: none; }
-    #gf-caption { position: absolute; left: 12px; right: 12px; bottom: 50px; color: #e6e8ee; font-size: 12px; text-align: center; pointer-events: none;
+    #gf-caption { position: absolute; left: 12px; right: 12px; bottom: calc(var(--gf-dock, 44px) + 6px); color: #e6e8ee; font-size: 12px; text-align: center; pointer-events: none;
       background: rgb(0 0 0 / .55); padding: 5px 10px; border-radius: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #gf-caption:empty { display: none; }
     #gf-caption .gf-sha { pointer-events: auto; color: #ffd23f; font-weight: 700; text-decoration: none; border-bottom: 1px dotted rgb(255 210 63 / .6); }
@@ -605,7 +605,7 @@
       background: radial-gradient(ellipse at 50% 55%, transparent 55%, rgb(0 0 0 / .5)); }
     .gf-hud, #gf-announce, #gf-dmg, #gf-wait, #gf-caption, #gf-card, #gf-next { z-index: 2; }
     /* the next fight, counting down (Netflix style): bottom left, over the floor */
-    #gf-next { position: absolute; left: 3%; bottom: 92px; width: min(360px, 44%); color: #fff; padding: .8em 1em; font-size: clamp(10px, min(1.5cqw, 2.3cqh), 14px);
+    #gf-next { position: absolute; left: 3%; bottom: calc(var(--gf-dock, 44px) + 48px); width: min(360px, 44%); color: #fff; padding: .8em 1em; font-size: clamp(10px, min(1.5cqw, 2.3cqh), 14px);
       background: linear-gradient(180deg, rgb(14 10 28 / .9), rgb(8 6 16 / .94)); border: 2px solid #f4f4f4; box-shadow: 0 3px 0 #000, 0 14px 40px rgb(0 0 0 / .6);
       animation: gf-next-in .4s cubic-bezier(.2,1.3,.4,1) both; --left: 1; }
     @keyframes gf-next-in { from { transform: translateY(16px); opacity: 0; } }
@@ -622,10 +622,10 @@
     .gf-next-buttons button { font: inherit; font-weight: 800; padding: .45em .9em; border: 2px solid #f4f4f4; background: #1a1022; color: #fff; cursor: pointer; box-shadow: 0 2px 0 #000; }
     .gf-next-buttons #gf-next-play { background: #ffd23f; color: #1a1022; }
     .gf-next-buttons button:hover, .gf-next-buttons button:focus-visible { outline: 2px solid #ffd23f; outline-offset: 2px; }
-    @container (max-width: 600px) { #gf-next { left: 4%; right: 4%; width: auto; bottom: 80px; } #gf-stage.gf-next-on #gf-card { display: none; } }
+    @container (max-width: 600px) { #gf-next { left: 4%; right: 4%; width: auto; bottom: calc(var(--gf-dock, 44px) + 50px); } #gf-stage.gf-next-on #gf-card { display: none; } }
     /* the final scene: the winner's name goes up top, the fight's numbers come in under it */
     #gf-announce.win.top { top: 11%; font-size: clamp(22px, 5.5cqw, 52px); transition: top .5s, font-size .5s; }
-    #gf-card { position: absolute; right: 3%; top: 21%; width: min(420px, 46%); max-height: calc(79% - 64px); overflow: hidden; pointer-events: none;
+    #gf-card { position: absolute; right: 3%; top: 21%; width: min(420px, 46%); max-height: calc(79% - var(--gf-dock, 44px) - 20px); overflow: hidden; pointer-events: none;
       background: linear-gradient(180deg, rgb(14 10 28 / .86), rgb(8 6 16 / .9)); border: 2px solid #f4f4f4; box-shadow: 0 3px 0 #000, 0 0 0 2px #000 inset, 0 14px 40px rgb(0 0 0 / .6);
       color: #fff; font-size: clamp(10px, min(1.6cqw, 2.4cqh), 15px); padding: .7em 1em .6em; animation: gf-card-in .45s cubic-bezier(.2,1.4,.4,1) both; }
     @keyframes gf-card-in { from { transform: translateX(24px) scale(.94); opacity: 0; } }
@@ -644,7 +644,49 @@
     #gf-card .gf-foot.on { opacity: 1; }
     #gf-card .gf-row { padding: .25em 0; }
     #gf-card .gf-row small { color: #9aa0b4; }
-    @container (max-width: 600px) { #gf-card { left: 4%; right: 4%; width: auto; top: auto; bottom: 48px; max-height: 50%; } }
+    @container (max-width: 600px) { #gf-card { left: 4%; right: 4%; width: auto; top: auto; bottom: calc(var(--gf-dock, 44px) + 44px); max-height: 50%; } }
+    /* a short stage (a phone on its side): the control bar in one compact row, the room shortened */
+    @container (max-height: 420px) and (min-width: 521px) {
+      #gf-dock { flex-wrap: nowrap; padding: 10px 8px 5px; gap: 5px; }
+      #gf-controls { flex: 1 1 auto; gap: 5px; }
+      #fight-panel #gf-dock select, #fight-panel .gf-btn { font-size: 10px; height: 24px; padding: 0 6px; }
+      #fight-panel #gf-play { width: 28px; }
+      #fight-panel #gf-fs { width: 26px; }
+      #fight-panel #gf-new { white-space: nowrap; }
+      #fight-panel #gf-room { flex: 0 1 150px; min-width: 70px; }
+      .gf-spacer { flex: 1 1 0; }
+      #gf-scrub { min-width: 60px; }
+      #gf-caption { font-size: 11px; }
+    }
+    /* (a short stage at the end: the health bars are done with, the winner and the stats take the room) */
+    @container (max-height: 420px) {
+      .gf-hud { transition: opacity .4s; }
+      #gf-stage.gf-ending .gf-hud { opacity: 0; }
+      #gf-announce.win.top { top: 3%; font-size: clamp(18px, 4.5cqw, 34px); }
+      #gf-card { top: 18%; max-height: calc(82% - var(--gf-dock, 44px) - 14px); }
+    }
+    /* a phone: the control bar in two tidy rows (the fight's controls; then the room, sound, music,
+       full screen), the fight list's filters two by two, the caption allowed two lines */
+    @container (max-width: 520px) {
+      #gf-dock { padding: 16px 8px 6px; gap: 6px; }
+      #gf-controls { flex: 1 1 100%; gap: 6px; }
+      #fight-panel #gf-dock select, #fight-panel .gf-btn { font-size: 10px; height: 26px; padding: 0 7px; }
+      #fight-panel #gf-play { width: 30px; }
+      #fight-panel #gf-fs { width: 28px; }
+      #fight-panel #gf-new { white-space: nowrap; }
+      #gf-scrub { min-width: 60px; }
+      .gf-spacer { display: none; }
+      #fight-panel #gf-room { flex: 1 1 0; min-width: 0; max-width: none; }
+      #gf-pick { top: 70px; padding: 4px 8px; }
+      .gf-finder { gap: 8px; padding: 10px 10px 8px; max-width: 100%; }
+      .gf-card-title { font-size: 14px; white-space: nowrap; }
+      .gf-filters { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 8px; width: 100%; }
+      .gf-filters label { flex-direction: column; align-items: stretch; gap: 2px; min-width: 0; }
+      #fight-panel .gf-filters select, #fight-panel .gf-filters input { width: 100%; max-width: none; min-width: 0; box-sizing: border-box; }
+      /* (two lines at most; the bottom padding is a border so the clipped third line can't show in it) */
+      #gf-caption { font-size: 11px; line-height: 1.35; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; padding: 4px 8px 0; border-bottom: 4px solid transparent; }
+      #gf-caption:empty { display: none; }
+    }
     #gf-stage.idle #gf-caption { bottom: 10px; }
     /* the time bar: a gauge like the health bars, gold up to where the fight is, a diamond marker */
     #gf-scrub { flex: 1; min-width: 120px; height: 28px; margin: 0; background: transparent; cursor: pointer; -webkit-appearance: none; appearance: none; --p: 0%; }

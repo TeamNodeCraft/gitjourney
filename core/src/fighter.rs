@@ -2634,9 +2634,11 @@ impl Game {
             at_[1] += (1.2 - at_[1]) * k;
             yaw += (front + drift - yaw) * k;
             lift += (-0.12 - lift) * k;
-            // (the winner on the left third of the picture: the stats come up on the right)
-            at_[0] += yaw.cos() * 0.95 * k;
-            at_[2] -= yaw.sin() * 0.95 * k;
+            // (the winner on the left third of a wide picture, the stats coming up on the right; on
+            // a tall one (a phone held upright) in the middle, the stats below them)
+            let side = if asp >= 1.0 { 0.95 } else { 0.0 };
+            at_[0] += yaw.cos() * side * k;
+            at_[2] -= yaw.sin() * side * k;
         }
         let eye = [at_[0] + yaw.sin() * self.dist, at_[1] + lift, at_[2] + yaw.cos() * self.dist];
         let (view, right, up) = look_at(eye, at_);

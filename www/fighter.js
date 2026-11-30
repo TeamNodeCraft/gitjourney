@@ -310,6 +310,7 @@ function backToPicker() {
   el('gf-controls').hidden = true;
   el('gf-announce').textContent = '';
   el('gf-card').hidden = true;
+  el('gf-stage').classList.remove('gf-ending');
   card = null;
   next = null;
   el('gf-next').hidden = true;
@@ -459,7 +460,9 @@ let card = null; // { index, stats, rows, winner }
 function endCard(h) {
   const [i, , s, , kind, , , , , , , , winner] = h;
   const box = el('gf-card');
-  if (KIND[kind] !== 'final' || s < CARD_AT) {
+  const ending = KIND[kind] === 'final' && s >= CARD_AT;
+  el('gf-stage').classList.toggle('gf-ending', ending);
+  if (!ending) {
     if (!box.hidden) { box.hidden = true; box.replaceChildren(); card = null; }
     return;
   }
@@ -576,6 +579,11 @@ async function open() {
 
 /** Wires the panel (index.html's #fight-panel). */
 export function initFighter() {
+  // (the control bar is one row wide, two on a phone: what sits above it (the caption, the fight
+  // list, the next fight) is placed by its height, kept in --gf-dock)
+  if (window.ResizeObserver && el('gf-dock')) {
+    new ResizeObserver(([e]) => el('gf-stage').style.setProperty('--gf-dock', `${Math.round(e.borderBoxSize?.[0]?.blockSize ?? e.target.offsetHeight)}px`)).observe(el('gf-dock'));
+  }
   if (!el('fight-panel')) return;
   const rooms = el('gf-room');
   ROOM_NAMES.forEach((n, i) => rooms.append(new Option(n, String(i))));
