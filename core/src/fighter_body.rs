@@ -400,7 +400,8 @@ fn garment(parts: Parts, cuts: Parts, cell: f32) -> SectionSpec {
 /// hems and where the skin shows), skinned to the same bones so they bend with it.
 fn human_sections(look: &Look) -> Vec<SectionSpec> {
     let suit = look.agent;
-    let b = look.bulk;
+    // (build: heavier or lighter than average, within what people are)
+    let b = 1.0 + (look.bulk - 1.0) * 0.6;
     let outfit = if suit { 99 } else { look.outfit };
     let skin = look.skin;
     let lip = [look.skin[0] * 0.8 + 0.06, look.skin[1] * 0.55, look.skin[2] * 0.55];
@@ -420,15 +421,15 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
         let (lc, lm) = legs;
         out.push(section(
             vec![
-                limb_shape(th, 0.03, -0.44, 0.22 * b, 0.13 * b, lc, lm),
-                blob(th, [0.035, -0.19, 0.0], [0.135 * b, 0.32, 0.15 * b], lc, lm),
-                blob(th, [0.022, -0.36, 0.035 * inner], [0.07 * b, 0.11, 0.07 * b], lc, lm),
-                blob(th, [-0.04, -0.2, 0.0], [0.11 * b, 0.3, 0.125 * b], lc, lm),
-                blob(th, [0.0, -0.1, 0.05 * inner], [0.1 * b, 0.2, 0.08 * b], lc, lm),
+                limb_shape(th, 0.03, -0.44, 0.185 * b, 0.11 * b, lc, lm),
+                blob(th, [0.03, -0.2, 0.0], [0.12 * b, 0.3, 0.13 * b], lc, lm),
+                blob(th, [0.02, -0.35, 0.03 * inner], [0.06 * b, 0.1, 0.065 * b], lc, lm),
+                blob(th, [-0.035, -0.2, 0.0], [0.1 * b, 0.28, 0.11 * b], lc, lm),
+                blob(th, [0.0, -0.1, 0.045 * inner], [0.09 * b, 0.18, 0.07 * b], lc, lm),
                 blob(sh, [0.055, 0.005, 0.0], [0.045, 0.055, 0.06], lc, lm),
-                limb_shape(sh, 0.0, -0.41, 0.115 * b, 0.068 * b, lc, lm),
-                blob(sh, [-0.04, -0.11, 0.022], [0.07 * b, 0.17, 0.06 * b], lc, lm),
-                blob(sh, [-0.04, -0.11, -0.022], [0.07 * b, 0.17, 0.06 * b], lc, lm),
+                limb_shape(sh, 0.0, -0.41, 0.105 * b, 0.065 * b, lc, lm),
+                blob(sh, [-0.035, -0.11, 0.02], [0.06 * b, 0.16, 0.055 * b], lc, lm),
+                blob(sh, [-0.035, -0.11, -0.02], [0.06 * b, 0.16, 0.055 * b], lc, lm),
                 (sh, Shape::Cone { a: [0.035, -0.05, 0.0], b: [0.027, -0.37, 0.0], ra: 0.02, rb: 0.018 }, lc, lm),
                 (sh, Shape::Cone { a: [-0.035, -0.26, 0.0], b: [-0.03, -0.43, 0.0], ra: 0.022, rb: 0.018 }, skin, s),
                 limb_shape(sh, -0.37, -0.445, 0.07, 0.065, skin, s),
@@ -449,27 +450,29 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
     if !matches!(outfit, 3 | 5 | 99) {
         let (cc, cm) = chest;
         let (lc, lm) = legs;
+        // (proportions of a real person's: the pelvis about as wide as the ribcage, the waist
+        // narrower, the shoulders' line a little wider than both; the muscles low over them)
         let mut p = vec![
-            blob(B_HIP, [0.0, 0.02, 0.0], [0.25 * b, 0.2, 0.35 * b], lc, lm),
-            blob(B_HIP, [0.01, 0.13, 0.0], [0.22 * b, 0.18, 0.3 * b], cc, cm),
-            blob(B_TORSO, [-0.01, 0.43, 0.0], [0.26 * b, 0.36, 0.39 * b], cc, cm),
-            blob(B_TORSO, [0.01, 0.22, 0.0], [0.22 * b, 0.26, 0.3 * b], cc, cm),
+            blob(B_HIP, [0.0, 0.03, 0.0], [0.22 * b, 0.2, 0.34 * b], lc, lm),
+            blob(B_HIP, [0.01, 0.15, 0.0], [0.2 * b, 0.16, 0.29 * b], cc, cm),
+            blob(B_TORSO, [-0.005, 0.42, 0.0], [0.23 * b, 0.36, 0.34 * b], cc, cm),
+            blob(B_TORSO, [0.01, 0.22, 0.0], [0.2 * b, 0.24, 0.28 * b], cc, cm),
+            (B_TORSO, Shape::Cone { a: [-0.01, 0.57, -0.19 * b], b: [-0.01, 0.57, 0.19 * b], ra: 0.065, rb: 0.065 }, cc, cm),
         ];
         for z in [-1.0f32, 1.0] {
-            p.push(blob(B_HIP, [-0.07, -0.02, z * 0.075 * b], [0.15 * b, 0.17, 0.14 * b], lc, lm)); // (glutes)
-            p.push(blob(B_TORSO, [0.0, 0.24, z * 0.1 * b], [0.16 * b, 0.22, 0.11 * b], cc, cm)); // (obliques)
-            p.push(blob(B_TORSO, [-0.05, 0.42, z * 0.12 * b], [0.13 * b, 0.28, 0.15 * b], cc, cm)); // (lats)
-            p.push(blob(B_TORSO, [0.075 * b, 0.5, z * 0.072 * b], [0.11 * b, 0.12, 0.135 * b], cc, cm)); // (pecs)
+            p.push(blob(B_HIP, [-0.06, -0.03, z * 0.07 * b], [0.12 * b, 0.16, 0.13 * b], lc, lm)); // (glutes)
+            p.push(blob(B_TORSO, [0.0, 0.24, z * 0.1 * b], [0.14 * b, 0.2, 0.1 * b], cc, cm)); // (obliques)
+            p.push(blob(B_TORSO, [-0.04, 0.42, z * 0.12 * b], [0.1 * b, 0.26, 0.12 * b], cc, cm)); // (lats)
+            p.push(blob(B_TORSO, [0.07 * b, 0.5, z * 0.075 * b], [0.07 * b, 0.12, 0.14 * b], cc, cm)); // (pecs)
             for row in 0..3 {
-                p.push(blob(B_TORSO, [0.095 * b, 0.35 - row as f32 * 0.065, z * 0.034], [0.045, 0.058, 0.058], cc, cm)); // (abs)
+                p.push(blob(B_TORSO, [0.09 * b, 0.35 - row as f32 * 0.065, z * 0.032], [0.03, 0.055, 0.055], cc, cm)); // (abs)
             }
-            p.push((B_TORSO, Shape::Cone { a: [-0.025, 0.72, z * 0.02], b: [-0.01, 0.6, z * 0.17 * b], ra: 0.05, rb: 0.035 }, skin, s)); // (traps)
-            p.push((B_TORSO, Shape::Cone { a: [0.075, 0.625, z * 0.02], b: [0.005, 0.635, z * 0.2 * b], ra: 0.016, rb: 0.016 }, skin, s)); // (collarbones)
-            p.push(blob(B_TORSO, [0.01, 0.575, z * 0.29 * b], [0.17 * b, 0.17, 0.16 * b], skin, s)); // (shoulders)
+            p.push((B_TORSO, Shape::Cone { a: [-0.02, 0.71, z * 0.03], b: [-0.01, 0.6, z * 0.16 * b], ra: 0.045, rb: 0.03 }, skin, s)); // (traps)
+            p.push((B_TORSO, Shape::Cone { a: [0.075, 0.625, z * 0.02], b: [0.005, 0.635, z * 0.19 * b], ra: 0.014, rb: 0.014 }, skin, s)); // (collarbones)
             p.push((B_TORSO, Shape::Cone { a: [-0.01, 0.79, z * 0.045], b: [0.06, 0.645, z * 0.02], ra: 0.015, rb: 0.013 }, skin, s)); // (the neck's sides)
         }
-        if b > 1.12 {
-            p.push(blob(B_TORSO, [0.05, 0.2, 0.0], [0.22 * b, 0.25, 0.33 * b], cc, cm));
+        if b > 1.07 {
+            p.push(blob(B_TORSO, [0.04, 0.2, 0.0], [0.18 * b, 0.2, 0.28 * b], cc, cm));
         }
         p.push(limb_shape(B_TORSO, 0.6, 0.8, 0.12 * b.sqrt(), 0.105, skin, s));
         out.push(section(p, 0.012, 0.03));
@@ -480,16 +483,18 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
     // tapering to the wrist
     for i in 0..2 {
         let (up, fo) = (B_UPPER[i], B_FORE[i]);
+        let side = if i == 0 { -1.0 } else { 1.0 };
         out.push(section(
             vec![
-                blob(up, [0.005, -0.04, 0.0], [0.13 * b, 0.13, 0.125 * b], skin, s),
-                limb_shape(up, 0.0, -0.29, 0.11 * b, 0.08 * b, skin, s),
-                blob(up, [0.028, -0.15, 0.0], [0.075 * b, 0.17, 0.085 * b], skin, s),
-                blob(up, [-0.03, -0.12, 0.0], [0.08 * b, 0.19, 0.085 * b], skin, s),
-                blob(fo, [-0.022, 0.0, 0.0], [0.065, 0.07, 0.065], skin, s),
-                limb_shape(fo, 0.0, -0.255, 0.09 * b, 0.058 * b, skin, s),
-                blob(fo, [0.012, -0.07, 0.012], [0.085 * b, 0.15, 0.08 * b], skin, s),
-                blob(fo, [-0.008, -0.09, -0.01], [0.07 * b, 0.15, 0.07 * b], skin, s),
+                // (the deltoid: a cap over the joint, tapering down the arm's outside)
+                blob(up, [0.0, -0.045, side * 0.012], [0.11 * b, 0.17, 0.105 * b], skin, s),
+                limb_shape(up, 0.0, -0.29, 0.095 * b, 0.074 * b, skin, s),
+                blob(up, [0.022, -0.15, 0.0], [0.06 * b, 0.15, 0.065 * b], skin, s),
+                blob(up, [-0.025, -0.13, 0.0], [0.065 * b, 0.17, 0.07 * b], skin, s),
+                blob(fo, [-0.022, 0.0, 0.0], [0.06, 0.065, 0.06], skin, s),
+                limb_shape(fo, 0.0, -0.255, 0.08 * b, 0.055 * b, skin, s),
+                blob(fo, [0.01, -0.07, 0.01], [0.075 * b, 0.14, 0.07 * b], skin, s),
+                blob(fo, [-0.008, -0.09, -0.01], [0.06 * b, 0.14, 0.06 * b], skin, s),
                 blob(fo, [0.0, -0.255, 0.0], [0.055, 0.04, 0.072], skin, s),
             ],
             0.01,
@@ -595,11 +600,11 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
             blob(B_TORSO, [-0.035, 0.4, 0.0], [0.23 * b, 0.33, 0.45 * b], top, top_m),
             blob(B_TORSO, [-0.02, 0.62, 0.0], [0.2 * b, 0.14, 0.43 * b], top, top_m),
         ];
-        if b > 1.12 {
+        if b > 1.07 {
             p.push(blob(B_TORSO, [0.055, 0.2, 0.0], [0.26 * b, 0.28, 0.37 * b], top, top_m));
         }
         for z in [-1.0f32, 1.0] {
-            p.push(blob(B_TORSO, [0.0, 0.577, z * 0.29 * b], [0.2 * b, 0.2, 0.19 * b], top, top_m));
+            p.push(blob(B_TORSO, [0.0, 0.565, z * (SHOULDER - 0.02)], [0.15 * b, 0.16, 0.16 * b], top, top_m));
         }
         let mut cuts = vec![blob(B_TORSO, [0.0, 0.69, 0.0], [0.15, 0.08, 0.17], top, top_m)];
         match outfit {
@@ -651,6 +656,48 @@ fn bind_pose() -> [M4; BONES] {
 }
 
 /// A human fighter's skinned body, for their look.
+/// Ambient occlusion, baked into each vertex: how much of the body (and its clothes) closes in
+/// over it, from the distance field a little way out along its normal at four steps (an armpit,
+/// between the legs, under a chin, a collar's edge). Kept in the colour's alpha beside the
+/// material's code: code + occlusion / 2, so a whole number is unoccluded.
+fn bake_occlusion(verts: &mut [SkinVert], secs: Vec<&Section>) {
+    let boxes: Vec<(V3, V3)> = secs
+        .iter()
+        .map(|sec| {
+            let (mut lo, mut hi) = ([1e9f32; 3], [-1e9f32; 3]);
+            for pr in &sec.prims {
+                for i in 0..3 {
+                    lo[i] = lo[i].min(pr.centre[i] - pr.radius);
+                    hi[i] = hi[i].max(pr.centre[i] + pr.radius);
+                }
+            }
+            (lo, hi)
+        })
+        .collect();
+    let field = |p: V3| {
+        let mut d = 1e9f32;
+        for (sec, (lo, hi)) in secs.iter().zip(&boxes) {
+            let out = [0, 1, 2].map(|i| (lo[i] - p[i]).max(p[i] - hi[i]).max(0.0));
+            if len3(out) > d {
+                continue;
+            }
+            d = d.min(sec.field(p));
+        }
+        d
+    };
+    const STEPS: [(f32, f32); 4] = [(0.02, 1.0), (0.045, 0.6), (0.085, 0.35), (0.14, 0.2)];
+    let total: f32 = STEPS.iter().map(|s| s.1).sum();
+    for v in verts.iter_mut() {
+        let mut occ = 0.0;
+        for (d, w) in STEPS {
+            let p = [v.pos[0] + v.nor[0] * d, v.pos[1] + v.nor[1] * d, v.pos[2] + v.nor[2] * d];
+            occ += w * ((d - field(p)) / d).clamp(0.0, 1.0);
+        }
+        let occ = (occ / total * 1.6).clamp(0.0, 0.95);
+        v.col[3] = v.col[3].round() + occ * 0.5;
+    }
+}
+
 pub fn human_mesh(look: &Look) -> SkinMesh {
     let bind = bind_pose();
     let bind_inv = bind.map(|m| invert(&m));
@@ -678,8 +725,13 @@ pub fn human_mesh(look: &Look) -> SkinMesh {
         }
     }
     out.indices = kept;
+    let bare = out.verts.len();
     for sec in &garments {
         sec.mesh(&mut out);
     }
+    // (the skin is closed in by the body and its clothes; a garment isn't: what's near it is the
+    // body inside it, or its own pieces where they're sewn, and neither is a hollow; its folds and
+    // creases are shaded as cavities in the shader)
+    bake_occlusion(&mut out.verts[..bare], body.iter().chain(garments.iter()).collect());
     SkinMesh { verts: out.verts, indices: out.indices, bind_inv, key: look_key(look) }
 }

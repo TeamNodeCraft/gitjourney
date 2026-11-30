@@ -724,6 +724,9 @@ pub struct Env {
     pub ground: [f32; 4],
     pub lights: [[f32; 4]; 8],
     pub light_cols: [[f32; 4]; 8],
+    /// spheres (centre, radius) roughly filling the fighters' bodies: what the floor and the
+    /// walls are shaded as hidden by (their ambient occlusion, a soft contact shadow)
+    pub occ: [[f32; 4]; 16],
 }
 
 impl Env {
@@ -1098,6 +1101,10 @@ struct Rig {
 /// The skeleton's bones for a pose, relative to where the fighter stands: hip, torso, head, then
 /// each leg's thigh, shin and foot, then each arm's upper arm and forearm (see the B_ constants).
 /// A foot lies flat while it's near the floor, and follows the shin when the leg is raised.
+/// How far the shoulder joints sit from the spine (about a quarter of the height across both,
+/// as an athletic person's are).
+pub const SHOULDER: f32 = 0.25;
+
 fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
     let bob = (rig_time * 4.0).sin() * 0.025 * (1.0 - pose[FALL].abs().min(1.0));
     let hip_y = 0.98 - pose[CROUCH] * 0.5 + pose[Y] + bob;
@@ -1123,7 +1130,7 @@ fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
         b[B_SHIN[i]] = shin;
         b[B_FOOT[i]] = rz(&tr(&shin, 0.0, -SHIN, 0.0), -(h + kn) * flat);
     }
-    for (i, (z, si, ei)) in [(-0.29f32, SHL, ELL), (0.29, SHR, ELR)].into_iter().enumerate() {
+    for (i, (z, si, ei)) in [(-SHOULDER, SHL, ELL), (SHOULDER, SHR, ELR)].into_iter().enumerate() {
         let upper = rz(&tr(&torso, 0.0, 0.58, z), pose[si]);
         b[B_UPPER[i]] = upper;
         b[B_FORE[i]] = rz(&tr(&upper, 0.0, -0.29, 0.0), pose[ei]);
@@ -1242,6 +1249,25 @@ fn foot_of(r: &Rig, shin: &M4) -> M4 {
 
 fn world(m: &M4, p: V3) -> V3 {
     [m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13], m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]]
+}
+
+/// A fighter's body as eight spheres (hips, belly, chest, head, knees, feet), from its bones in
+/// the world: the ambient occlusion they cast on the floor and the walls.
+fn occluders(b: &[M4; BONES], height: f32) -> [[f32; 4]; 8] {
+    let ball = |m: &M4, p: V3, r: f32| {
+        let c = world(m, p);
+        [c[0], c[1], c[2], r * height]
+    };
+    [
+        ball(&b[B_HIP], [0.0, 0.0, 0.0], 0.17),
+        ball(&b[B_TORSO], [0.0, 0.3, 0.0], 0.19),
+        ball(&b[B_TORSO], [0.0, 0.56, 0.0], 0.21),
+        ball(&b[B_HEAD], [0.0, 0.12, 0.0], 0.12),
+        ball(&b[B_SHIN[0]], [0.0, 0.0, 0.0], 0.08),
+        ball(&b[B_SHIN[1]], [0.0, 0.0, 0.0], 0.08),
+        ball(&b[B_FOOT[0]], [0.07, -0.05, 0.0], 0.075),
+        ball(&b[B_FOOT[1]], [0.07, -0.05, 0.0], 0.075),
+    ]
 }
 
 fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &Look) {
@@ -1570,7 +1596,7 @@ fn draw_robot(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
     // arms: shoulder actuators and caps, plated arms, pistons, hands with fingers
     for (i, &(a, e)) in r.arms.iter().enumerate() {
         let z = r.side[i];
-        p.axle(t, [0.0, 0.58, z * 0.29 * b], 0.17, 0.12, act);
+        p.axle(t, [0.0, 0.58, z * SHOULDER], 0.17, 0.12, act);
         p.el(t, [0.0, 0.62, z * 0.31 * b], [0.21 * b, 0.14, 0.2 * b], panel);
         p.cy(&a, [0.0, -0.15, 0.0], [0.07, 0.27, 0.07], mech);
         p.seg(&a, -0.05, -0.23, 0.135 * b, 0.115 * b, 1.0, shell);
@@ -1598,110 +1624,148 @@ fn hand(p: &mut Pen, e: &M4, z: f32, palm: Mat, finger: Mat) {
 /// A top AI or bot: an elite battle endoskeleton. Chrome bones and hydraulics, an open ribcage
 /// round a glowing core, a metal skull with red eyes and teeth.
 fn draw_endo(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
+    // (a metal skeleton built like a person's: the bones' own shapes, in polished alloy; the
+    // joints in dark steel; hydraulics and their lines doing the muscles' work)
     let chrome = mat([0.56, 0.57, 0.6], METAL, 1.4);
+    let steel = mat([0.3, 0.3, 0.32], METAL, 1.0);
     let dark = mat([0.06, 0.06, 0.07], METAL, 0.9);
     let hose = mat([0.03, 0.03, 0.03], LIT, 0.4);
     let red = Mat { glow: 3.0, ..mat([1.0, 0.04, 0.02], LIT, 0.0) };
     let pulse = 0.7 + 0.5 * (o.time * 4.0).sin().abs();
-    // legs: femur and its big piston, knee housing, twin shin rods, a clawed foot
-    for &(m, m2) in &r.legs {
-        p.el(&m, [0.0; 3], [0.16, 0.16, 0.16], chrome);
-        p.seg(&m, -0.04, -0.4, 0.1, 0.08, 1.0, chrome);
-        // (the knee's extensor: down the front of the thigh to below the knee)
-        p.piston(world(&m, [0.075, -0.07, 0.0]), world(&m2, [0.07, -0.1, 0.0]), 0.29, 0.026, dark, chrome);
-        p.bx(&m, [-0.02, -0.12, 0.0], [0.08, 0.12, 0.14], dark); // (the hip actuator housing)
-        p.bar(&m, [-0.04, -0.05, 0.0], [-0.05, -0.38, 0.02], 0.02, hose);
-        p.el(&m2, [0.0; 3], [0.17, 0.15, 0.18], chrome);
-        p.axle(&m2, [0.0; 3], 0.1, 0.2, dark);
-        for dz in [-0.04f32, 0.04] {
-            p.cy(&m2, [0.02, -0.21, dz], [0.05, 0.38, 0.05], chrome);
+    // the legs: a femur (its head in the hip's socket, the shaft, two condyles at the knee), the
+    // kneecap's plate, a tibia and a thinner fibula, the ankle's joint, a foot of five rays
+    for (i, &(m, m2)) in r.legs.iter().enumerate() {
+        let out = if i == 0 { -1.0 } else { 1.0 };
+        p.el(&m, [0.0; 3], [0.085, 0.085, 0.085], chrome); // (the femur's head)
+        p.el(&m, [-0.01, -0.03, out * 0.05], [0.06, 0.07, 0.06], chrome); // (the trochanter)
+        p.bar(&m, [0.0, -0.02, out * 0.03], [0.008, -0.38, 0.0], 0.055, chrome);
+        for dz in [-0.03f32, 0.03] {
+            p.el(&m2, [-0.005, 0.035, dz], [0.06, 0.07, 0.055], chrome); // (the condyles)
         }
-        // (the calf: from behind the knee to the heel)
-        p.piston(world(&m2, [-0.065, -0.04, 0.0]), world(&foot_of(r, &m2), [-0.06, -0.02, 0.0]), 0.26, 0.03, dark, chrome);
-        p.el(&m2, [0.0, -0.43, 0.0], [0.08, 0.08, 0.08], chrome);
+        p.axle(&m2, [0.0, 0.0, 0.0], 0.05, 0.13, dark);
+        p.bx(&m2, [0.05, 0.02, 0.0], [0.025, 0.07, 0.06], steel); // (the kneecap)
+        p.bx(&m2, [-0.02, -0.03, 0.0], [0.07, 0.06, 0.12], steel); // (the tibia's plateau)
+        p.bar(&m2, [0.012, -0.04, 0.0], [0.004, -0.41, 0.0], 0.045, chrome); // (tibia)
+        p.bar(&m2, [-0.025, -0.06, out * 0.035], [-0.02, -0.4, out * 0.03], 0.022, chrome); // (fibula)
+        // (the knee's extensor down the thigh's front; the calf's from behind the knee to the heel)
+        p.piston(world(&m, [0.065, -0.07, 0.0]), world(&m2, [0.06, -0.1, 0.0]), 0.29, 0.024, dark, chrome);
+        p.piston(world(&m2, [-0.06, -0.04, 0.0]), world(&foot_of(r, &m2), [-0.06, -0.02, 0.0]), 0.26, 0.026, dark, chrome);
+        p.bar(&m, [-0.045, -0.06, 0.0], [-0.05, -0.38, out * 0.02], 0.016, hose);
+        p.bar(&m2, [-0.03, -0.1, out * 0.05], [-0.04, -0.38, out * 0.03], 0.013, hose);
         let f = foot_of(r, &m2);
-        p.bx(&f, [0.05, -0.045, 0.0], [0.2, 0.035, 0.11], chrome);
-        for dz in [-0.035f32, 0.0, 0.035] {
-            p.bx(&f, [0.18, -0.055, dz], [0.08, 0.025, 0.025], chrome);
+        p.el(&f, [0.0, 0.0, 0.0], [0.07, 0.07, 0.08], dark); // (the ankle)
+        p.bx(&f, [-0.02, -0.035, 0.0], [0.1, 0.05, 0.08], chrome); // (the heel's bone)
+        p.bx(&f, [0.03, -0.02, 0.0], [0.07, 0.04, 0.09], steel);
+        for ray in 0..5 {
+            let dz = (ray as f32 - 2.0) * 0.022;
+            p.bar(&f, [0.05, -0.03, dz * 0.8], [0.15, -0.05, dz], 0.016, chrome);
+            p.el(&f, [0.15, -0.05, dz], [0.022, 0.022, 0.022], dark);
+            p.bar(&f, [0.15, -0.05, dz], [0.2, -0.06, dz], 0.013, chrome);
         }
-        p.bx(&f, [-0.06, -0.055, 0.0], [0.05, 0.03, 0.04], chrome);
     }
-    // pelvis, the spine, abdominal pistons
+    // the pelvis: the iliac wings flaring up and out, the sacrum, the hips' sockets
     let (h, t) = (&r.hip, &r.torso);
-    p.bx(h, [0.0, 0.0, 0.0], [0.22, 0.12, 0.36], chrome);
-    p.bx(h, [0.0, -0.06, 0.0], [0.14, 0.08, 0.2], dark);
-    for i in 0..9 {
-        let y = 0.04 + i as f32 * 0.06;
-        p.cy(t, [-0.07, y, 0.0], [0.07, 0.035, 0.07], if i % 2 == 0 { chrome } else { dark });
+    for z in [-1.0f32, 1.0] {
+        let wing = rx(&tr(h, -0.01, 0.07, z * 0.11), -z * 0.45);
+        p.el(&wing, [0.0; 3], [0.13, 0.15, 0.04], chrome);
+        p.el(h, [0.0, 0.0, z * 0.12], [0.1, 0.1, 0.1], dark);
+        p.bar(h, [0.06, -0.02, z * 0.1], [0.07, -0.04, z * 0.02], 0.03, chrome); // (the pubic arch)
     }
-    for z in [-0.08f32, 0.08] {
-        p.bar(t, [0.02, -0.02, z], [0.04, 0.3, z * 1.2], 0.035, dark);
-        p.bar(t, [0.04, 0.15, z * 1.1], [0.05, 0.32, z * 1.2], 0.02, chrome);
+    p.bx(h, [-0.07, 0.02, 0.0], [0.06, 0.14, 0.09], chrome);
+    // the spine: vertebrae, each with its spinous process; the abdominal hydraulics either side
+    for i in 0..11 {
+        let y = 0.02 + i as f32 * 0.055;
+        p.cy(t, [-0.07, y, 0.0], [0.06, 0.03, 0.06], chrome);
+        p.cy(t, [-0.07, y + 0.0275, 0.0], [0.05, 0.02, 0.05], dark);
+        p.bx(t, [-0.11, y, 0.0], [0.04, 0.02, 0.014], chrome);
     }
-    // the ribcage: sternum, four ribs a side, collarbones, shoulder blades; the core inside
-    p.bx(t, [0.13, 0.47, 0.0], [0.03, 0.26, 0.06], chrome);
-    for (j, y) in [0.37f32, 0.44, 0.51, 0.58].into_iter().enumerate() {
-        let wide = 0.2 + j as f32 * 0.015;
+    for z in [-0.075f32, 0.075] {
+        p.piston(world(h, [0.03, 0.08, z]), world(t, [0.06, 0.34, z * 1.3]), 0.17, 0.02, dark, chrome);
+    }
+    // the ribcage: ribs arcing from the spine round to the sternum, sloping down to the front;
+    // the clavicles, the shoulder blades; the power cell inside
+    p.bx(t, [0.125, 0.48, 0.0], [0.025, 0.24, 0.05], chrome);
+    for j in 0..6 {
+        let y = 0.6 - j as f32 * 0.048;
+        let wide = 0.13 + (j as f32 * 0.9).sin() * 0.035;
         for z in [-1.0f32, 1.0] {
-            p.bar(t, [0.13, y, z * 0.02], [0.03, y - 0.02, z * wide], 0.03, chrome);
-            p.bar(t, [0.03, y - 0.02, z * wide], [-0.08, y, z * 0.05], 0.03, chrome);
+            let mut prev = [-0.07, y, z * 0.03];
+            for k in 1..=5 {
+                // (round from the spine (th 0) to beside the sternum, dropping as it comes forward)
+                let th = k as f32 / 5.0 * PI * 0.92;
+                let q = [-0.07 + (0.2 - 0.005 * j as f32) * (1.0 - th.cos()) / 2.0 - 0.01, y - 0.06 * (1.0 - th.cos()) / 2.0, z * wide * th.sin()];
+                p.bar(t, prev, q, 0.022, chrome);
+                prev = q;
+            }
+            p.bar(t, prev, [0.12, prev[1] + 0.01, z * 0.02], 0.018, steel);
         }
     }
     let core = Mat { glow: 2.5 * pulse, ..mat(look.accent, LIT, 0.0) };
-    p.el(t, [0.03, 0.47, 0.0], [0.11, 0.11, 0.11], core);
+    p.el(t, [0.02, 0.47, 0.0], [0.09, 0.09, 0.09], core);
     if p.dim == 1.0 {
-        let w = world(t, [0.08, 0.47, 0.0]);
-        p.s.glow(w, 0.5, look.accent, 0.5 * pulse);
+        let w = world(t, [0.06, 0.47, 0.0]);
+        p.s.glow(w, 0.45, look.accent, 0.45 * pulse);
     }
     for z in [-1.0f32, 1.0] {
-        p.bar(t, [0.13, 0.62, 0.0], [0.0, 0.6, z * 0.27], 0.03, chrome);
-        p.bx(t, [-0.1, 0.5, z * 0.13], [0.03, 0.2, 0.14], chrome);
+        p.bar(t, [0.12, 0.62, z * 0.02], [-0.01, 0.62, z * (SHOULDER - 0.03)], 0.026, chrome); // (clavicle)
+        let blade = ry(&tr(t, -0.11, 0.5, z * 0.13), z * 0.35);
+        p.bx(&blade, [0.0; 3], [0.02, 0.18, 0.12], chrome);
+        p.bar(t, [-0.12, 0.6, z * 0.1], [-0.06, 0.62, z * (SHOULDER - 0.02)], 0.022, chrome); // (its spine to the shoulder)
     }
-    // neck: stacked discs, two hoses
-    for i in 0..3 {
-        p.cy(t, [0.0, 0.66 + i as f32 * 0.04, 0.0], [0.07, 0.025, 0.07], if i % 2 == 0 { chrome } else { dark });
+    // the neck: vertebrae, the head's lift pistons, hoses
+    for i in 0..4 {
+        p.cy(t, [-0.02, 0.66 + i as f32 * 0.04, 0.0], [0.055, 0.022, 0.055], if i % 2 == 0 { chrome } else { dark });
     }
-    for z in [-0.04f32, 0.04] {
-        p.bar(t, [-0.06, 0.6, z], [0.0, 0.78, z * 1.3], 0.02, hose);
+    for z in [-0.045f32, 0.045] {
+        p.piston(world(t, [0.03, 0.62, z]), world(&r.head, [0.01, -0.08, z * 0.9]), 0.1, 0.012, dark, chrome);
+        p.bar(t, [-0.06, 0.6, z], [-0.03, 0.8, z * 1.3], 0.016, hose);
     }
-    // the skull: cranium, brow, sockets with red eyes, cheekbones, nose cavity, teeth, a jaw on pistons
+    // the skull: the cranium, the brow's ridge over deep sockets with red eyes, the cheekbones'
+    // arches back to the ears, the nasal cavity, the upper teeth; a jaw hinged below the ears
     let hd = &r.head;
-    p.el(hd, [-0.015, 0.04, 0.0], [0.2, 0.2, 0.18], chrome);
-    p.bx(hd, [0.075, 0.04, 0.0], [0.05, 0.03, 0.16], chrome);
-    for z in [-0.04f32, 0.04] {
-        p.el(hd, [0.085, 0.008, z], [0.04, 0.035, 0.045], dark);
-        p.el(hd, [0.1, 0.008, z], [0.018, 0.018, 0.018], red);
+    p.el(hd, [-0.02, 0.05, 0.0], [0.2, 0.19, 0.17], chrome);
+    p.el(hd, [0.035, 0.0, 0.0], [0.13, 0.13, 0.14], chrome);
+    p.bx(hd, [0.083, 0.035, 0.0], [0.03, 0.025, 0.15], chrome);
+    for z in [-0.038f32, 0.038] {
+        p.el(hd, [0.083, 0.008, z], [0.04, 0.036, 0.045], dark);
+        p.el(hd, [0.095, 0.008, z], [0.017, 0.017, 0.017], red);
         if p.dim == 1.0 {
-            let w = world(hd, [0.11, 0.008, z]);
-            p.s.glow(w, 0.09, [1.0, 0.1, 0.05], 0.9);
+            let w = world(hd, [0.105, 0.008, z]);
+            p.s.glow(w, 0.08, [1.0, 0.1, 0.05], 0.9);
         }
-        p.bx(&ry(&tr(hd, 0.06, -0.03, z * 1.6), -z.signum() * 0.4), [0.0; 3], [0.08, 0.03, 0.035], chrome);
-        p.bx(hd, [0.0, 0.0, z * 2.35], [0.12, 0.08, 0.02], chrome);
-        p.bar(hd, [0.0, -0.02, z * 2.1], [0.05, -0.11, z * 1.8], 0.018, dark);
+        p.bar(hd, [0.075, -0.02, z * 1.5], [0.0, -0.015, z * 2.3], 0.02, chrome); // (the cheekbone)
+        p.axle(hd, [-0.005, -0.04, z * 2.3], 0.03, 0.02, dark); // (the jaw's hinge)
+        p.bar(hd, [0.0, -0.02, z * 2.1], [0.045, -0.1, z * 1.8], 0.016, dark);
     }
-    p.el(hd, [0.1, -0.03, 0.0], [0.02, 0.03, 0.025], dark);
-    p.bx(hd, [0.06, -0.055, 0.0], [0.07, 0.03, 0.12], chrome);
-    for i in 0..6 {
-        let z = (i as f32 - 2.5) * 0.016;
-        p.bx(hd, [0.095, -0.075, z], [0.012, 0.022, 0.012], mat([0.85, 0.85, 0.82], METAL, 1.0));
-        p.bx(hd, [0.09, -0.1, z], [0.012, 0.02, 0.012], mat([0.85, 0.85, 0.82], METAL, 1.0));
+    p.bx(hd, [0.1, -0.025, 0.0], [0.012, 0.03, 0.022], dark); // (the nasal cavity)
+    p.bx(hd, [0.07, -0.05, 0.0], [0.05, 0.022, 0.1], chrome);
+    let tooth = mat([0.85, 0.85, 0.82], METAL, 1.0);
+    for i in 0..8 {
+        let a = (i as f32 - 3.5) * 0.2;
+        let (x, z) = (0.06 + 0.035 * a.cos(), 0.05 * a.sin());
+        p.bx(hd, [x, -0.07, z], [0.012, 0.022, 0.012], tooth);
+        p.bx(hd, [x - 0.004, -0.095, z * 0.95], [0.012, 0.02, 0.012], tooth);
     }
-    p.bx(hd, [0.05, -0.12, 0.0], [0.09, 0.03, 0.13], chrome);
-    // arms: shoulder ball, humerus and piston, elbow housing, twin forearm rods, a skeletal hand
+    p.bx(hd, [0.045, -0.115, 0.0], [0.08, 0.025, 0.11], chrome); // (the mandible)
+    for z in [-1.0f32, 1.0] {
+        p.bar(hd, [0.0, -0.04, z * 0.075], [0.03, -0.115, z * 0.05], 0.02, chrome);
+    }
+    // the arms: the humerus (its head in the shoulder, the shaft, the elbow's condyles), a
+    // radius and an ulna, the wrist; the biceps' and triceps' hydraulics; a skeletal hand
     for (i, &(a, e)) in r.arms.iter().enumerate() {
         let z = r.side[i];
-        p.el(t, [0.0, 0.58, z * 0.28], [0.18, 0.18, 0.18], chrome);
-        p.bx(t, [0.0, 0.65, z * 0.3], [0.2, 0.06, 0.2], chrome); // (the shoulder plate)
-        p.seg(&a, -0.04, -0.27, 0.085, 0.07, 1.0, chrome);
-        // (the elbow's flexor: the front of the upper arm to the forearm)
-        p.piston(world(&a, [0.065, -0.04, 0.0]), world(&e, [0.055, -0.09, 0.0]), 0.19, 0.022, dark, chrome);
-        p.el(&e, [0.0; 3], [0.13, 0.12, 0.13], chrome);
-        for dz in [-0.03f32, 0.03] {
-            p.cy(&e, [0.0, -0.14, dz], [0.04, 0.27, 0.04], chrome);
-        }
-        p.bar(&e, [-0.03, -0.02, 0.0], [-0.02, -0.24, 0.0], 0.016, hose);
-        p.el(&e, [0.0, -0.275, 0.0], [0.06, 0.05, 0.06], chrome);
-        hand(p, &e, z, chrome, chrome);
+        p.el(t, [0.0, 0.58, z * SHOULDER], [0.1, 0.1, 0.1], dark);
+        p.el(&a, [0.0; 3], [0.085, 0.085, 0.085], chrome);
+        p.bar(&a, [0.0, -0.03, 0.0], [0.0, -0.26, 0.0], 0.042, chrome);
+        p.el(&e, [0.0, 0.015, 0.0], [0.07, 0.06, 0.09], chrome);
+        p.axle(&e, [0.0; 3], 0.04, 0.11, dark);
+        p.piston(world(&a, [0.05, -0.04, 0.0]), world(&e, [0.045, -0.09, 0.0]), 0.19, 0.018, dark, chrome);
+        p.piston(world(&a, [-0.05, -0.05, 0.0]), world(&e, [-0.045, 0.03, 0.0]), 0.15, 0.016, dark, chrome);
+        p.bar(&e, [0.01, -0.02, 0.025], [0.01, -0.26, -0.015], 0.024, chrome); // (radius)
+        p.bar(&e, [-0.02, -0.02, -0.02], [-0.005, -0.26, 0.015], 0.026, chrome); // (ulna)
+        p.bar(&e, [-0.035, -0.04, 0.0], [-0.025, -0.24, 0.0], 0.013, hose);
+        p.el(&e, [0.0, -0.275, 0.0], [0.05, 0.04, 0.06], dark);
+        hand(p, &e, z, steel, chrome);
     }
 }
 
@@ -2314,6 +2378,7 @@ impl Game {
                 self.cloth[k].step(&bones, look, self.last_dt);
             }
             draw_cloth(sc_, k, &self.cloth[k], x[k], glow[k] + flash[k]);
+            sc_.env.occ[k * 8..k * 8 + 8].copy_from_slice(&occluders(&bones, if look.elite { 1.05 } else { look.height }));
         }
         // soft shadows under the fighters
         for k in 0..2 {
@@ -3393,8 +3458,8 @@ mod tests {
         // sides and the skin showing in its V
         let look = cloth_look();
         let m = human_mesh(&look);
-        let gi = m.verts.iter().filter(|v| v.col[3] == M_CLOTH).count();
-        let skin = m.verts.iter().filter(|v| v.col[3] == M_SKIN).count();
+        let gi = m.verts.iter().filter(|v| v.col[3].floor() == M_CLOTH).count();
+        let skin = m.verts.iter().filter(|v| v.col[3].floor() == M_SKIN).count();
         assert!(gi > 1500 && skin > 1500, "gi {gi} skin {skin}");
         // a front-centre chest point: the outermost surface there is skin (the V); at the back
         // it's the gi
@@ -3409,7 +3474,7 @@ mod tests {
                     along > 0.0 && len3(sub(d, scale3(dir, along))) < 0.03
                 })
                 .max_by(|a, b| dot3(sub(a.pos, chest), dir).partial_cmp(&dot3(sub(b.pos, chest), dir)).unwrap())
-                .map(|v| v.col[3])
+                .map(|v| v.col[3].floor())
         };
         assert_eq!(outer([1.0, 0.0, 0.0]), Some(M_SKIN));
         assert_eq!(outer([-1.0, 0.0, 0.0]), Some(M_CLOTH));
@@ -3430,11 +3495,11 @@ mod tests {
         let thigh = world(&bind[B_THIGH[0]], [0.0, -0.2, 0.0]);
         let near_skin = drawn.iter().filter(|&&i| {
             let v = &m.verts[i as usize];
-            v.col[3] == M_SKIN && len3(sub(v.pos, thigh)) < 0.15
+            v.col[3].floor() == M_SKIN && len3(sub(v.pos, thigh)) < 0.15
         }).count();
         assert_eq!(near_skin, 0);
         // (the hands and the face still are)
-        assert!(drawn.iter().any(|&i| m.verts[i as usize].col[3] == M_SKIN && m.verts[i as usize].bones[0] as usize == B_HEAD));
+        assert!(drawn.iter().any(|&i| m.verts[i as usize].col[3].floor() == M_SKIN && m.verts[i as usize].bones[0] as usize == B_HEAD));
     }
 
     #[test]
@@ -3447,7 +3512,7 @@ mod tests {
         let m = human_mesh(&look);
         let bind = bind_pose();
         let inv = invert(&bind[B_THIGH[0]]);
-        let ys: Vec<f32> = m.verts.iter().filter(|v| v.col[3] == M_SHINY).map(|v| world(&inv, v.pos)).filter(|q| q[2].abs() < 0.2 && q[1] < -0.1).map(|q| q[1]).collect();
+        let ys: Vec<f32> = m.verts.iter().filter(|v| v.col[3].floor() == M_SHINY).map(|v| world(&inv, v.pos)).filter(|q| q[2].abs() < 0.2 && q[1] < -0.1).map(|q| q[1]).collect();
         let lowest = ys.iter().cloned().fold(1.0f32, f32::min);
         assert!((lowest + 0.23).abs() < 0.015, "lowest {lowest}");
         let at_hem = ys.iter().filter(|&&y| y < -0.215).count();
@@ -3455,11 +3520,29 @@ mod tests {
         // jeans and a tank top: painted on the body (no separate surface over it)
         look.outfit = 3;
         let m = human_mesh(&look);
-        let denim_on_body = m.verts.iter().filter(|v| v.col[3] == M_DENIM).count();
+        let denim_on_body = m.verts.iter().filter(|v| v.col[3].floor() == M_DENIM).count();
         assert!(denim_on_body > 1000);
         look.outfit = 2;
         let m = human_mesh(&look);
-        assert!(m.verts.iter().filter(|v| v.col[3] == M_KNIT).count() > 500);
+        assert!(m.verts.iter().filter(|v| v.col[3].floor() == M_KNIT).count() > 500);
+    }
+
+    #[test]
+    fn the_body_is_shaded_darker_where_it_closes_in() {
+        // (ambient occlusion baked per vertex: the crown open to the sky, the folds closed in)
+        let mut look = look_for("Mia Chen", 0);
+        look.robot = false;
+        look.agent = false;
+        look.outfit = 4;
+        let m = human_mesh(&look);
+        let occ = |v: &SkinVert| (v.col[3] - v.col[3].floor()) * 2.0;
+        let top = m.verts.iter().map(|v| v.pos[1]).fold(-1e9f32, f32::max);
+        let crown: Vec<f32> = m.verts.iter().filter(|v| v.pos[1] > top - 0.02).map(occ).collect();
+        let crown = crown.iter().sum::<f32>() / crown.len() as f32;
+        assert!(crown < 0.08, "crown {crown}");
+        let closed = m.verts.iter().filter(|v| occ(v) > 0.3).count();
+        assert!(closed * 40 > m.verts.len(), "{closed} of {} closed in", m.verts.len());
+        assert!(m.verts.iter().all(|v| occ(v) <= 0.951));
     }
 
     #[test]

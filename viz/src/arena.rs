@@ -3,8 +3,10 @@
 //! Each frame the game builds its scene (boxes, spheres, cylinders and quads, each with a transform,
 //! a colour and a material) and this draws it: one instanced draw per pass and mesh, opaque first,
 //! then the blended (the polished floor over the fighters' reflections, shadows, glass), then the
-//! additive glows. The shader lights each room with its own key light, ambient and point lights,
-//! patterns the floors and walls, paints the sky, and tone-maps (ACES). 4× multisampled.
+//! additive glows. The shader lights each room physically (GGX/Smith/Schlick, its key light,
+//! ambient and point lights, reflections blurred by roughness), with procedural material maps
+//! (roughness, bumps, cavities) and ambient occlusion, paints the sky, and tone-maps (ACES).
+//! 4× multisampled.
 //!
 //! The page (www/fighter.js) makes an Arena with `create_arena(canvas)`, feeds it the history
 //! with `add_commit`, starts a fight, and calls `frame(dt)` from requestAnimationFrame; the HUD
@@ -24,6 +26,7 @@ struct U {
     ground: vec4<f32>,
     lights: array<vec4<f32>, 8>,
     light_cols: array<vec4<f32>, 8>,
+    occ: array<vec4<f32>, 16>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -46,6 +49,8 @@ struct VO {
     @location(4) l: vec3<f32>,
     /// (the surface's normal in its own space: a fabric's pattern is laid on by it)
     @location(5) bn: vec3<f32>,
+    /// (ambient occlusion baked into a body's vertex: 1 open, 0 closed in)
+    @location(6) ao: f32,
 };
 
 @vertex
@@ -70,6 +75,7 @@ fn vs(i: VI) -> VO {
     o.p = i.p;
     o.l = pos;
     o.bn = i.nor;
+    o.ao = 1.0;
     return o;
 }
 
@@ -107,8 +113,9 @@ fn vs_skin(i: SI) -> VO {
     o.w = w.xyz;
     o.n = cof * ln * select(-1.0, 1.0, det >= 0.0);
     o.color = vec4<f32>(i.col.rgb * i.color.rgb, 1.0);
-    // (the vertex's material: cloth, skin, hair, shiny cloth, wool)
-    let code = i.col.a;
+    // (the vertex's material: cloth, skin, hair, shiny cloth, wool; its occlusion in the fraction)
+    let code = floor(i.col.a + 0.001);
+    o.ao = 1.0 - clamp((i.col.a - code) * 2.0, 0.0, 1.0);
     var mode = 0.0;
     var spec = 0.06;
     if (code > 0.5 && code < 1.5) { mode = 6.0; spec = 0.4; }
@@ -150,77 +157,163 @@ fn lines(x: f32, period: f32, width: f32, fw: f32) -> f32 {
     return 1.0 - smoothstep(width * 0.5, width * 0.5 + fw * 1.5, d);
 }
 
-fn shade(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, spec: f32) -> vec3<f32> {
-    let L = u.key_dir.xyz;
-    let ndl = max(dot(n, L), 0.0);
-    let wrap = max((dot(n, L) + 0.35) / 1.35, 0.0);
-    let hemi = mix(u.ground.rgb, u.sky.rgb, n.y * 0.5 + 0.5);
-    var c = albedo * (hemi + u.key.rgb * wrap);
-    let h = normalize(L + v);
-    c += u.key.rgb * pow(max(dot(n, h), 0.0), 48.0) * spec * ndl;
+const PI: f32 = 3.14159265;
+
+/// the ambient light from above and below, by the way a surface faces
+fn hemi(n: vec3<f32>) -> vec3<f32> {
+    return mix(u.ground.rgb, u.sky.rgb, n.y * 0.5 + 0.5);
+}
+
+/// what a surface reflects in direction r, blurred by its roughness: the room's ground and sky,
+/// a bright horizon, the key light (chrome is contrast: dark below the horizon, bright above)
+fn envr(r: vec3<f32>, rough: f32) -> vec3<f32> {
+    let b = rough * rough;
+    let up = smoothstep(-0.04 - b * 0.6, 0.12 + b * 0.6, r.y);
+    // (the room itself, as a reflection sees it: its walls and ceiling lit by the key light and
+    // the lamps, about as bright as a grey wall under them)
+    var lamps = vec3<f32>(0.0);
+    for (var i = 0; i < 8; i++) {
+        lamps += u.light_cols[i].rgb * u.light_cols[i].w;
+    }
+    let room = (u.key.rgb * 0.5 + lamps * 0.12 + hemi(r)) * 0.45;
+    var e = mix(u.ground.rgb * 0.6 + room * 0.35, u.sky.rgb * 3.5 + u.fog.rgb * 1.5 + room + vec3<f32>(0.03), up);
+    e += vec3<f32>(0.5) * exp(-abs(r.y - 0.14) * mix(30.0, 3.0, b)) * (1.0 - b * 0.8);
+    let p = mix(30.0, 2.0, b);
+    e += u.key.rgb * pow(max(dot(r, u.key_dir.xyz), 0.0), p) * 3.0 * (p + 2.0) / 32.0;
+    return mix(e, hemi(r) * 1.2, b * 0.7);
+}
+
+/// the split-sum's scale and bias for the ambient's specular (Karis's fit)
+fn env_brdf(f0: vec3<f32>, rough: f32, nv: f32) -> vec3<f32> {
+    let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + ab.y;
+}
+
+/// one light on a surface: Lambert (wrapped a little: soft light) and Cook-Torrance (GGX's
+/// distribution, Smith's shadowing, Schlick's Fresnel); rad is the light's radiance (π folded in)
+fn light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rad: vec3<f32>, diff: vec3<f32>, f0: vec3<f32>, a: f32, nv: f32, wrap: f32) -> vec3<f32> {
+    let nlr = dot(n, l);
+    let nl = max(nlr, 0.0);
+    let wl = max((nlr + wrap) / (1.0 + wrap), 0.0);
+    let h = normalize(l + v);
+    let nh = max(dot(n, h), 0.0);
+    let vh = max(dot(v, h), 0.0);
+    let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vh, 5.0);
+    let a2 = a * a;
+    let dd = nh * nh * (a2 - 1.0) + 1.0;
+    let d = a2 / (PI * dd * dd);
+    let k = a * 0.5;
+    let vis = 0.25 / ((nv * (1.0 - k) + k) * (nl * (1.0 - k) + k));
+    return rad * ((vec3<f32>(1.0) - f) * diff * wl + d * vis * f * PI * nl);
+}
+
+/// a surface lit physically: its base colour, roughness, metalness, reflectance head-on (a
+/// dielectric's), occlusion and how far its diffuse wraps; the key light, the point lights, the
+/// ambient (diffuse from the sky and ground, specular from envr) shut out where it's occluded
+fn pbr(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, rough_in: f32, metal: f32, f0d: f32, ao: f32, wrap: f32) -> vec3<f32> {
+    let rough = clamp(rough_in, 0.04, 1.0);
+    let f0 = mix(vec3<f32>(f0d), albedo, metal);
+    let diff = albedo * (1.0 - metal);
+    // (lights are points: too sharp a highlight from one would sparkle)
+    let a = max(rough, 0.12) * max(rough, 0.12);
+    let nv = max(dot(n, v), 0.001);
+    // (no shadow maps: the occlusion stands in for the small shadows under the direct light too)
+    let dao = mix(1.0, ao, 0.6);
+    var c = light(n, v, u.key_dir.xyz, u.key.rgb, diff, f0, a, nv, wrap) * dao;
     for (var i = 0; i < 8; i++) {
         let lc = u.light_cols[i];
         let lp = u.lights[i];
         let d = lp.xyz - w;
         let dist = length(d);
-        let ld = d / max(dist, 0.0001);
         let att = pow(clamp(1.0 - dist / max(lp.w, 0.001), 0.0, 1.0), 2.0) * lc.w;
-        let nd = max((dot(n, ld) + 0.2) / 1.2, 0.0);
-        c += albedo * lc.rgb * nd * att;
-        let hh = normalize(ld + v);
-        c += lc.rgb * pow(max(dot(n, hh), 0.0), 48.0) * spec * att;
+        if (att > 0.0) {
+            c += light(n, v, d / max(dist, 0.0001), lc.rgb * att, diff, f0, a, nv, wrap) * dao;
+        }
     }
-    let fres = pow(1.0 - max(dot(n, v), 0.0), 3.0);
-    c += fres * (u.sky.rgb * 0.9 + vec3<f32>(0.015));
-    c += albedo * u.key_dir.w;
-    return c;
-}
-
-/// skin: softer light, warm where it turns to shadow (light scattered under the skin), a sheen
-fn skin(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, spec: f32) -> vec3<f32> {
-    var c = shade(w, n, v, albedo, 0.0) * 0.92;
-    let L = u.key_dir.xyz;
-    let d = dot(n, L);
-    let sss = smoothstep(-0.45, 0.1, d) * (1.0 - smoothstep(0.1, 0.6, d));
-    c += albedo * vec3<f32>(0.9, 0.25, 0.12) * u.key.rgb * sss * 0.6;
-    for (var i = 0; i < 8; i++) {
-        let lp = u.lights[i];
-        let ld = normalize(lp.xyz - w);
-        let att = pow(clamp(1.0 - length(lp.xyz - w) / max(lp.w, 0.001), 0.0, 1.0), 2.0) * u.light_cols[i].w;
-        let dd = dot(n, ld);
-        c += albedo * vec3<f32>(0.9, 0.25, 0.12) * u.light_cols[i].rgb * att * (smoothstep(-0.45, 0.1, dd) * (1.0 - smoothstep(0.1, 0.6, dd))) * 0.4;
-    }
-    let h = normalize(L + v);
-    c += u.key.rgb * pow(max(dot(n, h), 0.0), 24.0) * (0.06 + spec * 0.12) * max(d, 0.0);
-    return c;
-}
-
-/// what a mirror finish sees in direction r: the room's ground and sky, a bright horizon, the key light
-fn env(r: vec3<f32>) -> vec3<f32> {
-    // (chrome is contrast: dark below the horizon, bright above, a hard line between)
-    let up = smoothstep(-0.04, 0.12, r.y);
-    var e = mix(u.ground.rgb * 0.6, u.sky.rgb * 3.5 + u.fog.rgb * 1.5 + vec3<f32>(0.06), up);
-    e += vec3<f32>(0.5) * exp(-abs(r.y - 0.14) * 30.0);
-    e += u.key.rgb * pow(max(dot(r, u.key_dir.xyz), 0.0), 30.0) * 3.0;
-    return e;
-}
-
-/// metal: mostly reflection (tinted by its colour), sharp highlights from every light
-fn metal(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, spec: f32) -> vec3<f32> {
+    let fe = env_brdf(f0, rough, nv);
+    // (specular occlusion, Lagarde's: a crevice hides reflections too, more so the rougher)
+    let so = clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    c += diff * hemi(n) * (vec3<f32>(1.0) - fe) * ao;
+    // (the room's lamps in the reflection too, blurred by the roughness: what makes chrome read
+    // as chrome in a dim room)
     let r = reflect(-v, n);
-    var c = albedo * env(r) * (0.55 + 0.35 * spec);
-    c += albedo * (u.key.rgb * max(dot(n, u.key_dir.xyz), 0.0) + mix(u.ground.rgb, u.sky.rgb, n.y * 0.5 + 0.5)) * 0.25;
+    let pw = mix(90.0, 3.0, rough * rough);
+    var le = envr(r, rough);
     for (var i = 0; i < 8; i++) {
+        let lc = u.light_cols[i];
         let lp = u.lights[i];
         let d = lp.xyz - w;
-        let ld = normalize(d);
-        let att = pow(clamp(1.0 - length(d) / max(lp.w, 0.001), 0.0, 1.0), 2.0) * u.light_cols[i].w;
-        c += u.light_cols[i].rgb * att * (pow(max(dot(r, ld), 0.0), 60.0) * 2.5 * (albedo + vec3<f32>(0.15)) + albedo * max(dot(n, ld), 0.0) * 0.3);
+        let dist = length(d);
+        let fall = clamp(1.0 - dist / max(lp.w * 3.0, 0.001), 0.0, 1.0);
+        le += lc.rgb * lc.w * fall * fall * pow(max(dot(r, d / max(dist, 0.0001)), 0.0), pw) * (pw + 2.0) / 16.0;
     }
-    let fres = pow(1.0 - max(dot(n, v), 0.0), 5.0);
-    c = mix(c, env(r) * 0.6, fres * 0.5);
-    c += albedo * u.key_dir.w;
+    c += le * fe * so;
     return c;
+}
+
+/// how much of the sky a sphere hides from a point facing n (Quilez's analytic occlusion)
+fn sphere_occ(p: vec3<f32>, n: vec3<f32>, s: vec4<f32>) -> f32 {
+    if (s.w <= 0.0) { return 0.0; }
+    let di = s.xyz - p;
+    let l = length(di);
+    let nl = dot(n, di / l);
+    let h = max(l / s.w, 1.01);
+    let h2 = h * h;
+    let k2 = 1.0 - h2 * nl * nl;
+    var res = max(0.0, nl) / h2;
+    if (k2 > 0.001) {
+        res = nl * acos(clamp(-nl * sqrt((h2 - 1.0) / max(1.0 - nl * nl, 1e-4)), -1.0, 1.0)) - sqrt(k2 * (h2 - 1.0));
+        res = res / h2 + atan(sqrt(k2 / (h2 - 1.0)));
+        res = res / PI;
+    }
+    return clamp(res, 0.0, 1.0);
+}
+/// the fighters' occlusion of a point (the floor under them, a wall behind)
+fn fighters_ao(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    var ao = 1.0;
+    for (var i = 0; i < 16; i++) {
+        ao *= 1.0 - sphere_occ(p, n, u.occ[i]) * 0.9;
+    }
+    return ao;
+}
+
+/// a floor's height (its relief: boards' gaps, grout, holes, a concrete's pits), for its bumps
+fn floor_h(q: vec2<f32>, variant: f32, fw: f32) -> f32 {
+    if (variant < 0.5) {
+        let row = floor(q.y / 0.3);
+        let off = hash2(vec2<f32>(row, 3.0)) * 2.0;
+        let gap = max(lines(q.y, 0.3, 0.012, fw), lines(q.x + off, 1.8, 0.012, fw));
+        return -gap * 0.6 + sin(q.x * 18.0 + noise(q * vec2<f32>(1.5, 12.0)) * 6.0) * 0.02;
+    } else if (variant < 1.5) {
+        return -max(lines(q.x, 0.8, 0.03, fw), lines(q.y, 0.8, 0.03, fw)) * 0.5 + noise(q * 30.0) * 0.03;
+    } else if (variant < 2.5) {
+        return -max(lines(q.x, 0.6, 0.02, fw), lines(q.y, 0.6, 0.02, fw)) * 0.6;
+    } else if (variant < 3.5) {
+        return noise(q * 7.0) * 0.12 + noise(q * 31.0) * 0.06 - smoothstep(0.85, 0.95, noise(q * 13.0)) * 0.1;
+    } else if (variant < 4.5) {
+        return hash2(floor(q * 90.0)) * 0.08 + noise(q * 25.0) * 0.08;
+    }
+    return 0.0;
+}
+/// a wall's height (mortar set back, boards' joints, panels' bevels)
+fn wall_h(a: vec2<f32>, variant: f32, fw: f32) -> f32 {
+    if (variant > 0.5 && variant < 1.5) {
+        let row = floor(a.y / 0.16);
+        let bx = a.x / 0.42 + row * 0.5;
+        let mortar = max(lines(a.y, 0.16, 0.014, fw), lines(bx * 0.42, 0.42, 0.014, fw));
+        return -mortar * 0.6 + noise(a * 22.0) * 0.08;
+    } else if (variant < 2.5) {
+        return -lines(a.x, 0.22, 0.01, fw) * 0.5 + sin(a.y * 30.0 + noise(a * 4.0) * 5.0) * 0.01;
+    } else if (variant < 3.5) {
+        return noise(a * 30.0) * 0.04 + noise(a * 90.0) * 0.02;
+    } else if (variant < 4.5) {
+        let f = fract(a / 0.7);
+        let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+        return smoothstep(0.0, 0.08, edge) * 0.4 + noise(a * 60.0) * 0.05;
+    }
+    return 0.0;
 }
 
 fn fogged(c: vec3<f32>, dist: f32) -> vec3<f32> {
@@ -270,6 +363,9 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
     let fwq = max(fq.x, fq.y);
     let fwa = max(length(fwidth(i.w.xy)), length(fwidth(i.w.zy)));
     let fwl = length(fwidth(i.l));
+    // (how fast the normal turns across a pixel: a highlight on a curve finer than that is
+    // widened rather than left to sparkle)
+    let nfw = length(fwidth(i.n));
     let v = normalize(u.eye.xyz - i.w);
     let dist = length(u.eye.xyz - i.w);
     var n = normalize(i.n);
@@ -289,9 +385,40 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
     var albedo = i.color.rgb;
     var spec = i.p.z;
     var extra = vec3<f32>(0.0);
+    // the surface's material maps: roughness (from the part's shininess unless a pattern says
+    // otherwise), metalness, occlusion (baked, cavities, the fighters' bodies nearby)
+    var rough = clamp(1.0 - sqrt(max(spec, 0.0)) * 0.85, 0.12, 0.95);
+    var metallic = 0.0;
+    var ao = i.ao;
     if (mode > 0.5 && mode < 1.5) {
         // floors, in world x and z
         let q = i.w.xz;
+        // (relief: the height's slope by central differences bends the normal; grooves are cavities)
+        let e = 0.004;
+        let h0 = floor_h(q, variant, fwq);
+        let hx = floor_h(q + vec2<f32>(e, 0.0), variant, fwq) - floor_h(q - vec2<f32>(e, 0.0), variant, fwq);
+        let hz = floor_h(q + vec2<f32>(0.0, e), variant, fwq) - floor_h(q - vec2<f32>(0.0, e), variant, fwq);
+        if (n.y > 0.5) {
+            n = normalize(n + vec3<f32>(-hx, 0.0, -hz) * (0.012 / (2.0 * e)));
+        }
+        ao *= clamp(1.0 + h0 * 0.8, 0.35, 1.0) * fighters_ao(i.w, n);
+        if (variant < 0.5) {
+            // varnished boards: glossy, the grain duller, the gaps raw
+            rough = 0.32 + 0.25 * noise(q * vec2<f32>(2.0, 18.0)) + 0.5 * max(-h0, 0.0);
+        } else if (variant < 1.5) {
+            rough = 0.45 + 0.2 * noise(q * 3.0) + 0.4 * max(-h0, 0.0);
+        } else if (variant < 2.5) {
+            // the raised floor's steel tiles
+            rough = 0.38 + 0.15 * noise(q * 9.0);
+            metallic = 0.6;
+        } else if (variant < 3.5) {
+            // concrete: dry and rough, its stains wet and glossy
+            rough = mix(0.88, 0.3, smoothstep(0.62, 0.8, noise(q * 0.35 + 9.0)));
+        } else if (variant < 4.5) {
+            rough = 1.0; // carpet
+        } else {
+            rough = 0.06; // black glass
+        }
         if (variant < 0.5) {
             // boards: rows along x, joints staggered
             let row = floor(q.y / 0.3);
@@ -325,8 +452,22 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
     } else if (mode > 4.5 && mode < 5.5) {
         // walls: their pattern in the plane they face
         var a: vec2<f32>;
-        if (abs(n.z) > 0.5) { a = i.w.xy; } else if (abs(n.x) > 0.5) { a = i.w.zy; } else { a = i.w.xz; }
+        var tx: vec3<f32>;
+        var ty: vec3<f32>;
+        if (abs(n.z) > 0.5) { a = i.w.xy; tx = vec3<f32>(1.0, 0.0, 0.0); ty = vec3<f32>(0.0, 1.0, 0.0); }
+        else if (abs(n.x) > 0.5) { a = i.w.zy; tx = vec3<f32>(0.0, 0.0, 1.0); ty = vec3<f32>(0.0, 1.0, 0.0); }
+        else { a = i.w.xz; tx = vec3<f32>(1.0, 0.0, 0.0); ty = vec3<f32>(0.0, 0.0, 1.0); }
         let fw = fwa;
+        let e = 0.004;
+        let h0 = wall_h(a, variant, fw);
+        let hx = wall_h(a + vec2<f32>(e, 0.0), variant, fw) - wall_h(a - vec2<f32>(e, 0.0), variant, fw);
+        let hy = wall_h(a + vec2<f32>(0.0, e), variant, fw) - wall_h(a - vec2<f32>(0.0, e), variant, fw);
+        n = normalize(n - (tx * hx + ty * hy) * (0.012 / (2.0 * e)));
+        ao *= clamp(1.0 + h0 * 0.8, 0.4, 1.0) * fighters_ao(i.w, n);
+        if (variant > 0.5 && variant < 1.5) { rough = 0.92; }
+        else if (variant < 2.5) { rough = 0.55 + 0.2 * noise(a * vec2<f32>(4.0, 30.0)); }
+        else if (variant < 3.5) { rough = 0.9; }
+        else if (variant < 4.5) { rough = 1.0; }
         if (variant < 0.5) {
             // a town's lit windows
             if (abs(n.y) < 0.5) {
@@ -355,6 +496,7 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
                 let glass = mix(vec3<f32>(0.16, 0.22, 0.3), vec3<f32>(0.4, 0.5, 0.62), hash2(floor(a / vec2<f32>(0.6, 0.75))) * 0.5);
                 albedo = mix(albedo, glass, win);
                 spec = spec + win * 0.8;
+                rough = mix(rough, 0.05, win);
             }
         } else {
             // acoustic panels
@@ -406,7 +548,7 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
         let mottle = noise(i.l.xy * 70.0 + i.l.zz * 50.0);
         // (creases: dark lines where folds meet)
         let crease = 1.0 - smoothstep(0.0, 0.07, abs(noise(vec2<f32>(i.l.x * 9.0 + i.l.y * 2.0, i.l.z * 9.0 + i.l.y * 6.0)) - 0.5));
-        var k = (0.84 + 0.32 * fold) * (0.94 + 0.12 * mottle) * (1.0 + 0.22 * weave * fine) * (1.0 - 0.28 * crease);
+        var k = (0.91 + 0.18 * fold) * (0.94 + 0.12 * mottle) * (1.0 + 0.22 * weave * fine) * (1.0 - 0.28 * crease);
         if (code > 4.5 && code < 5.5) {
             // (denim fades where it's worn: the fronts of the thighs, the knees)
             let wear = smoothstep(0.45, 0.85, noise(vec2<f32>(i.l.y * 7.0, i.l.z * 7.0 + i.l.x * 3.0)));
@@ -414,36 +556,65 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
             albedo = mix(albedo, vec3<f32>(0.75, 0.76, 0.78), fleck * 0.18 * fine);
         }
         albedo = albedo * k;
-        n = normalize(n + (vec3<f32>(noise(i.l.xy * 26.0), noise(i.l.yz * 26.0), noise(i.l.zx * 26.0)) - 0.5) * 0.35);
+        n = normalize(n + (vec3<f32>(noise(i.l.xy * 26.0), noise(i.l.yz * 26.0), noise(i.l.zx * 26.0)) - 0.5) * 0.3);
+        // (each fabric's roughness; the weave's hollows and the creases are cavities)
         if (code > 2.5 && code < 3.5) {
             sheen = 1.0; // (satin, nylon: a sheen along the cloth)
+            rough = 0.34;
+        } else if (code > 4.5 && code < 5.5) {
+            rough = 0.82;
+        } else if (code > 6.5) {
+            rough = 0.78;
+        } else {
+            rough = 0.92;
         }
+        ao *= (1.0 - 0.15 * max(-weave, 0.0) * fine) * (1.0 - 0.15 * crease);
     }
     var c: vec3<f32>;
     if (mode > 7.5 && mode < 8.5) {
         // hair: fine strands down its fall, and a sheen across them (Kajiya-Kay)
         let streak = noise(vec2<f32>(atan2(i.l.z, i.l.x) * 46.0 + i.l.y * 3.0, i.l.y * 5.0)) * 0.6 + noise(vec2<f32>(atan2(i.l.z, i.l.x) * 140.0, i.l.y * 11.0)) * 0.4;
         let hair_albedo = albedo * (0.62 + 0.6 * streak);
-        c = shade(i.w, n, v, hair_albedo, 0.0);
+        c = pbr(i.w, n, v, hair_albedo, 0.6, 0.0, 0.046, ao, 0.3);
         let along = normalize(vec3<f32>(0.0, 1.0, 0.0) - n * n.y + vec3<f32>(0.0001, 0.0, 0.0));
         let hk = normalize(u.key_dir.xyz + v);
         let th = dot(along, hk);
         let sheen = pow(sqrt(max(1.0 - th * th, 0.0)), 70.0);
-        c += u.key.rgb * sheen * 0.4 * (hair_albedo + vec3<f32>(0.12)) * (0.7 + 0.6 * streak);
+        c += u.key.rgb * sheen * 0.4 * (hair_albedo + vec3<f32>(0.12)) * (0.7 + 0.6 * streak) * ao;
         albedo = hair_albedo;
     } else if (mode > 5.5 && mode < 6.5) {
-        c = skin(i.w, n, v, albedo, spec);
+        // skin: a dielectric with oily, uneven pores; light scattered under it warms the shadow's edge
+        let pores = noise(i.l.xy * 260.0 + i.l.zz * 190.0);
+        c = pbr(i.w, n, v, albedo, 0.42 + 0.16 * pores, 0.0, 0.028, ao, 0.35) * 0.95;
+        let sd = dot(n, u.key_dir.xyz);
+        c += albedo * vec3<f32>(0.9, 0.25, 0.12) * u.key.rgb * smoothstep(-0.45, 0.1, sd) * (1.0 - smoothstep(0.1, 0.6, sd)) * 0.6 * ao;
+        for (var li = 0; li < 8; li++) {
+            let lp = u.lights[li];
+            let ld = normalize(lp.xyz - i.w);
+            let att = pow(clamp(1.0 - length(lp.xyz - i.w) / max(lp.w, 0.001), 0.0, 1.0), 2.0) * u.light_cols[li].w;
+            let dd = dot(n, ld);
+            c += albedo * vec3<f32>(0.9, 0.25, 0.12) * u.light_cols[li].rgb * att * smoothstep(-0.45, 0.1, dd) * (1.0 - smoothstep(0.1, 0.6, dd)) * 0.4 * ao;
+        }
     } else if (mode > 6.5 && mode < 7.5) {
-        c = metal(i.w, n, v, albedo, spec);
+        // metal: its colour is its reflection; finer polish the shinier, brushed and scuffed
+        let brush = noise(vec2<f32>(i.l.x * 6.0 + i.l.z * 6.0, i.l.y * 160.0)) * 0.6 + noise(i.l.xy * 45.0 + i.l.zz * 30.0) * 0.4;
+        let mrough = clamp(0.34 - spec * 0.13, 0.13, 0.45) * (0.8 + 0.4 * brush);
+        c = pbr(i.w, n, v, albedo, sqrt(mrough * mrough + min(nfw * nfw * 0.5, 0.2)), 1.0, 0.04, ao, 0.0);
     } else {
-        c = shade(i.w, n, v, albedo, spec);
+        c = pbr(i.w, n, v, albedo, sqrt(rough * rough + min(nfw * nfw * 0.5, 0.2)), metallic, 0.04, ao, 0.25);
     }
     if (sheen > 0.0) {
         let along = normalize(vec3<f32>(0.0, 1.0, 0.0) - n * n.y + vec3<f32>(0.0001, 0.0, 0.0));
         let hk = normalize(u.key_dir.xyz + v);
         let th = dot(along, hk);
-        c += u.key.rgb * pow(sqrt(max(1.0 - th * th, 0.0)), 24.0) * 0.35 * (albedo + vec3<f32>(0.2));
+        c += u.key.rgb * pow(sqrt(max(1.0 - th * th, 0.0)), 24.0) * 0.35 * (albedo + vec3<f32>(0.2)) * ao;
     }
+    if (mode > 8.5) {
+        // (cloth's sheen: fibres catch light at grazing angles)
+        c += albedo * hemi(n) * pow(1.0 - max(dot(n, v), 0.0), 4.0) * 0.35 * ao;
+    }
+    // (a hit's flash)
+    c += albedo * u.key_dir.w;
     c += albedo * i.p.x + extra;
     c = fogged(c, dist);
     var a = i.color.a;

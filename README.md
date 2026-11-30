@@ -65,7 +65,9 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   "[bot]"…, and a generic account rather than a person: "Admin", "root", "Your Name", "ubuntu",
   "jenkins"…) fights as a humanoid robot (shells in two paints over metal actuators, and one of
   four heads: a helmet with a visor, one big eye, a box with two eyes, a glass dome), marked 🤖; one near the top of the history's leaderboard (top 3, or a tenth of the
-  commits) is an elite chrome battle endoskeleton with red eyes, marked 🦾; an "Agent …" wears a
+  commits) is an elite chrome battle endoskeleton with red eyes, marked 🦾 (built like a human
+  skeleton in alloy: femurs, tibias and fibulas, a ribcage of curved ribs, vertebrae, clavicles and
+  shoulder blades, a radius and ulna, a hinged jaw; hydraulics where the muscles would be); an "Agent …" wears a
   black suit and sunglasses (🕶️). A human's body is one skinned mesh, made for their look
   (`core/src/fighter_body.rs`): in sections (the torso, each arm, each leg, the head), each a set
   of shapes on the skeleton's bones (tapered limbs; the muscles as they lie: quads with the
@@ -92,7 +94,16 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   joints are driven by hydraulic pistons pinned at both ends (hip, knee, ankle, shoulder, elbow):
   a barrel on one, a chromed rod sliding out of it to the other, so each one strokes in and out
   as its joint bends. Skin and
-  metal have their own shading (light under the skin; chrome's reflections).
+  metal have their own shading (light under the skin; chrome's reflections). Everything is lit
+  physically (GGX, Smith, Schlick: each surface's roughness and metalness; the ambient from the
+  room's sky and ground, its reflections blurred by the roughness, the lamps in them), with
+  procedural material maps: roughness, bumps and cavities for each floor (varnished boards,
+  steel tiles, concrete with wet stains, carpet), wall (recessed mortar, panels' bevels), fabric
+  (its weave and creases), skin (pores) and metal (brushed). Ambient occlusion: baked into each
+  body's vertices from its distance field (armpits, under the chin, between the legs), the
+  fighters' bodies as spheres darkening the floor and walls near them, and the cavities of the
+  materials; it shuts out reflections as well (specular occlusion). Bodies keep an athlete's
+  proportions: shoulders about a quarter of the height across, the pelvis as wide as the ribs.
   They move like fighters: feet planted by inverse kinematics (a two-bone solve per leg; the
   hips drop where a foot couldn't reach), a walking gait where they move (each foot planted 60%
   of the cycle, the body rising over it and dipping when both are down), bobbing and weaving and
