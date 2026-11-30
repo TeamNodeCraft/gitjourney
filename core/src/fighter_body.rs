@@ -562,10 +562,10 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
     if outfit != 3 {
         // (the thigh's top and bottom widths, below the knee's, where the hem is)
         let (tw0, tw1, sw0, sw1, end) = match outfit {
-            0 | 1 => (0.29, 0.23, 0.22, 0.24, -0.37),
-            2 => (0.27, 0.215, 0.2, 0.205, -0.385),
-            5 => (0.255, 0.19, 0.17, 0.155, -0.405),
-            99 => (0.235, 0.18, 0.165, 0.158, -0.415),
+            0 | 1 => (0.25, 0.21, 0.22, 0.24, -0.37),
+            2 => (0.235, 0.195, 0.2, 0.205, -0.385),
+            5 => (0.225, 0.18, 0.17, 0.155, -0.405),
+            99 => (0.215, 0.17, 0.165, 0.158, -0.415),
             _ => (0.27, 0.3, 0.0, 0.0, -0.23),
         };
         for i in 0..2 {
@@ -575,8 +575,10 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
             } else {
                 out.push(garment(
                     vec![
-                        limb_shape(th, 0.03, -0.44, tw0 * b, tw1 * b, bottom, bottom_m),
-                        blob(th, [0.022, -0.18, 0.0], [tw0 * 0.9 * b, 0.32, tw0 * 0.86 * b], bottom, bottom_m),
+                        // (from below the hip's joint: a tube's top above it swings out behind the
+                        // seat as the leg goes back; the seat covers the hip itself)
+                        limb_shape(th, -0.03, -0.44, tw0 * b, tw1 * b, bottom, bottom_m),
+                        blob(th, [0.022, -0.2, 0.0], [tw0 * 0.76 * b, 0.3, tw0 * 0.74 * b], bottom, bottom_m),
                         limb_shape(sh, 0.04, end - 0.06, sw0 * b, sw1 * b, bottom, bottom_m),
                     ],
                     vec![hem(sh, end)],
@@ -584,9 +586,13 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
                 ));
             }
         }
-        let mut seat = vec![blob(B_HIP, [0.0, 0.03, 0.0], [0.29 * b, 0.25, 0.39 * b], bottom, bottom_m)];
+        // (the seat follows the hips and the glutes under it, a little looser: not one round ball)
+        let mut seat = vec![blob(B_HIP, [0.01, 0.03, 0.0], [0.25 * b, 0.24, 0.37 * b], bottom, bottom_m)];
+        for z in [-1.0f32, 1.0] {
+            seat.push(blob(B_HIP, [-0.06, -0.03, z * 0.07 * b], [0.145 * b, 0.18, 0.155 * b], bottom, bottom_m));
+        }
         if outfit == 4 {
-            seat.push(blob(B_HIP, [0.0, 0.1, 0.0], [0.29 * b, 0.075, 0.385 * b], trim, M_KNIT)); // (the waistband)
+            seat.push(blob(B_HIP, [0.01, 0.1, 0.0], [0.255 * b, 0.075, 0.37 * b], trim, M_KNIT)); // (the waistband)
         }
         out.push(garment(seat, Vec::new(), 0.012));
     }
