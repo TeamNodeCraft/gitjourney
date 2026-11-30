@@ -126,6 +126,7 @@ function begin(a, b) {
   el('gf-name2').textContent = label(b);
   el('gf-pick').hidden = true;
   el('gf-controls').hidden = false;
+  el('gf-stage').focus({ preventScroll: true });
   syncPlay();
 }
 
@@ -154,7 +155,8 @@ function backToPicker() {
 
 function syncPlay() {
   const on = !!arena?.playing();
-  el('gf-play').textContent = on ? 'Pause' : 'Play';
+  el('gf-play').textContent = on ? '❚❚' : '▶';
+  el('gf-play').setAttribute('aria-label', on ? 'Pause' : 'Play');
   el('gf-play').setAttribute('aria-pressed', String(on));
 }
 
@@ -313,6 +315,7 @@ export function initFighter() {
   el('gf-speed').addEventListener('change', (e) => arena?.set_speed(+e.target.value));
   el('gf-scrub').addEventListener('input', (e) => { arena?.seek(+e.target.value); shownCaption = -2; });
   el('gf-new').addEventListener('click', backToPicker);
+  initFullscreen();
   const c = el('gf-canvas');
   let down = null;
   c.addEventListener('pointerdown', (e) => { down = e.clientX; c.setPointerCapture(e.pointerId); });
@@ -321,6 +324,97 @@ export function initFighter() {
   c.addEventListener('dblclick', () => arena?.reset_view());
   new IntersectionObserver((es) => { visible = es[0].isIntersecting; audioPause(!visible || document.hidden); kick(); }).observe(el('gf-stage'));
   document.addEventListener('visibilitychange', () => audioPause(!visible || document.hidden));
+}
+
+// ------------------------------------------------------------ full screen, keys, the bar hiding
+
+const fsElement = () => document.fullscreenElement ?? document.webkitFullscreenElement ?? null;
+// (where the browser won't go full screen (an embedded browser, a refusal), the arena fills the
+// window instead)
+let filled = false;
+let syncFs = () => {};
+const isFull = () => fsElement() === el('gf-stage') || filled;
+
+function setFilled(on) {
+  filled = on;
+  el('gf-stage').classList.toggle('gf-filled', on);
+  document.documentElement.classList.toggle('gf-filling', on);
+  syncFs();
+}
+
+function toggleFullscreen() {
+  const stage = el('gf-stage');
+  if (fsElement()) (document.exitFullscreen ?? document.webkitExitFullscreen)?.call(document);
+  else if (filled) setFilled(false);
+  else {
+    const req = stage.requestFullscreen ?? stage.webkitRequestFullscreen;
+    if (!req) { setFilled(true); return; }
+    try { Promise.resolve(req.call(stage)).catch(() => setFilled(true)); } catch { setFilled(true); }
+  }
+}
+
+/** One move along (or back) through the fight, paused there. */
+function stepMove(d) {
+  if (!arena || !fighting) return;
+  if (arena.playing()) { arena.set_playing(false); syncPlay(); }
+  const s = el('gf-scrub');
+  const i = Math.max(0, Math.min(+s.max, +s.value + d));
+  s.value = String(i);
+  arena.seek(i);
+  shownCaption = -2;
+}
+
+function initFullscreen() {
+  const stage = el('gf-stage');
+  const fs = el('gf-fs');
+  el('gf-fs').addEventListener('click', toggleFullscreen);
+  const sync = () => {
+    const on = isFull();
+    fs.setAttribute('aria-label', on ? 'Leave full screen' : 'Full screen');
+    fs.title = on ? 'Leave full screen (F, Esc)' : 'Full screen (F)';
+    fs.innerHTML = on
+      ? '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 1v4H1M13 5H9V1M9 13V9h4M1 9h4v4"/></svg>'
+      : '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M1 5V1h4M9 1h4v4M13 9v4H9M5 13H1V9"/></svg>';
+    if (!on) stage.classList.remove('idle');
+    wake();
+  };
+  syncFs = sync;
+  document.addEventListener('fullscreenchange', sync);
+  document.addEventListener('webkitfullscreenchange', sync);
+  // (in full screen, the bar and the cursor hide while the mouse rests and a fight plays)
+  let idleTimer = 0;
+  function wake() {
+    stage.classList.remove('idle');
+    clearTimeout(idleTimer);
+    if (!isFull()) return;
+    idleTimer = setTimeout(() => {
+      const busy = stage.querySelector('#gf-dock:hover, #gf-dock :focus, .gf-card:hover');
+      if (isFull() && fighting && arena?.playing() && !busy) stage.classList.add('idle');
+      else wake();
+    }, 2500);
+  }
+  stage.addEventListener('pointermove', wake);
+  stage.addEventListener('pointerdown', wake);
+  // keys, while the arena has the focus (a click gives it) or fills the screen
+  stage.addEventListener('pointerdown', (e) => { if (e.target === el('gf-canvas')) stage.focus({ preventScroll: true }); });
+  stage.addEventListener('keydown', (e) => {
+    if (e.target.matches('select, input') && e.key !== 'f' && e.key !== 'F') return;
+    if (e.key === ' ' || e.key === 'k') {
+      if (!arena || !fighting) return;
+      e.preventDefault();
+      arena.set_playing(!arena.playing());
+      syncPlay();
+    } else if (e.key === 'Escape' && filled) {
+      setFilled(false);
+    } else if (e.key === 'f' || e.key === 'F') {
+      e.preventDefault();
+      toggleFullscreen();
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      stepMove(e.key === 'ArrowRight' ? 1 : -1);
+    }
+    wake();
+  });
 }
 
 /** A new repository: back to the panel's start. */

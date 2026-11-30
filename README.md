@@ -86,7 +86,11 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   bell; a clock, crickets and a passing car at 3 a.m.; the gaming rig's fans, coil whine, clicky
   keys and chat pings; a breeze, gulls and a far foghorn on the rooftop over the bay); and music made from a chord progression in a
   style for each room (techno, dark, lo-fi, synthwave, an arcade theme). Sound and Music switch off
-  separately; nothing plays before a click. `cargo run --release -p gitjourney-core --example fight < log` replays a `git log` (see
+  separately; nothing plays before a click. Everything is in the arena: a "choose your fighters"
+  card over it before the fight, then a bar along its bottom (play, the scrubber, speed, new fight,
+  room, sound, music, full screen, which falls back to filling the window where the browser won't
+  go full screen; in it the bar hides while the mouse rests). Keys: Space plays or pauses, ← → step
+  through the moves, F goes full screen, Esc leaves it. `cargo run --release -p gitjourney-core --example fight < log` replays a `git log` (see
   `core/examples/fight.rs`) through the rules.
 - **Project timeline:** commits per day (7-day average) wherever GitHub's daily data covers the
   view (the last 12 months), else per week (4-week average); lines added and removed, releases,
