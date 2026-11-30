@@ -633,3 +633,26 @@ fn small_repo_has_zero_wasted_map_requests() {
     let reqs = hub.requests.get();
     assert!(reqs <= 3, "60-commit repo took {reqs} requests (expected <= 3)");
 }
+
+#[test]
+fn a_heavy_diff_repo_splits_its_chunks_up_front() {
+    // (as tangency-labs/solidcore: big diffs, so GitHub refuses (422) any patch of more than a
+    // couple of hundred commits; once one chunk is refused, the rest split before asking)
+    let hub = Rc::new(graph(3000, 17));
+    {
+        let mut r = hub.rules.borrow_mut();
+        r.refuse_over = 180;
+        r.polls = 2;
+    }
+    let p = load(&hub);
+    assert!(p.done && p.failed.is_none(), "{p:?}");
+    check_all(&hub);
+    let (reqs, patches) = (hub.requests.get(), hub.patches.get());
+    eprintln!("heavy-diff repo: {reqs} requests, {patches} patches");
+    assert!(reqs <= budget(hub.nodes.len() as u32), "{reqs} requests");
+    // (again: all from the device, no patch)
+    hub.patches.set(0);
+    load(&hub);
+    check_all(&hub);
+    assert_eq!(hub.patches.get(), 0);
+}

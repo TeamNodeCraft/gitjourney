@@ -922,15 +922,18 @@ pub struct Episode {
 
 /// how long a fight can pause and still be the same fight
 pub const EPISODE_GAP_S: f64 = 21.0 * 86400.0;
-/// the fewest exchanges that make a fight (each side landing at least one)
-pub const EPISODE_MIN: u32 = 3;
+/// the fewest exchanges that make a fight
+pub const EPISODE_MIN: u32 = 4;
+/// the fewest blows each side must land: one reply and it's over (a 2–1, a 5–1) is a merge
+/// conflict sorted out, not a fight
+pub const EPISODE_MIN_HITS: u32 = 2;
 /// A pair fight's most exchanges: a longer run carries on as their next fight (a busy repository
 /// gives many fights a few minutes long, not one that lasts an hour).
 pub const EPISODE_MAX: u32 = 60;
 
 /// The fights in a history, oldest first: each run of exchanges between the same two authors
 /// (one changing or deleting files the other touched last) with no pause over three weeks,
-/// three exchanges at least and both sides landing one. Lockfiles don't count.
+/// four exchanges at least and each side landing two. Lockfiles don't count.
 /// Files everyone's builds rewrite (lockfiles): changing one isn't taking on anyone's work.
 fn churn(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -1075,7 +1078,7 @@ pub fn find_fights(h: &History) -> Vec<Episode> {
     let mut done: Vec<Episode> = Vec::new();
     let close = |o: Open, done: &mut Vec<Episode>| {
         let mut e = o.e;
-        if e.exchanges >= EPISODE_MIN && e.hits[0] > 0 && e.hits[1] > 0 {
+        if e.exchanges >= EPISODE_MIN && e.hits.iter().all(|&h| h >= EPISODE_MIN_HITS) {
             let mut f: Vec<(u32, u32)> = o.files.into_iter().collect();
             f.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
             f.truncate(5);
@@ -1173,6 +1176,42 @@ fn ry(m: &M4, a: f32) -> M4 {
     t[10] = c;
     mul(m, &t)
 }
+/// A turn of `a` about the unit `axis` (through the origin).
+fn axis_turn(axis: V3, a: f32) -> M4 {
+    let (s, c) = a.sin_cos();
+    let t = 1.0 - c;
+    let [x, y, z] = axis;
+    [
+        t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0.0,
+        t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0.0,
+        t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+/// The upper arm's turn from the torso: as a rig's shoulder is driven, a swing, the shortest turn
+/// to the direction the pose points it, with no roll of its own about the arm, from the arm as
+/// raised forward at the bind pose's hang out to the side (MakeHuman's A-pose, 0.69). Built straight from the two angles (out, then forward)
+/// it rolled the arm about itself as it rose, by as much as 80° raised forward and out (and the
+/// skin blended with the shoulder spun round it).
+fn arm_swing(side: f32, flex: f32, abd: f32) -> M4 {
+    // (up to the bind's 0.69 out, the two angles as they are: the arm swung forward in its own
+    // plane, the elbow bending in it, as the blows' inverse kinematics solve it; beyond, swung on
+    // from there)
+    let rest = rz(&rx(&I4, -side * abd.min(0.69)), flex);
+    let posed = rz(&rx(&I4, -side * abd), flex);
+    let down = |m: &M4| [-m[4], -m[5], -m[6]];
+    let (d0, d1) = (down(&rest), down(&posed));
+    let axis = cross(d0, d1);
+    let s = len3(axis);
+    let c = dot3(d0, d1).clamp(-1.0, 1.0);
+    if s < 1e-6 {
+        // (straight on: the rest; straight back the other way: about the forward axis)
+        return if c > 0.0 { rest } else { mul(&axis_turn([1.0, 0.0, 0.0], std::f32::consts::PI), &rest) };
+    }
+    mul(&axis_turn(mul3(axis, 1.0 / s), s.atan2(c)), &rest)
+}
+
 fn rx(m: &M4, a: f32) -> M4 {
     let (s, c) = a.sin_cos();
     let mut t = I4;
@@ -1525,6 +1564,63 @@ fn pick_technique(style: FightStyle, m: &Move) -> Technique {
     }
 }
 
+/// Where a pair fight's two stand as move `i` starts: the middle between them (along the line),
+/// how far apart they are (each that far from it), and how far off the line they've circled
+/// (fighter 0 that way, 1 the other). The fight moves about the room: a blow that lands drives the
+/// one it's at back, the other following them in (one blocked, a little; one ducked, hardly), so a
+/// run of blows pushes them across the floor until they're near the wall and circle off it; between
+/// exchanges they close in or back off, and circle. Worked out from the moves so far, so it's the
+/// same at any point the scrubber jumps to; a new round starts them from their marks again.
+fn ground(moves: &[Move], i: usize) -> (f32, f32, f32) {
+    const START: (f32, f32, f32) = (0.0, GAP, 0.0);
+    const ROOM: f32 = 1.05;
+    let i = i.min(moves.len());
+    if moves.get(i).is_some_and(|m| m.kind == Kind::Round) {
+        return START;
+    }
+    let (mut c, mut g, mut z) = START;
+    for (j, m) in moves[..i].iter().enumerate() {
+        if m.kind == Kind::Round {
+            (c, g, z) = START;
+            continue;
+        }
+        let r = |salt: u32| hash((j as u32).wrapping_mul(0x2F6B_1F31) ^ m.commit ^ salt) - 0.5;
+        let face = if m.w == 0 { 1.0 } else { -1.0 };
+        if m.kind.attack() {
+            c += face * if m.evade > 0 {
+                0.06
+            } else if m.block {
+                0.12
+            } else {
+                (0.2 + m.dmg as f32 / 90.0).min(0.5)
+            };
+        } else if m.kind == Kind::Fumble {
+            c -= face * 0.2;
+        } else {
+            c += r(1) * 0.4;
+        }
+        // (against the wall: off it, circling round the one pressing them)
+        if c.abs() > ROOM {
+            c = c.signum() * ROOM;
+            z += c.signum() * face * 0.18;
+        }
+        g = GAP * (0.88 + 0.34 * (r(2) + 0.5));
+        z = (z + r(3) * 0.3).clamp(-0.32, 0.32);
+    }
+    (c, g, z)
+}
+
+/// A punch to the belly instead of the head: about two in five of the plain punches and haymakers,
+/// the same ones each time the fight is played.
+fn body_blow(m: &Move, tech: Technique) -> bool {
+    let fist = match tech {
+        Technique::Standard => matches!(m.kind, Kind::Punch | Kind::Rebase),
+        Technique::HaymakerSmash => true,
+        _ => false,
+    };
+    fist && hash(m.commit.wrapping_mul(0x9E37_79B9).wrapping_add(m.n) ^ 0xB0D1) < 0.4
+}
+
 /// The back wall (or wrestling ring ropes) z-coordinate in each room for wall-slam throws.
 fn room_wall_z(room: usize) -> f32 {
     match room {
@@ -1558,6 +1654,8 @@ fn pose_of(name: &str) -> Pose {
         "special" => &[(LEAN, 0.28), (SHL, 1.55), (ELL, 0.1), (SHR, 1.55), (ELR, 0.1), (HIPL, 0.6), (KNL, -0.7), (HIPR, -0.5), (KNR, -0.1), (CROUCH, 0.2)],
         "windup" => &[(LEAN, -0.1), (SHL, -0.4), (ELL, 1.9), (SHR, -0.5), (ELR, 1.9), (CROUCH, 0.3), (TWIST, 0.5), (HIPL, 0.5), (KNL, -0.7)],
         "super" => &[(Y, 0.9), (LEAN, -0.15), (SHR, 2.95), (ELR, 0.15), (SHL, 0.6), (ELL, 1.6), (HIPL, 1.0), (KNL, -1.5), (HIPR, 0.2), (KNR, -0.6), (TWIST, -0.4)],
+        // (winded: a blow to the belly folds them over it, arms in round it, head down)
+        "gut" => &[(LEAN, 0.62), (CROUCH, 0.28), (SHL, 1.15), (ELL, 2.3), (SHR, 1.05), (ELR, 2.4), (NOD, -0.4), (HIPL, 0.35), (KNL, -0.35), (HIPR, -0.1), (KNR, -0.25)],
         "hit" => &[(LEAN, -0.55), (SHL, -0.3), (ELL, 0.6), (SHR, -0.2), (ELR, 0.5), (HIPL, 0.2), (KNL, -0.1), (CROUCH, 0.1)],
         "block" => &[(LEAN, 0.05), (CROUCH, 0.2), (SHL, 1.95), (ELL, 2.5), (SHR, 1.85), (ELR, 2.6)],
         "duck" => &[(CROUCH, 0.85), (LEAN, 0.5), (TWIST, 0.2), (SHL, 1.75), (ELL, 2.45), (SHR, 1.6), (ELR, 2.55)],
@@ -1590,14 +1688,17 @@ fn shoulder_rhythm(shw: f32, side: f32, flex: f32, abd: f32) -> (M4, M4, V3) {
     let sc = [0.065, 0.573, side * 0.03];
     // (the arm's rise from hanging, whichever way it's raised)
     let rise = (flex.cos() * abd.cos()).clamp(-1.0, 1.0).acos();
-    let past = (rise - 0.45).max(0.0);
-    // Smoothly cap clavicle/scapula elevation and share a fraction of forward flexion into the
-    // scapula so B_SCAP stays an aligned kinematic bridge between B_TORSO and B_UPPER (preventing
-    // orthogonal X/Z dual-quaternion twisting or armpit collapse when arms are raised overhead).
-    let lift = (0.18 * past).min(0.32);
+    // (the scapulohumeral rhythm: past the bind pose's hang (MakeHuman's A-pose, 0.69 rad out),
+    // the blade turns upward by nearly half as much again as the arm rises, about 50° with the arm
+    // overhead, and the collarbone lifts; the arm's own joint does the rest. As a rig shares a big
+    // raise along its chain: no two bones the skin blends between end up far apart, which is what
+    // ballooned the armpit and the lats into wings)
+    let up = (rise - 0.69).max(0.0);
+    let frontal = abd.abs() / (abd.abs() + flex.max(0.0) + 1e-3);
+    let lift = (0.04 + 0.14 * up).min(0.36);
     let forward = (0.10 * flex.clamp(-0.4, 2.4)).clamp(-0.08, 0.24);
-    let blade_abd = (0.14 * abd.clamp(0.0, 2.8) + 0.08 * past).min(0.28);
-    let blade_flex = (0.16 * flex.clamp(-0.5, 2.6)).clamp(-0.08, 0.38);
+    let blade_abd = (0.12 + 0.45 * up * frontal).min(0.95);
+    let blade_flex = ((0.16 * flex.clamp(-0.5, 2.6)).clamp(-0.08, 0.38) + 0.3 * up * (1.0 - frontal)).min(0.7);
     let clav = ry(&rx(&tr(&I4, sc[0], sc[1], sc[2]), -side * lift), side * forward);
     let tip = sub(acromion, sc);
     let scap = rz(&rx(&tr(&clav, tip[0], tip[1], tip[2]), -side * blade_abd), blade_flex);
@@ -1736,37 +1837,64 @@ fn between_blows(style: u8, sway: f32, tempo: f32, t: f32, f: f32, face: f32, x:
 fn walk_in(style: u8, k: f32, side: f32, p: &mut Pose) -> (f32, f32) {
     let k = k.clamp(0.0, 1.0);
     let arc = (k * PI).sin();
+    // Keep a natural athletic knee bend during the walk-in (never straightening/locking the knees)
+    let upright = arc * (1.0 - ease(((k - 0.72) / 0.28).clamp(0.0, 1.0)));
     match style % MOVES {
-        // (bobbing in)
+        // 0: composed stalk — steady, upright, hands rising into guard as they arrive
+        0 => {
+            p[LEAN] += 0.06 * arc;
+            p[SHL] -= 0.25 * upright;
+            p[SHR] -= 0.25 * upright;
+            (ease(k), 0.0)
+        }
+        // 1: boxer's shoulder roll — smooth 2-beat torso sway & rhythm
         1 => {
-            p[CROUCH] += 0.12 * (k * 7.0 * PI).sin().abs() * (1.0 - k);
+            let sway = (k * 2.0 * PI).sin() * arc;
+            p[TWIST] += 0.18 * sway;
+            p[SHL] += 0.14 * sway;
+            p[SHR] -= 0.14 * sway;
             (ease(k), 0.0)
         }
-        // (in on a curve)
-        2 => (ease(k), side * 0.45 * arc),
-        // (bouncing in)
+        // 2: curved ring-cut — clean arc with torso angled into the turn
+        2 => {
+            p[TWIST] -= side * 0.16 * arc;
+            (ease(k), side * 0.45 * arc)
+        }
+        // 3: loose swagger — relaxed arms swinging lower, snapping up into guard at the mark
         3 => {
-            p[Y] += 0.06 * (k * 6.0 * PI).sin().abs() * (1.0 - k * 0.5);
+            p[SHL] -= 0.55 * upright;
+            p[SHR] -= 0.55 * upright;
+            p[ELL] -= 0.65 * upright;
+            p[ELR] -= 0.65 * upright;
+            p[TWIST] += 0.14 * (k * 2.0 * PI).sin() * upright;
             (ease(k), 0.0)
         }
-        // (a swagger: in, a pause, leaning back, then the rest)
+        // 4: slow-then-surge swagger — unhurried stroll, brief pause leaning back, then closes in
         4 => {
-            p[LEAN] -= 0.12 * arc;
-            (0.6 * ease((k / 0.45).min(1.0)) + 0.4 * ease(((k - 0.65) / 0.35).max(0.0)), 0.0)
+            p[LEAN] -= 0.11 * arc;
+            p[SHL] -= 0.35 * upright;
+            p[SHR] -= 0.35 * upright;
+            (0.6 * ease((k / 0.48).min(1.0)) + 0.4 * ease(((k - 0.64) / 0.36).max(0.0)), 0.0)
         }
-        // (in quick, short of the mark, a feint)
+        // 5: brisk entry + crisp jab feint on arrival
         5 => {
             let feint = bump(k, 0.7, 0.8, 0.95);
             p[SHR] += 0.7 * feint;
             p[ELR] -= 0.9 * feint;
             (ease((k / 0.7).min(1.0)), 0.0)
         }
-        // (round in a wide arc)
-        6 => (ease(k), side * 0.75 * arc),
-        // (weaving in)
+        // 6: wide prowling arc — heavyweight circling to center
+        6 => {
+            p[LEAN] += 0.05 * arc;
+            p[TWIST] -= side * 0.18 * arc;
+            (ease(k), side * 0.72 * arc)
+        }
+        // 7: smooth boxing slip-and-weave approach
         7 => {
-            p[TWIST] += 0.25 * (k * 3.0 * PI).sin() * (1.0 - k);
-            (ease(k), side * 0.2 * (k * 3.0 * PI).sin() * (1.0 - k))
+            let weave = (k * 2.0 * PI).sin() * arc;
+            p[TWIST] += 0.22 * weave;
+            p[LEAN] += 0.08 * arc;
+            (ease(k), side * 0.18 * weave)
         }
         _ => (ease(k), 0.0),
     }
@@ -2369,7 +2497,9 @@ fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
     b[B_JAW] = tr(&rz(&tr(&head, hinge[0], hinge[1], hinge[2]), -0.3 * pose[JAW].clamp(0.0, 1.0)), -hinge[0], -hinge[1], -hinge[2]);
     for (i, side) in [(0usize, -1.0f32), (1, 1.0)] {
         let s = pose[SMILE].clamp(-1.0, 1.0);
-        let corner = if s >= 0.0 { [-0.007 * s, 0.02 * s, side * 0.013 * s] } else { [0.0, 0.014 * s, -side * 0.009 * s] };
+        // (a smile spreads the mouth more than it lifts it: lifted far, the corners rose past the
+        // gums and the mouth's dark inside showed; the upper lip's own lift is a shape, driver 14)
+        let corner = if s >= 0.0 { [-0.005 * s, 0.006 * s, side * 0.011 * s] } else { [0.0, 0.01 * s, -side * 0.007 * s] };
         b[B_MOUTH[i]] = tr(&head, corner[0], corner[1], corner[2]);
         let w = pose[BROW].clamp(-1.0, 1.0);
         b[B_BROW[i]] = tr(&head, 0.004 * w, 0.017 * w, side * 0.008 * w.min(0.0));
@@ -2398,7 +2528,8 @@ fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
         b[B_CLAV[i]] = mul(&torso, &clav);
         b[B_SCAP[i]] = mul(&torso, &scap);
         // (the arm's direction as posed, from the joint wherever the shoulder has carried it)
-        let upper = rz(&rx(&tr(&torso, joint[0], joint[1], joint[2]), out), pose[si]);
+        let _ = out;
+        let upper = mul(&tr(&torso, joint[0], joint[1], joint[2]), &arm_swing(side, pose[si], pose[ai]));
         b[B_UPPER[i]] = upper;
         b[B_FORE[i]] = rz(&tr(&upper, 0.0, -0.29, 0.0), pose[ei]);
     }
@@ -2823,9 +2954,12 @@ fn draw_human(p: &mut Pen, r: &Rig, look: &Look, fit: Option<BodyFit>) {
             p.el(hd, [0.082, 0.009, z], [0.021, 0.0155, 0.024], mat([0.74, 0.72, 0.68], LIT, 0.8));
             p.el(hd, [0.0915, 0.009, z], [0.005, 0.0105, 0.0105], mat(iris_col, LIT, 1.1));
             p.el(hd, [0.0942, 0.009, z], [0.003, 0.0055, 0.0055], mat([0.012, 0.01, 0.01], LIT, 1.4));
-            let brow_m = mul(&r.place, &r.local[B_BROW[bi]]);
-            // Lower, fuller, straight-to-slightly-furrowed masculine brow sitting on the brow ridge
-            p.bx(&rx(&tr(&brow_m, 0.096, 0.034, z), z.signum() * 0.06), [0.0; 3], [0.016, 0.0115, 0.048], hair);
+            // (MakeHuman's faces have theirs painted on the skin, on their own brow ridge)
+            if fit.is_none() {
+                let brow_m = mul(&r.place, &r.local[B_BROW[bi]]);
+                // Lower, fuller, straight-to-slightly-furrowed masculine brow sitting on the brow ridge
+                p.bx(&rx(&tr(&brow_m, 0.096, 0.034, z), z.signum() * 0.06), [0.0; 3], [0.016, 0.0115, 0.048], hair);
+            }
         }
         if look.glasses {
             let frame = mat([0.03, 0.03, 0.035], METAL, 1.2);
@@ -3308,7 +3442,7 @@ fn draw_endo(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
 // (each fighter's distance from the centre at rest: close enough that a blow is a step in)
 const GAP: f32 = 0.85;
 /// a step's length: half a walk cycle covers it
-const STRIDE: f32 = 0.42;
+const STRIDE: f32 = 0.66;
 /// the leg's bones (the rig's): hip to knee, knee to ankle; the ankle's height above the sole
 const THIGH: f32 = 0.44;
 const SHIN: f32 = 0.44;
@@ -3351,6 +3485,8 @@ fn arm_ik(x: f32, y: f32) -> (f32, f32) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Aim {
     Punch,
+    /// a punch to the belly
+    Body,
     Both,
     Kick,
 }
@@ -3363,11 +3499,11 @@ fn aim_at(p: &mut Pose, spot: &Spot, rig_time: f32, height: f32, aim: Aim, targe
         return;
     }
     match aim {
-        Aim::Punch | Aim::Both => {
+        Aim::Punch | Aim::Body | Aim::Both => {
             // (the chest turned so the striking arm's shoulder is in line with the target (the arm
             // swings forward and back, not out): the twist that brings the target to the arm's
             // side of the chest, or for both arms to its middle, found by halving)
-            let side = if aim == Aim::Punch { shoulder_of(p) } else { 0.0 };
+            let side = if aim != Aim::Both { shoulder_of(p) } else { 0.0 };
             let off = |t: f32| {
                 let mut q = *p;
                 q[TWIST] = t;
@@ -3384,7 +3520,7 @@ fn aim_at(p: &mut Pose, spot: &Spot, rig_time: f32, height: f32, aim: Aim, targe
             }
             let bones = world_bones(spot, p, rig_time, height);
             let q = world(&invert(&bones[B_TORSO]), target);
-            let arms: &[(usize, usize, usize, f32)] = if aim == Aim::Punch { &[(SHR, ELR, ABR, 1.0)] } else { &[(SHL, ELL, ABL, -1.0), (SHR, ELR, ABR, 1.0)] };
+            let arms: &[(usize, usize, usize, f32)] = if aim != Aim::Both { &[(SHR, ELR, ABR, 1.0)] } else { &[(SHL, ELL, ABL, -1.0), (SHR, ELR, ABR, 1.0)] };
             for &(si, ei, ai, side) in arms {
                 // (from the arm's joint, which the shoulder carries as the arm rises: solved, the
                 // joint found for that, solved again)
@@ -3487,6 +3623,8 @@ fn drivers(p: &Pose, palm: f32, rig_time: f32) -> M4 {
     // 12,13: Triceps brachii extension (fires when arm extends straight out in a punch/push!)
     d[12] = c((1.0 - p[ELL] / 1.2) * (p[SHL] / 1.4));
     d[13] = c((1.0 - p[ELR] / 1.2) * (p[SHR] / 1.4));
+    // 14: The upper lip raised in a smile (its middle lifted off the front teeth)
+    d[14] = c(p[SMILE]);
     d
 }
 
@@ -3539,14 +3677,15 @@ fn hip_height(p: &Pose, rig_time: f32) -> f32 {
 fn footwork(p: &mut Pose, phase: f32, amount: f32, rig_time: f32) {
     let a = amount;
     let sn = phase.sin();
-    // (the upper body: a calm swing against the legs)
-    p[SHL] -= a * 0.12 * sn;
-    p[SHR] += a * 0.12 * sn;
-    p[TWIST] += a * 0.06 * sn;
-    p[LEAN] += a * 0.03;
-    // (the body rises over the planted foot and dips when both feet are down)
-    p[CROUCH] += a * 0.16;
-    p[Y] -= a * 0.055 * (2.0 * (phase - 0.31)).cos();
+    // (the upper body: a natural athletic counter-swing against the legs)
+    p[SHL] -= a * 0.20 * sn;
+    p[SHR] += a * 0.20 * sn;
+    p[TWIST] += a * 0.10 * sn;
+    p[LEAN] += a * 0.035;
+    // (fight-ready athletic stride: steady low center of gravity that clears the full stride
+    // without ever hitting the IK floor clamp, plus a smooth 2.8 cm sinusoidal stride rise)
+    p[CROUCH] += a * 0.14;
+    p[Y] -= a * 0.014 * (2.0 * (phase - 0.31)).cos();
     if p[FALL] != 0.0 {
         return;
     }
@@ -3565,15 +3704,17 @@ fn footwork(p: &mut Pose, phase: f32, amount: f32, rig_time: f32) {
             (reach - u / STANCE_SHARE * 2.0 * reach, 0.0)
         } else {
             let v = (u - STANCE_SHARE) / (1.0 - STANCE_SHARE);
-            (-reach + ease(v) * 2.0 * reach, (v * PI).sin() * 0.08)
+            (-reach + ease(v) * 2.0 * reach, (v * PI).sin().powi(2) * 0.085)
         };
-        feet[i] = (fx + (base + gx - fx) * a, lift * a, true);
+        let b = base * (1.0 - a * 0.75);
+        feet[i] = (fx + (b + gx - fx) * a, lift * a, true);
     }
-    // (the hips come down so every planted foot reaches the floor)
+    // (safety floor only: normal walking stays smoothly below `most`, so there is never a clamp jiggle)
     let mut hip = hip;
+    let slack = 0.005 + a * 0.020;
     for &(x, lift, planted) in &feet {
         if planted {
-            let most = ((THIGH + SHIN - 0.005).powi(2) - x * x).max(0.0).sqrt() + ANKLE_UP + lift;
+            let most = ((THIGH + SHIN - slack).powi(2) - x * x).max(0.0).sqrt() + ANKLE_UP + lift;
             if hip > most {
                 p[Y] -= hip - most;
                 hip = most;
@@ -3925,9 +4066,21 @@ impl Game {
         // (the final scene's camera and light: the winner, and how far in it is)
         let mut focus: Option<(usize, f32)> = None;
         let s = self.clock as f32;
-        let mut x = [-GAP, GAP];
+        // (where they stand: the ground this move starts from, and as it ends, where it left them;
+        // a knockout or the final bell leaves them where they are)
+        let (x0, z0) = match (&self.fight, &mv) {
+            (Some(f), Some(m)) if !arena => {
+                let (c0, g0, w0) = ground(&f.moves, self.cur);
+                let (c1, g1, w1) = if m.ko || m.kind == Kind::Final { (c0, g0, w0) } else { ground(&f.moves, self.cur + 1) };
+                let k = ease(((s / m.dur() as f32 - 0.55) / 0.45).clamp(0.0, 1.0));
+                let (c, g, w) = (c0 + (c1 - c0) * k, g0 + (g1 - g0) * k, w0 + (w1 - w0) * k);
+                ([c - g, c + g], [w, -w])
+            }
+            _ => ([-GAP, GAP], [0.0; 2]),
+        };
+        let mut x = x0;
         // (and how far off the line between them, each: stepping across it or thrown into a wall)
-        let mut z = [0.0f32; 2];
+        let mut z = z0;
         let mut spin_yaw = [0.0f32; 2];
         let base_stance = [stance_of(self.looks[lanes[0]].style), stance_of(self.looks[lanes[1]].style)];
         let mut pose = base_stance;
@@ -3964,6 +4117,7 @@ impl Game {
                 let imp = imp as f32;
                 let style_w = self.looks[lanes[w]].style;
                 let tech = pick_technique(style_w, m);
+                let body = body_blow(m, tech);
                 // (a hit stops time for a moment, as in the arcades; wall slams & force pushes hold longer)
                 let hold = if m.kind == Kind::ForcePush && tech == Technique::Standard {
                     0.28
@@ -3996,7 +4150,7 @@ impl Game {
                     } else {
                         bump(t, 0.0, imp * 0.8, 1.0)
                     };
-                    x[w] = -face * GAP + face * (2.0 * GAP - reach).max(0.0) * in_k;
+                    x[w] += face * ((x[o] - x[w]).abs() - reach).max(0.0) * in_k;
                 }
                 let sw = &base_stance[w];
                 let so = &base_stance[o];
@@ -4106,18 +4260,24 @@ impl Game {
                         };
                     }
                 }
+                let fist = if body { Aim::Body } else { Aim::Punch };
                 let aim = match tech {
                     Technique::Standard => match m.kind {
-                        Kind::Punch | Kind::Rebase => Some((Aim::Punch, bump(t, imp * 0.55, imp, (imp + 0.35).min(1.0)))),
+                        Kind::Punch | Kind::Rebase => Some((fist, bump(t, imp * 0.55, imp, (imp + 0.35).min(1.0)))),
                         Kind::Kick => Some((Aim::Kick, bump(t, imp * 0.55, imp, (imp + 0.35).min(1.0)))),
                         Kind::Special | Kind::Revert | Kind::ForcePush => Some((Aim::Both, bump(t, imp * 0.45, imp * 0.65, 1.0))),
                         _ => None,
                     },
-                    Technique::HaymakerSmash => Some((Aim::Punch, bump(t, imp * 0.62, imp, (imp + 0.34).min(1.0)))),
+                    Technique::HaymakerSmash => Some((fist, bump(t, imp * 0.62, imp, (imp + 0.34).min(1.0)))),
                     // Spins, trips, wall throws, flying knees & uppercuts use their own full-body arcs
                     _ => None,
                 };
                 aims[w] = aim.map(|(a, k)| (a, k, m.commit.wrapping_mul(31).wrapping_add(m.n)));
+                if let Some((Aim::Body, k)) = aim {
+                    // (down to it: the knees bent and the chest over, the fist driven up and in)
+                    pose[w][CROUCH] += 0.22 * k;
+                    pose[w][LEAN] += 0.14 * k;
+                }
                 // Open hands & thrust palms forward toward the opponent for Force Push / energy blasts!
                 if tech == Technique::Standard && matches!(m.kind, Kind::ForcePush | Kind::Special | Kind::Super | Kind::Revert) {
                     palm[w] = bump(t, 0.06, imp * 0.45, 0.96);
@@ -4272,6 +4432,9 @@ impl Game {
                             p[Y] = 0.88 * air;
                             p[FALL] = -0.52 * air;
                             p
+                        } else if body {
+                            // (winded: folding over it, slower to come back up than from a blow to the head)
+                            mix(so, &pose_of("gut"), bump(t, imp - 0.01, imp + 0.07, (imp + 0.55).min(1.0)))
                         } else {
                             mix(so, &pose_of("hit"), bump(t, imp - 0.01, imp + 0.05, (imp + 0.4).min(1.0)))
                         };
@@ -4291,6 +4454,7 @@ impl Game {
                                 Technique::AirSpinKick | Technique::HelicopterKick => 1.55,
                                 Technique::FlyingKnee => 1.25,
                                 Technique::UppercutLaunch => 1.65,
+                                _ if body => 1.1,
                                 _ => match m.kind {
                                     Kind::Sweep => 0.35,
                                     Kind::Kick => 1.2,
@@ -4322,8 +4486,8 @@ impl Game {
                     let (name, from) = if m.evade == 1 { ("duck", imp - 0.22) } else { ("hop", imp - 0.18) };
                     let k = bump(t, from, imp - 0.02, (imp + 0.38).min(1.0));
                     pose[o] = mix(so, &pose_of(name), k);
-                    x[o] = if w == 0 { GAP } else { -GAP };
-                    z[o] = 0.0;
+                    x[o] = x0[o];
+                    z[o] = z0[o];
                     sparks = None;
                     wall_hit = None;
                     free[o] = 0.0;
@@ -4401,15 +4565,17 @@ impl Game {
                 }
                 cheer = 1.0;
             } else if m.kind == Kind::Round && s < 1.5 {
-                // (walking in from the corners, each their own way: the walk cycle strides them in)
+                // (walking in from the corners, varied per fight/round: the walk cycle strides them in)
                 for w in 0..2 {
                     let l = &self.looks[lanes[w]];
                     let face = if w == 0 { 1.0 } else { -1.0 };
-                    let (k, off) = walk_in(l.moves, s / 1.5, face, &mut pose[w]);
+                    let fight_seed = self.fight.as_ref().map_or(0u8, |f| (f.moves.len() as u8).wrapping_mul(w as u8 + 1));
+                    let walk_style = l.moves.wrapping_add((self.cur as u8).wrapping_mul(3)).wrapping_add(fight_seed);
+                    let (k, off) = walk_in(walk_style, s / 1.5, face, &mut pose[w]);
                     x[w] = -face * 2.6 + face * (2.6 - GAP) * k;
                     z[w] = off;
                 }
-                free = [ease((s - 1.0) * 2.0); 2];
+                free = [ease(((s - 1.32) / 0.18).clamp(0.0, 1.0)); 2];
             }
         }
 
@@ -4564,13 +4730,14 @@ impl Game {
             let off = |i: u32| hash(seed.wrapping_mul(5).wrapping_add(i)) - 0.5;
             let mut target = match aim {
                 Aim::Punch => world(&foe[B_HEAD], [0.0, -0.01 + off(1) * 0.08, off(2) * 0.08]),
+                Aim::Body => world(&foe[B_TORSO], [0.0, 0.17 + off(1) * 0.06, off(2) * 0.1]),
                 Aim::Both => world(&foe[B_TORSO], [0.0, 0.42 + off(1) * 0.08, 0.0]),
                 Aim::Kick => world(&foe[B_TORSO], [0.0, 0.22 + off(1) * 0.16, 0.0]),
             };
             // (to their front, not their middle: back towards the one striking)
             let me = world(&world_bones(&spots[a], &rpose[a], time + a as f32 * 1.7, height(a))[B_TORSO], [0.0, 0.58, 0.0]);
             let toward = norm(sub([me[0], target[1], me[2]], target));
-            let depth = if aim == Aim::Punch { 0.11 } else { 0.13 };
+            let depth = if aim == Aim::Kick { 0.13 } else if aim == Aim::Both { 0.13 } else { 0.11 };
             target = add3(target, [toward[0] * depth, 0.0, toward[2] * depth]);
             aim_at(&mut rpose[a], &spots[a], time + a as f32 * 1.7, height(a), aim, target, k);
         }
@@ -4636,8 +4803,8 @@ impl Game {
                 if down {
                     want = [0.35, 0.0, 0.0];
                 }
-                mix_in(&mut want, [0.45 + 0.25 * (time * 3.1).sin().abs(), 1.0, 0.55], won);
-                mix_in(&mut want, [0.3 + 0.2 * (time * 2.7 + k as f32).sin().abs(), 0.7, 0.4], cheering);
+                mix_in(&mut want, [0.22 + 0.16 * (time * 3.1).sin().abs(), 1.0, 0.55], won);
+                mix_in(&mut want, [0.18 + 0.12 * (time * 2.7 + k as f32).sin().abs(), 0.7, 0.4], cheering);
                 let f = &mut self.face[k];
                 let quick = 1.0 - (-dt * 9.0).exp();
                 for i in 0..3 {
@@ -4697,7 +4864,7 @@ impl Game {
         // (nearer by the shot's measure)
         let near = self.cine[2] * cin;
         // (the arena: the whole ring in the picture, from a little above the ropes)
-        let mut at_ = [mid * if arena { 0.45 } else { 0.8 } + (time * 90.0).sin() * shake + self.cine[3] * cin, 1.12 + (time * 77.0).cos() * shake, if arena { -0.4 } else { 0.0 }];
+        let mut at_ = [mid * if arena { 0.45 } else { 0.95 } + (time * 90.0).sin() * shake + self.cine[3] * cin, 1.12 + (time * 77.0).cos() * shake, if arena { -0.4 } else { 0.0 }];
         let mut yaw = self.yaw + sway + self.cine[0] * cin;
         let mut lift = if arena { 1.25 } else { 0.42 } + self.cine[1] * cin;
         if let Some((wi, k)) = focus {
@@ -4801,7 +4968,7 @@ impl Game {
             let pool = sc(&rx(&at(x[wi], 0.012, 0.0), -PI / 2.0), 2.4, 2.4, 1.0);
             sc_.put(ADD, QUAD, pool, [1.0, 0.92, 0.75, 0.35 * k], [0.0, DISC, 0.0, 0.0]);
             let fall_t = s - 1.4;
-            for i in 0..140 {
+            for i in 0..440 {
                 // (each piece's own random numbers: a well-mixed hash of the piece and the number)
                 let h = |n: u32| {
                     let mut v = (i as u32).wrapping_mul(0x9E37_79B9) ^ n.wrapping_mul(0x85EB_CA6B);
@@ -4817,16 +4984,27 @@ impl Game {
                 if tt < 0.0 {
                     continue;
                 }
-                let y = 4.2 - tt * (0.55 + 0.3 * h(2));
-                if y < 0.0 {
-                    continue;
-                }
-                let px = x[wi] + (h(3) - 0.5) * 5.0 + (tt * (1.5 + h(4)) + h(5) * 6.0).sin() * 0.25;
-                let pz = (h(6) - 0.5) * 3.0 + 0.3;
-                let spin = tt * (3.0 + 4.0 * h(7));
-                let m = sc(&rx(&ry(&at(px, y, pz), spin * 0.7), spin), 0.05, 0.004, 0.032);
-                let col = hsv(h(8), 0.75, 1.0);
-                sc_.lit(CUBE, m, col, 0.35, 0.6);
+                let vy = 0.85 + 0.45 * h(2);
+                let pz = (h(6) - 0.5) * 3.2 + 0.25;
+                let base_y = 0.004 + 0.004 * h(9);
+                let t_land = (4.2 - base_y) / vy;
+                let t_eff = tt.min(t_land);
+                let px = x[wi] + (h(3) - 0.5) * 5.2 + (t_eff * (1.5 + h(4)) + h(5) * 6.0).sin() * 0.25;
+                // rest cleanly on top of the bedroom rug if a piece lands over it
+                let floor_y = if self.room == 3 && (-6.2..-2.4).contains(&px) && (-3.7..-1.4).contains(&pz) {
+                    0.022 + 0.004 * h(9)
+                } else {
+                    base_y
+                };
+                let y = (4.2 - tt * vy).max(floor_y);
+                let spin = t_eff * (3.0 + 4.0 * h(7));
+                // smoothly flatten pitch as the piece touches down so landed confetti rests flat on the floor
+                let air = ((y - floor_y) / 0.16).clamp(0.0, 1.0);
+                let tilt = spin * air;
+                let yaw = spin * 0.7 + h(10) * PI * 2.0;
+                let m = sc(&rx(&ry(&at(px, y, pz), yaw), tilt), 0.052, 0.004, 0.034);
+                let col = hsv(h(8), 0.78, 1.0);
+                sc_.lit(CUBE, m, col, 0.28 * (0.4 + 0.6 * air), 0.6);
             }
         }
         sc_.env.ground[3] = time;
@@ -5511,36 +5689,175 @@ fn bedroom(s: &mut Scene, t: f32, cheer: f32) {
     env.light([5.6, 1.7, -3.5], 5.0, [1.6, 1.0, 0.5]);
     env.light([4.0, 1.4, -3.4], 4.5, shade([0.3, 0.5, 1.0], 1.0 + cheer));
     env.light([0.0, 3.8, -4.2], 7.0, [0.7, 0.45, 0.25]);
-    env.light([-7.6, 1.1, -3.8], 3.5, [0.9, 0.2, 0.7]);
+    env.light([-7.3, 1.5, -3.8], 3.8, [0.95, 0.25, 0.7]);
     s.env = env;
     floor(s, 4.0, [0.2, 0.085, 0.13], 1.0, 0.0);
     walls(s, -5.0, [0.17, 0.14, 0.23], 3.0, [0.1, 0.09, 0.14]);
-    // the window, the moon, curtains
-    panel(s, [-1.4, 2.8, -4.96], 2.2, 1.7, [1.0, 1.0, 1.0], SKY, 2.0);
-    bx(s, [-1.4, 2.8, -4.95], [2.3, 0.06, 0.06], [0.8, 0.8, 0.85], 0.3);
-    bx(s, [-1.4, 2.8, -4.95], [0.06, 1.8, 0.06], [0.8, 0.8, 0.85], 0.3);
-    for x in [-2.8f32, 0.0] {
-        ell(s, [x, 2.6, -4.8], [0.55, 3.2, 0.2], [0.25, 0.08, 0.3], 0.1);
+    // baseboard trim along back wall and cozy floor rug beside the bed
+    let trim = [0.76, 0.74, 0.72];
+    bx(s, [0.0, 0.08, -4.96], [19.0, 0.16, 0.06], trim, 0.25);
+    bx(s, [-4.3, 0.008, -2.55], [3.8, 0.016, 2.3], [0.26, 0.16, 0.28], 0.0);
+    bx(s, [-4.3, 0.012, -2.55], [3.5, 0.012, 2.0], [0.34, 0.22, 0.36], 0.0);
+
+    // the window: night sky, wooden casing, sill, mullions, curtain rod, rings & pleated curtains
+    let (wx, wy, wz) = (-1.4f32, 2.75f32, -4.96f32);
+    panel(s, [wx, wy, wz], 2.2, 1.75, [1.0, 1.0, 1.0], SKY, 2.0);
+    // window frame casing (top, left, right) & deeper sill
+    bx(s, [wx, wy + 0.92, -4.93], [2.46, 0.11, 0.10], trim, 0.25);
+    bx(s, [wx - 1.16, wy, -4.93], [0.11, 1.82, 0.10], trim, 0.25);
+    bx(s, [wx + 1.16, wy, -4.93], [0.11, 1.82, 0.10], trim, 0.25);
+    bx(s, [wx, wy - 0.92, -4.87], [2.56, 0.09, 0.22], trim, 0.3);
+    // inner mullions
+    bx(s, [wx, wy, -4.94], [2.24, 0.055, 0.05], trim, 0.25);
+    bx(s, [wx, wy, -4.94], [0.055, 1.78, 0.05], trim, 0.25);
+    // curtain rod, brackets & finials
+    let rod_col = [0.22, 0.18, 0.15];
+    let brass = [0.68, 0.54, 0.24];
+    pipe(s, [wx, 3.92, -4.76], 3.55, 0.042, rod_col, 0.8);
+    for fx in [wx - 1.80, wx + 1.80] {
+        ell(s, [fx, 3.92, -4.76], [0.10, 0.09, 0.09], brass, 1.0);
     }
-    // posters
-    panel(s, [2.2, 3.1, -4.97], 1.0, 1.4, [0.9, 0.3, 0.15], LIT, 0.0);
-    panel(s, [2.2, 3.25, -4.965], 0.6, 0.6, [0.95, 0.8, 0.2], LIT, 0.0);
-    panel(s, [-6.6, 3.2, -4.97], 1.3, 0.9, [0.1, 0.5, 0.6], LIT, 0.0);
-    panel(s, [-6.6, 3.2, -4.965], 0.9, 0.12, [0.95, 0.95, 0.95], UNLIT, 0.0);
-    // the bed
-    bx(s, [-5.2, 0.2, -3.5], [3.0, 0.4, 1.9], [0.18, 0.1, 0.06], 0.3);
-    bx(s, [-6.75, 0.7, -3.5], [0.12, 1.2, 1.9], [0.18, 0.1, 0.06], 0.3);
-    bx(s, [-5.2, 0.52, -3.5], [2.9, 0.25, 1.8], [0.75, 0.72, 0.7], 0.1);
-    ell(s, [-4.7, 0.7, -3.45], [2.3, 0.4, 1.95], [0.08, 0.3, 0.35], 0.1);
-    ell(s, [-6.25, 0.8, -3.5], [0.5, 0.25, 1.1], [0.8, 0.8, 0.82], 0.1);
-    // (a laptop left open on the bed)
-    bx(s, [-4.6, 0.92, -3.3], [0.36, 0.02, 0.25], [0.15, 0.15, 0.17], 0.8);
-    panel(s, [-4.6, 1.05, -3.42], 0.34, 0.22, [0.2, 0.3, 0.6], UNLIT, 0.0);
+    for bx_pos in [wx - 1.55, wx, wx + 1.55] {
+        bx(s, [bx_pos, 3.92, -4.88], [0.05, 0.06, 0.22], rod_col, 0.7);
+    }
+    // multi-pleat fabric curtains (left & right panels), gathered gently at a tieback and swaying slightly
+    let curt_a = [0.28, 0.09, 0.34];
+    let curt_b = [0.20, 0.06, 0.25];
+    for side in [-1.0f32, 1.0f32] {
+        let base_x = wx + side * 1.32;
+        let folds = 7usize;
+        for f in 0..folds {
+            let u = f as f32 / (folds - 1) as f32 - 0.5; // -0.5..0.5 across panel width
+            let top_x = base_x + u * 0.68;
+            let wave = if f % 2 == 0 { 0.045 } else { -0.025 };
+            let col = if f % 2 == 0 { curt_a } else { curt_b };
+            // curtain ring on the rod
+            cyl(s, [top_x, 3.92, -4.76], 0.058, 0.022, brass, 0.9);
+            // 3 vertical segments per pleat so the curtain gathers inward at the tieback (y ~ 2.05) and flares to the floor
+            let segs: [(f32, f32, f32, f32); 3] = [
+                (3.86, 2.80, 0.0, 0.10),
+                (2.80, 1.90, 0.10, 0.22),
+                (1.90, 0.14, 0.22, 0.06),
+            ];
+            for (si, &(y0, y1, g0, g1)) in segs.iter().enumerate() {
+                let sway0 = if si == 2 { (t * 0.85 + f as f32 * 0.7 + side).sin() * 0.018 } else { 0.0 };
+                let x0 = base_x + (u * (1.0 - g0 * 0.55) + side * g0 * 0.32) * 0.68;
+                let x1 = base_x + (u * (1.0 - g1 * 0.55) + side * g1 * 0.32) * 0.68 + sway0;
+                let z0 = -4.75 + wave + g0 * 0.05;
+                let z1 = -4.75 + wave + g1 * 0.05 + sway0 * 0.5;
+                let mid = [(x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5];
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let dz = z1 - z0;
+                let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                let tilt_z = (dx / (-dy).max(0.01)).atan();
+                let tilt_x = (-dz / (-dy).max(0.01)).atan();
+                let m = rx(&rz(&at(mid[0], mid[1], mid[2]), tilt_z), tilt_x);
+                let w = if si == 1 { 0.115 } else { 0.13 };
+                s.lit(CYL, sc(&m, w, len + 0.04, 0.09), col, 0.0, 0.05);
+            }
+        }
+        // fabric tieback band cinching the curtain at y = 1.92
+        let tie_x = base_x + side * 0.09;
+        let m_tie = rz(&at(tie_x, 1.92, -4.70), -side * 0.12);
+        s.lit(CUBE, sc(&m_tie, 0.56, 0.07, 0.18), [0.52, 0.38, 0.20], 0.0, 0.25);
+    }
+
+    // framed posters
+    let frame = [0.06, 0.05, 0.07];
+    bx(s, [2.2, 3.1, -4.985], [1.08, 1.48, 0.03], frame, 0.3);
+    panel(s, [2.2, 3.1, -4.965], 1.0, 1.4, [0.9, 0.3, 0.15], LIT, 0.0);
+    panel(s, [2.2, 3.25, -4.96], 0.6, 0.6, [0.95, 0.8, 0.2], LIT, 0.0);
+    bx(s, [-6.6, 3.2, -4.985], [1.38, 0.98, 0.03], frame, 0.3);
+    panel(s, [-6.6, 3.2, -4.965], 1.3, 0.9, [0.1, 0.5, 0.6], LIT, 0.0);
+    panel(s, [-6.6, 3.2, -4.96], 0.9, 0.12, [0.95, 0.95, 0.95], UNLIT, 0.0);
+
+    // the bed: walnut platform frame on 4 legs, slatted headboard & low footboard, plush mattress,
+    // folded sheet cuff, quilted draped duvet, throw blanket, and two angled pillows
+    let wood = [0.22, 0.12, 0.07];
+    let wood_dark = [0.14, 0.075, 0.045];
+    let sheet = [0.85, 0.84, 0.82];
+    let duvet = [0.09, 0.32, 0.38];
+    let duvet_shade = [0.07, 0.25, 0.31];
+    let throw_col = [0.44, 0.13, 0.22];
+    let (bx0, bz0) = (-5.2f32, -3.5f32);
+    // 4 corner posts/legs lifting the frame off the floor
+    for (px, h) in [(bx0 - 1.50, 1.36f32), (bx0 + 1.50, 0.68f32)] {
+        for pz in [bz0 - 0.94, bz0 + 0.94] {
+            bx(s, [px, h * 0.5, pz], [0.10, h, 0.10], wood_dark, 0.35);
+            bx(s, [px, h + 0.02, pz], [0.12, 0.04, 0.12], wood, 0.4);
+        }
+    }
+    // headboard rails & vertical wood slats
+    bx(s, [bx0 - 1.50, 1.30, bz0], [0.09, 0.10, 1.94], wood, 0.35);
+    bx(s, [bx0 - 1.50, 0.42, bz0], [0.09, 0.12, 1.94], wood, 0.35);
+    for i in 0..7 {
+        let sz = bz0 - 0.78 + i as f32 * 0.26;
+        bx(s, [bx0 - 1.50, 0.86, sz], [0.05, 0.82, 0.16], wood_dark, 0.3);
+    }
+    // footboard rail & panel
+    bx(s, [bx0 + 1.50, 0.62, bz0], [0.09, 0.08, 1.94], wood, 0.35);
+    bx(s, [bx0 + 1.50, 0.40, bz0], [0.06, 0.36, 1.84], wood_dark, 0.3);
+    // side rails & recessed under-bed base
+    for pz in [bz0 - 0.94, bz0 + 0.94] {
+        bx(s, [bx0, 0.32, pz], [2.98, 0.22, 0.07], wood, 0.35);
+    }
+    bx(s, [bx0, 0.28, bz0], [2.88, 0.12, 1.80], wood_dark, 0.2);
+    // plush mattress with softly rounded perimeter bolsters
+    bx(s, [bx0, 0.52, bz0], [2.84, 0.28, 1.74], sheet, 0.08);
+    pipe(s, [bx0, 0.52, bz0 + 0.87], 2.84, 0.28, sheet, 0.08);
+    pipe(s, [bx0, 0.52, bz0 - 0.87], 2.84, 0.28, sheet, 0.08);
+    // quilted duvet covering lower 72% of the bed, with soft baffle channels & draped overhangs
+    bx(s, [bx0 + 0.36, 0.65, bz0], [2.16, 0.14, 1.88], duvet, 0.06);
+    for i in 0..5 {
+        let qz = bz0 - 0.72 + i as f32 * 0.36;
+        let qcol = if i % 2 == 0 { duvet } else { duvet_shade };
+        s.lit(CYL, sc(&rz(&at(bx0 + 0.38, 0.71, qz), PI / 2.0), 0.12, 2.12, 0.34), qcol, 0.0, 0.05);
+    }
+    // front & foot draped duvet skirts hanging naturally over the mattress edge
+    let m_skirt = rx(&at(bx0 + 0.36, 0.52, bz0 + 0.95), -0.08);
+    s.lit(CUBE, sc(&m_skirt, 2.16, 0.36, 0.08), duvet_shade, 0.0, 0.05);
+    bx(s, [bx0 + 1.44, 0.55, bz0], [0.08, 0.26, 1.88], duvet_shade, 0.05);
+    // folded white top-sheet cuff across the upper edge of the duvet
+    s.lit(CYL, sc(&rx(&at(bx0 - 0.72, 0.69, bz0), PI / 2.0), 0.22, 1.92, 0.13), [0.90, 0.89, 0.87], 0.0, 0.08);
+    // folded accent throw blanket across the foot of the bed
+    bx(s, [bx0 + 1.06, 0.74, bz0], [0.64, 0.07, 1.94], throw_col, 0.05);
+    bx(s, [bx0 + 1.06, 0.56, bz0 + 0.98], [0.64, 0.34, 0.06], [0.36, 0.10, 0.18], 0.05);
+    // two plump pillows angled against the headboard
+    for pz in [bz0 - 0.44, bz0 + 0.44] {
+        let pm = rz(&at(bx0 - 1.16, 0.80, pz), -0.34);
+        s.lit(SPHERE, sc(&pm, 0.48, 0.24, 0.78), [0.88, 0.87, 0.90], 0.0, 0.08);
+        let pm2 = rz(&at(bx0 - 1.02, 0.73, pz), -0.14);
+        s.lit(SPHERE, sc(&pm2, 0.40, 0.18, 0.68), [0.78, 0.80, 0.85], 0.0, 0.06);
+    }
+    // laptop left open on the duvet
+    let lap = ry(&at(-4.55, 0.76, -3.28), 0.28);
+    s.lit(CUBE, sc(&lap, 0.36, 0.022, 0.25), [0.16, 0.16, 0.18], 0.0, 0.8);
+    s.lit(CUBE, sc(&tr(&lap, 0.0, 0.013, 0.01), 0.30, 0.004, 0.16), [0.06, 0.06, 0.08], 0.0, 0.3);
+    let lid = rx(&tr(&lap, 0.0, 0.11, -0.135), -0.22);
+    s.lit(CUBE, sc(&lid, 0.36, 0.23, 0.014), [0.14, 0.14, 0.16], 0.0, 0.8);
+    s.put(OPAQUE, QUAD, sc(&tr(&lid, 0.0, 0.0, 0.01), 0.33, 0.20, 1.0), [0.22, 0.35, 0.68, 1.0], [0.0, UNLIT, 0.0, 0.0]);
+
+    // bedside nightstand with drawer, brass pull, glowing 03:14 alarm clock, and lava lamp on top
+    let (nx, nz) = (-7.35f32, -4.25f32);
+    bx(s, [nx, 0.34, nz], [0.76, 0.56, 0.66], wood, 0.3);
+    bx(s, [nx, 0.64, nz], [0.82, 0.05, 0.72], wood_dark, 0.35);
+    for (lx, lz) in [(nx - 0.33, nz - 0.28), (nx + 0.33, nz - 0.28), (nx - 0.33, nz + 0.28), (nx + 0.33, nz + 0.28)] {
+        bx(s, [lx, 0.04, lz], [0.06, 0.08, 0.06], wood_dark, 0.3);
+    }
+    bx(s, [nx, 0.44, nz + 0.335], [0.64, 0.20, 0.03], wood_dark, 0.25);
+    bx(s, [nx, 0.20, nz + 0.335], [0.64, 0.20, 0.03], wood_dark, 0.25);
+    ell(s, [nx, 0.44, nz + 0.365], [0.04, 0.04, 0.04], brass, 1.0);
+    ell(s, [nx, 0.20, nz + 0.365], [0.04, 0.04, 0.04], brass, 1.0);
+    // digital alarm clock
+    bx(s, [nx + 0.20, 0.71, nz + 0.12], [0.18, 0.09, 0.10], [0.06, 0.06, 0.07], 0.5);
+    panel(s, [nx + 0.20, 0.71, nz + 0.175], 0.13, 0.05, [0.95, 0.18, 0.12], UNLIT, 0.0);
+
     // clothes on the floor
     for i in 0..5u32 {
-        ell(s, [-2.8 + hash(i) * 1.5, 0.06, -2.6 - hash(i + 9) * 1.2], [0.6, 0.12, 0.45], [[0.3, 0.05, 0.05], [0.1, 0.1, 0.12], [0.5, 0.5, 0.2]][(i % 3) as usize], 0.0);
+        ell(s, [-2.8 + hash(i) * 1.5, 0.05, -2.6 - hash(i + 9) * 1.2], [0.55, 0.10, 0.42], [[0.3, 0.05, 0.05], [0.1, 0.1, 0.12], [0.5, 0.5, 0.2]][(i % 3) as usize], 0.0);
     }
-    // the desk, two monitors of code, keyboard, chair
+    // the desk, two monitors of code, keyboard, swivel chair
     bx(s, [4.6, 0.75, -4.0], [2.8, 0.06, 0.9], [0.12, 0.12, 0.13], 0.6);
     for x in [3.3f32, 5.9] {
         bx(s, [x, 0.37, -4.0], [0.06, 0.74, 0.8], [0.12, 0.12, 0.13], 0.4);
@@ -5561,8 +5878,26 @@ fn bedroom(s: &mut Scene, t: f32, cheer: f32) {
     }
     s.glow([4.6, 1.4, -3.9], 2.5, [0.3, 0.45, 1.0], 0.12 + cheer * 0.1);
     bx(s, [4.6, 0.8, -3.75], [0.9, 0.03, 0.28], [0.05, 0.05, 0.06], 0.4);
-    bx(s, [4.6, 0.5, -2.9], [0.6, 0.08, 0.6], [0.1, 0.1, 0.12], 0.3);
-    bx(s, [4.6, 0.95, -2.62], [0.6, 0.85, 0.08], [0.1, 0.1, 0.12], 0.3);
+    // swivel office chair: 5-star caster base, gas cylinder, seat cushion, backrest & armrests
+    let (chx, chz) = (4.6f32, -2.92f32);
+    let chair_c = [0.10, 0.10, 0.12];
+    let chair_m = [0.05, 0.05, 0.06];
+    cyl(s, [chx, 0.27, chz], 0.07, 0.38, chair_m, 0.8);
+    for i in 0..5 {
+        let ang = i as f32 * PI * 2.0 / 5.0 + 0.3;
+        let lx = chx + ang.cos() * 0.16;
+        let lz = chz + ang.sin() * 0.16;
+        let m_leg = ry(&at(lx, 0.09, lz), -ang);
+        s.lit(CUBE, sc(&m_leg, 0.32, 0.035, 0.04), chair_m, 0.0, 0.7);
+        cyl(s, [chx + ang.cos() * 0.30, 0.035, chz + ang.sin() * 0.30], 0.055, 0.055, [0.03, 0.03, 0.035], 0.4);
+    }
+    bx(s, [chx, 0.48, chz], [0.58, 0.09, 0.56], chair_c, 0.25);
+    bx(s, [chx, 0.94, chz + 0.25], [0.54, 0.82, 0.08], chair_c, 0.25);
+    bx(s, [chx, 0.72, chz + 0.21], [0.46, 0.16, 0.06], [0.14, 0.14, 0.18], 0.15);
+    for sx in [-0.30f32, 0.30f32] {
+        bx(s, [chx + sx, 0.59, chz + 0.02], [0.04, 0.20, 0.04], chair_m, 0.6);
+        bx(s, [chx + sx, 0.69, chz - 0.02], [0.06, 0.035, 0.30], chair_c, 0.3);
+    }
     // the desk lamp
     cyl(s, [5.7, 0.8, -4.2], 0.3, 0.04, [0.1, 0.1, 0.1], 0.6);
     let arm = rz(&at(5.7, 0.8, -4.2), 0.35);
@@ -5577,14 +5912,16 @@ fn bedroom(s: &mut Scene, t: f32, cheer: f32) {
     bx(s, [1.4, 0.04, -2.5], [0.7, 0.06, 0.7], [0.6, 0.45, 0.25], 0.0);
     // fairy lights along the wall
     string_lights(s, [-8.5, 4.6, -4.7], [8.5, 4.6, -4.7], 40, 0.5, t, |_| [1.0, 0.7, 0.35]);
-    // the lava lamp
-    cyl(s, [-7.6, 0.2, -4.2], 0.32, 0.4, [0.5, 0.5, 0.55], 1.2);
-    s.put(BLEND, SPHERE, sc(&at(-7.6, 0.85, -4.2), 0.3, 0.9, 0.3), [0.9, 0.2, 0.6, 0.35], [0.4, LIT, 1.5, 0.0]);
+    // the lava lamp sitting on the nightstand
+    let (lx, ly, lz) = (nx - 0.14, 0.665f32, nz - 0.06);
+    cyl(s, [lx, ly + 0.11, lz], 0.22, 0.22, [0.5, 0.5, 0.55], 1.2);
+    s.put(BLEND, SPHERE, sc(&at(lx, ly + 0.50, lz), 0.22, 0.64, 0.22), [0.9, 0.2, 0.6, 0.35], [0.4, LIT, 1.5, 0.0]);
+    cyl(s, [lx, ly + 0.82, lz], 0.11, 0.08, [0.5, 0.5, 0.55], 1.2);
     for i in 0..3 {
-        let y = 0.6 + ((t * 0.3 + i as f32 * 0.33).fract() * 0.5);
-        lamp(s, SPHERE, [-7.6, y, -4.2], [0.1, 0.13, 0.1], [1.4, 0.4, 0.3]);
+        let y = ly + 0.30 + ((t * 0.3 + i as f32 * 0.33).fract() * 0.36);
+        lamp(s, SPHERE, [lx, y, lz], [0.08, 0.10, 0.08], [1.4, 0.4, 0.3]);
     }
-    s.glow([-7.6, 0.85, -4.0], 1.4, [0.9, 0.2, 0.7], 0.3);
+    s.glow([lx, ly + 0.52, lz + 0.18], 1.4, [0.9, 0.2, 0.7], 0.3);
 }
 
 /// Gaming PC: RGB on everything (more on the big hits), a tower with a glass side and spinning
@@ -5923,34 +6260,78 @@ mod tests {
     }
 
     #[test]
+    fn the_fight_moves_about_the_room() {
+        // (bob keeps landing blows on ann's files, ann now and then answering)
+        let mut c: Vec<(&str, &str, bool, &[(&str, u8)])> = vec![("ann", "start", false, &[("a.rs", 0), ("b.rs", 0), ("c.rs", 0), ("d.rs", 0)])];
+        for k in 0..12 {
+            let f: &[(&str, u8)] = [&[("a.rs", 1)][..], &[("b.rs", 1)], &[("c.rs", 1)], &[("d.rs", 1)]][k % 4];
+            c.push((if k % 3 == 2 { "ann" } else { "bob" }, "edit", false, f));
+        }
+        let f = fight_of(&c);
+        let n = f.moves.len();
+        assert_eq!(ground(&f.moves, 0), (0.0, GAP, 0.0));
+        let mut moved = 0.0f32;
+        for i in 0..=n {
+            let (c, g, z) = ground(&f.moves, i);
+            // (in the room, never on top of each other, never far off the line)
+            assert!(c.abs() <= 1.05 && g > 0.7 && g < 1.2 && z.abs() <= 0.32, "{i}: {c} {g} {z}");
+            moved = moved.max(c.abs());
+            if f.moves.get(i).is_some_and(|m| m.kind == Kind::Round) {
+                assert_eq!((c, g, z), (0.0, GAP, 0.0));
+            }
+        }
+        assert!(moved > 0.3, "{moved}");
+        // (a blow that lands drives the one it's at back: the middle moves their way)
+        let i = (1..n).find(|&i| f.moves[i].kind.attack() && !f.moves[i].block && f.moves[i].evade == 0 && !f.moves[i].ko && f.moves.get(i + 1).is_some_and(|m| m.kind != Kind::Round)).unwrap();
+        let face = if f.moves[i].w == 0 { 1.0 } else { -1.0 };
+        let shift = ground(&f.moves, i + 1).0 - ground(&f.moves, i).0;
+        assert!(shift * face > 0.0 || ground(&f.moves, i).0.abs() >= 1.05, "{shift}");
+        // (and some punches go to the belly)
+        let body = (0..400u32).filter(|&k| { let mut m = Move::marker(Kind::Punch, 0.0, State::default()); m.commit = k; body_blow(&m, Technique::Standard) }).count();
+        assert!((100..220).contains(&body), "{body}");
+    }
+
+    #[test]
     fn fights_are_found_and_replayed() {
         let day = 86400.0;
         let mut h = History::default();
         h.add(0.0, "ann", &[("a.rs", 0), ("b.rs", 0)]);
         h.add(1.0 * day, "bob", &[("a.rs", 1)]); // bob hits ann
         h.add(2.0 * day, "ann", &[("a.rs", 1)]); // ann hits back
-        h.add(3.0 * day, "bob", &[("b.rs", 2)]); // and bob again: a fight of 3
-        h.add(4.0 * day, "cat", &[("c.rs", 0)]);
+        h.add(3.0 * day, "bob", &[("a.rs", 1)]);
+        h.add(4.0 * day, "ann", &[("a.rs", 1)]); // each has landed two now
+        h.add(5.0 * day, "bob", &[("b.rs", 2)]); // and bob again: a fight of 5
+        h.add(6.0 * day, "cat", &[("c.rs", 0)]);
         // two months later, a lone exchange: no fight
         h.add(70.0 * day, "ann", &[("a.rs", 1)]);
         let f = find_fights(&h);
         assert_eq!(f.len(), 1);
         let e = &f[0];
         assert_eq!((h.author(e.a), h.author(e.b)), ("bob", "ann"));
-        assert_eq!((e.from, e.until, e.exchanges, e.hits), (1, 4, 3, [2, 1]));
+        assert_eq!((e.from, e.until, e.exchanges, e.hits), (1, 6, 5, [3, 2]));
         assert_eq!(h.path(e.files[0].0), "a.rs");
         // replayed: the stretch's moves, ownership from before it, a winner at the end
         let mut g = Game::new();
         g.add_commit(0.0, "ann", &[("a.rs", 0), ("b.rs", 0)]);
         g.add_commit(1.0 * day, "bob", &[("a.rs", 1)]);
         g.add_commit(2.0 * day, "ann", &[("a.rs", 1)]);
-        g.add_commit(3.0 * day, "bob", &[("b.rs", 2)]);
+        g.add_commit(3.0 * day, "bob", &[("a.rs", 1)]);
+        g.add_commit(4.0 * day, "ann", &[("a.rs", 1)]);
+        g.add_commit(5.0 * day, "bob", &[("b.rs", 2)]);
         assert_eq!(g.fights().len(), 1);
         assert!(g.start_episode(0));
         let fight = g.fight().unwrap();
         assert!(fight.over);
         let kinds: Vec<Kind> = fight.moves.iter().map(|m| m.kind).collect();
-        assert_eq!(kinds, [Kind::Round, Kind::Punch, Kind::Punch, Kind::Sweep, Kind::Final]);
+        assert_eq!(kinds, [Kind::Round, Kind::Punch, Kind::Punch, Kind::Punch, Kind::Punch, Kind::Sweep, Kind::Final]);
+        // (one reply and over (bob, ann, bob, bob: 3–1) is no fight)
+        let mut one = History::default();
+        one.add(0.0, "ann", &[("a.rs", 0), ("b.rs", 0), ("c.rs", 0)]);
+        one.add(1.0 * day, "bob", &[("a.rs", 1)]);
+        one.add(2.0 * day, "ann", &[("a.rs", 1)]);
+        one.add(3.0 * day, "bob", &[("b.rs", 1)]);
+        one.add(4.0 * day, "bob", &[("c.rs", 1)]);
+        assert!(find_fights(&one).is_empty());
         // (lockfiles don't make a fight)
         let mut h = History::default();
         h.add(0.0, "ann", &[("Cargo.lock", 0)]);
@@ -6531,11 +6912,128 @@ mod tests {
         }
     }
 
+    /// The upper arm's twist about its own length, against the shortest swing from the bind pose
+    /// to where it points (radians): what a raised arm shouldn't do on its own.
+    fn arm_twist(p: &Pose, side: usize) -> f32 {
+        // (against the arm raised as far forward, out only as far as the bind pose's hang)
+        let mut bindp = *p;
+        (bindp[ABL], bindp[ABR]) = (p[ABL].min(0.69), p[ABR].min(0.69));
+        let rest = rig_bones(&bindp, 0.0, 1.0);
+        let now = rig_bones(p, 0.0, 1.0);
+        let local = |m: &M4, t: &M4| mul(&invert(t), m);
+        let (r, n) = (local(&rest[B_UPPER[side]], &rest[B_TORSO]), local(&now[B_UPPER[side]], &now[B_TORSO]));
+        let col = |m: &M4, c: usize| norm([m[c * 4], m[c * 4 + 1], m[c * 4 + 2]]);
+        let (d0, d1) = (mul3(col(&r, 1), -1.0), mul3(col(&n, 1), -1.0));
+        // (the rest frame's z carried by the shortest turn from d0 to d1)
+        let axis = cross(d0, d1);
+        let s = len3(axis);
+        let c = dot3(d0, d1).clamp(-1.0, 1.0);
+        let z0 = col(&r, 2);
+        let z_swing = if s < 1e-5 {
+            z0
+        } else {
+            let k = mul3(axis, 1.0 / s);
+            let ang = s.atan2(c);
+            add3(add3(mul3(z0, ang.cos()), mul3(cross(k, z0), ang.sin())), mul3(k, dot3(k, z0) * (1.0 - ang.cos())))
+        };
+        let z1 = col(&n, 2);
+        dot3(cross(z_swing, z1), d1).atan2(dot3(z_swing, z1))
+    }
+
+    #[test]
+    fn raised_arms_do_not_twist_on_their_own() {
+        let mut out = String::new();
+        for &(flex, abd) in &[(0.0f32, 0.69f32), (0.0, 1.5), (0.0, 2.45), (0.5, 2.45), (1.2, 0.69), (1.2, 2.45), (2.6, 0.69), (0.7, 2.45)] {
+            let mut p = STANCE;
+            (p[SHL], p[ABL], p[SHR], p[ABR], p[SHW]) = (flex, abd, flex, abd, 0.2);
+            out += &format!("flex {flex:.2} abd {abd:.2}: twist L {:+.0}° R {:+.0}°\n", arm_twist(&p, 0).to_degrees(), arm_twist(&p, 1).to_degrees());
+            for side in 0..2 {
+                assert!(arm_twist(&p, side).abs() < 2f32.to_radians(), "flex {flex} abd {abd}: the arm rolled {:.0}°", arm_twist(&p, side).to_degrees());
+                // (pointing where the two angles say: out, then forward)
+                let sd = if side == 0 { -1.0 } else { 1.0 };
+                let e = rz(&rx(&I4, -sd * abd), flex);
+                let want = norm([-e[4], -e[5], -e[6]]);
+                let b = rig_bones(&p, 0.0, 1.0);
+                let m = mul(&invert(&b[B_TORSO]), &b[B_UPPER[side]]);
+                let got = norm([-m[4], -m[5], -m[6]]);
+                assert!(dot3(want, got) > 0.9999, "flex {flex} abd {abd}: pointing {got:?}, not {want:?}");
+            }
+        }
+        if std::env::var("MH_TWIST").is_ok() {
+            eprint!("{out}");
+        }
+    }
+
+    #[test]
+    fn shirts_hang_off_the_body() {
+        // (MH_DRAPE=1: rows across a T-shirt's front: the skin's depth, and the shirt's over it)
+        if std::env::var("MH_DRAPE").is_err() {
+            return;
+        }
+        with_makehuman();
+        let mut look = look_for("Ann", 0);
+        (look.robot, look.agent, look.outfit) = (false, false, std::env::var("MH_DRAPE").ok().and_then(|v| v.parse().ok()).unwrap_or(2));
+        let m = human_mesh(&look);
+        let inv = invert(&bind_pose_of(&look)[B_TORSO]);
+        let qs: Vec<(V3, bool)> = m.verts.iter().enumerate().map(|(i, v)| (world(&inv, v.pos), i < 13380)).collect();
+        // (straight down the middle of the front: the skin's depth and the shirt's, by height)
+        let mut mid: Vec<(f32, f32, bool)> = m.verts.iter().enumerate().filter(|(_, v)| v.pos[2].abs() < 0.006 && v.pos[0] > 0.0 && v.pos[1] > 0.95 && v.pos[1] < 1.3).map(|(i, v)| (v.pos[1], v.pos[0], i < 13380)).collect();
+        mid.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (y, x, skin) in &mid {
+            eprintln!("  mid y {y:.3} {} x {x:.3}", if *skin { "skin " } else { "cloth" });
+        }
+        for y in [0.15f32, 0.25, 0.33, 0.42] {
+            let mut cells = String::new();
+            for az in [0.0f32, 0.02, 0.04, 0.06, 0.08, 0.1, 0.12, 0.14] {
+                let pick = |skin: bool| qs.iter().filter(|(q, s)| *s == skin && (q[1] - y).abs() < 0.006 && (q[2] - az).abs() < 0.006 && q[0] > 0.0).map(|(q, _)| q[0]).fold(f32::MIN, f32::max);
+                let (sk, cl) = (pick(true), pick(false));
+                cells += &format!(" {:.0}:{:.1}/{:.1}", az * 100.0, sk * 100.0, (cl - sk) * 100.0);
+            }
+            eprintln!("y {y:.2} (cm: skin depth / shirt off it):{cells}");
+        }
+    }
+
+    #[test]
+    fn mouth_fits_each_body() {
+        // (MH_MOUTH=1 prints where each body's mouth parts sit against its lips)
+        with_makehuman();
+        for (k, name) in ["Mia Chen", "sharkdp", "David Peter", "Ann", "Ola Nordmann", "Rick van Hattem"].iter().enumerate() {
+            let mut look = look_for(name, k % 2);
+            (look.robot, look.agent) = (false, false);
+            if std::env::var("MH_MOUTH").is_ok() {
+                eprintln!("{name}: {:?}", look.body);
+            }
+            let m = human_mesh(&look);
+            if std::env::var("MH_CHEST").is_ok() {
+                // (how far the chest stands out at the nipple, past the sternum between them)
+                let inv = invert(&bind_pose_of(&look)[B_TORSO]);
+                let qs: Vec<V3> = m.verts.iter().take(13380).map(|v| world(&inv, v.pos)).collect();
+                let tip = qs.iter().filter(|q| q[2].abs() > 0.05 && q[2].abs() < 0.16 && q[1] > 0.3 && q[1] < 0.5).fold([f32::MIN; 3], |a, q| if q[0] > a[0] { *q } else { a });
+                let sternum = qs.iter().filter(|q| q[2].abs() < 0.012 && (q[1] - tip[1]).abs() < 0.02).map(|q| q[0]).fold(f32::MIN, f32::max);
+                let under = qs.iter().filter(|q| (q[2].abs() - tip[2].abs()).abs() < 0.015 && (q[1] - (tip[1] - 0.06)).abs() < 0.012).map(|q| q[0]).fold(f32::MIN, f32::max);
+                eprintln!("{name}: chest tip {:.3} m out at height {:.3}, {:.1} cm past the sternum, {:.1} cm past the chest 6 cm below it", tip[0], tip[1], (tip[0] - sternum) * 100.0, (tip[0] - under) * 100.0);
+                if name == &"Ann" {
+                    // (a row straight across the chest at each height: depth by distance from the middle)
+                    for y in [0.40f32, 0.42, 0.44, 0.46] {
+                        let mut row: Vec<(f32, f32)> = qs.iter().filter(|q| (q[1] - y).abs() < 0.005 && q[2] > 0.0 && q[2] < 0.17 && q[0] > 0.05).map(|q| (q[2], q[0])).collect();
+                        row.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        let cells: Vec<String> = row.iter().map(|(z, x)| format!("{:.0}:{:.1}", z * 100.0, x * 100.0)).collect();
+                        eprintln!("  y {y:.2}: {}", cells.join(" "));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn joints_bend_with_corrective_shapes() {
         with_makehuman();
         let mut look = look_for("Ann", 0);
         (look.robot, look.agent, look.outfit) = (false, false, 4);
+        if let Some(o) = std::env::var("MH_DRESS").ok().and_then(|o| o.parse().ok()) {
+            // (MH_DRESS=n: in outfit n instead)
+            look.outfit = o;
+        }
         if std::env::var("MH_GUARD").is_ok() {
             look.hands = 2;
         }
@@ -6543,15 +7041,23 @@ mod tests {
         let bind = bind_pose();
         if let Ok(dir) = std::env::var("MH_FACES") {
             // (one face four ways: neutral, joy, effort, pain)
-            for (k, (jaw, smile, brow)) in [(0.0f32, 0.0f32, 0.0f32), (0.6, 1.0, 0.55), (0.35, -0.45, -0.9), (0.6, -0.7, 0.6)].iter().enumerate() {
+            for (k, (jaw, smile, brow)) in [(0.0f32, 0.0f32, 0.0f32), (0.38, 1.0, 0.55), (0.35, -0.45, -0.9), (0.6, -0.7, 0.6)].iter().enumerate() {
                 let mut p = STANCE;
                 (p[JAW], p[SMILE], p[BROW], p[SHW]) = (*jaw, *smile, *brow, body_shoulder(&look));
+                if std::env::var("MH_FACES_TURN").is_ok() {
+                    // (the head turned and tipped back: the mouth's parts must go with it)
+                    (p[TURN], p[NOD], p[TILT]) = (0.55, 0.4, 0.15);
+                }
                 let pose = rig_bones(&p, 0.0, 1.0);
                 let dq: Vec<M4> = (0..BONES).map(|b| dual_quat(&mul(&pose[b], &m.bind_inv[b]))).collect();
+                // (with the corrective shapes, as the shader adds them)
+                let act = drivers(&p, 0.0, 0.0);
                 let mut obj = String::new();
                 for v in &m.verts {
-                    let w = dq_skin(&dq, v, v.pos);
-                    let n = sub(dq_skin(&dq, v, add3(v.pos, mul3(v.nor, 0.01))), w);
+                    let dd = v.corr[3].round() as i32;
+                    let q = if dd >= 0 { add3(v.pos, mul3([v.corr[0], v.corr[1], v.corr[2]], act[dd as usize])) } else { v.pos };
+                    let w = dq_skin(&dq, v, q);
+                    let n = sub(dq_skin(&dq, v, add3(q, mul3(v.nor, 0.01))), w);
                     obj += &format!("v {} {} {} {} {} {}\nvn {} {} {}\n", w[0], w[1], w[2], v.col[0].sqrt(), v.col[1].sqrt(), v.col[2].sqrt(), n[0], n[1], n[2]);
                 }
                 for t in m.indices.chunks(3) {
@@ -6599,12 +7105,38 @@ mod tests {
         (bent[ELL], bent[KNR], bent[SHR]) = (2.3, -2.0, 2.8);
         let d = drivers(&bent, 1.0, 0.8);
         assert!(d[0] > 0.99 && d[5] > 0.99 && d[3] > 0.99 && d[8] > 0.99, "{d:?}");
+        if std::env::var("MH_WING").is_ok() {
+            // (which skin swings furthest with the arms overhead: the torso's side, by its weights)
+            let mut p = victory(1, 1.0, 1.0, false, 0.0);
+            p[SHW] = body_shoulder(&look);
+            let pose = rig_bones(&p, 0.0, 1.0);
+            let dq: Vec<M4> = (0..BONES).map(|b| dual_quat(&mul(&pose[b], &m.bind_inv[b]))).collect();
+            let gh_y = world(&bind[B_UPPER[1]], [0.0; 3])[1];
+            let mut moved: Vec<(f32, usize)> = Vec::new();
+            for (i, v) in m.verts.iter().enumerate().take(13380) {
+                if v.pos[1] > gh_y - 0.03 || v.pos[1] < gh_y - 0.35 || v.pos[2].abs() > 0.2 {
+                    continue;
+                }
+                let w = dq_skin(&dq, v, v.pos);
+                // (the torso's own move, to compare)
+                let t = world(&mul(&pose[B_TORSO], &m.bind_inv[B_TORSO]), v.pos);
+                moved.push((len3(sub(w, t)), i));
+            }
+            moved.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for &(d, i) in moved.iter().take(25) {
+                let v = &m.verts[i];
+                eprintln!("off torso {d:.3} at {:?} bones {:?} weights {:?}", v.pos.map(|x| (x * 100.0).round() / 100.0), v.bones, v.weights.map(|x| (x * 100.0).round() / 100.0));
+            }
+            let n = moved.iter().filter(|m| m.0 > 0.05).count();
+            eprintln!("{n} of {} side-of-chest vertices more than 5 cm off the torso", moved.len());
+        }
         if let Ok(dir) = std::env::var("MH_POSED") {
             // (the same body bent, without and with its shapes, skinned as the shader does)
             let mut p = STANCE;
             (p[ELL], p[ELR], p[SHL], p[SHR], p[KNL], p[KNR], p[HIPL], p[HIPR]) = (2.3, 2.2, 1.4, 2.6, -1.9, -1.2, 1.4, 0.9);
-            if std::env::var("MH_ARMSUP").is_ok() {
-                p = victory(1, 1.0, 1.0, false, 0.0);
+            if let Ok(style) = std::env::var("MH_ARMSUP") {
+                // (MH_ARMSUP=n: victory style n, at its height)
+                p = victory(style.parse().unwrap_or(1), 1.0, 1.0, false, 0.0);
             }
             if std::env::var("MH_GUARD").is_ok() {
                 p = STANCE;

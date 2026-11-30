@@ -153,9 +153,9 @@ pub const STEP: u32 = 3;
 /// request, staying below GitHub's 422 "taking too long to generate" threshold on heavy repos like
 /// tangency-labs/solidcore while cutting requests 2–3x).
 pub fn step_for(commits: u32) -> u32 {
-    if commits > 8000 {
+    if commits > 9000 {
         8
-    } else if commits > 1800 {
+    } else if commits > 5500 {
         6
     } else {
         STEP
@@ -175,8 +175,8 @@ pub const GOES_ON_MAX: u32 = 24;
 /// a refused stretch of at most this many commits comes commit by commit (half of the old 30,
 /// avoiding huge /commits/{sha} bursts while not wasting extra split layers on tiny stretches)
 pub const PER_COMMIT_MAX: u32 = 15;
-pub const PARTS_AT_ONCE: usize = 4;
-pub const CONCURRENT: usize = 6;
+pub const PARTS_AT_ONCE: usize = 3;
+pub const CONCURRENT: usize = 4;
 /// requests that fail outright in one load before it's taken to be the network and stops
 pub const UNANSWERED_MAX: u32 = 4;
 
@@ -270,6 +270,9 @@ struct State {
     held: HashSet<String>,
     /// live mapping step (pages per chunk): shrinks automatically if GitHub returns 422 on a chunk
     live_step: u32,
+    /// set once a top-level chunk gets HTTP 422 ("patch taking too long"): remaining top-level chunks
+    /// skip the doomed full-chunk patch request and split straight into smaller parts
+    heavy_diffs: bool,
 }
 
 /// A stretch held while it's asked for and its answer saved (not while its parts load: a hold never
@@ -345,6 +348,7 @@ impl<I: Io> Loader<I> {
                 running: false,
                 held: HashSet::new(),
                 live_step: STEP,
+                heavy_diffs: false,
             }),
         })
     }
@@ -597,6 +601,28 @@ impl<I: Io> Loader<I> {
             }
             self.st.borrow_mut().held.insert(key.clone());
             let hold = Hold { l: self, key: key.clone() };
+            // If an earlier top-level chunk already hit GitHub 422 ("taking too long to generate"),
+            // skip the doomed full-chunk patch on remaining top-level chunks and split straight away.
+            if depth == 0 && goes_on == 0 && self.st.borrow().heavy_diffs {
+                splits.set(splits.get() + 1);
+                if splits.get() <= MAX_SPLITS {
+                    self.st.borrow_mut().slow += 1;
+                    self.io.progress();
+                    let how = self.split_parts(&older, &newer).await;
+                    self.st.borrow_mut().slow -= 1;
+                    if let Some(how) = how? {
+                        self.io.put(&key, how.clone());
+                        return match how {
+                            Saved::List => self.list(&older, &newer, out, Some(key)).await,
+                            Saved::Parts { adds, parts } => {
+                                drop(hold);
+                                self.parts(adds, parts, depth + 1, out, splits, within).await
+                            }
+                            _ => Ok(()),
+                        };
+                    }
+                }
+            }
             // the patch, read as it streams in: each commit on as soon as it's whole
             let had: HashSet<String> = if goes_on > 0 { out.borrow().iter().map(|c| c.sha.clone()).collect() } else { HashSet::new() };
             let got: Rc<RefCell<Vec<Commit>>> = Rc::new(RefCell::new(Vec::new()));
@@ -685,11 +711,12 @@ impl<I: Io> Loader<I> {
                 }
             }
             let refused = matches!(err.status, Some(422) | Some(406) | Some(413)) || err.status.is_some_and(|s| s >= 500) || unanswered;
-            // If GitHub refused a top-level chunk (e.g. 422 "taking too long to generate"), shrink
-            // future mapping chunks on the fly so remaining chunks succeed in 1 request!
+            // If GitHub refused a top-level chunk (e.g. 422 "taking too long to generate"), mark
+            // this repo as heavy-diff so remaining top-level chunks skip doomed full-chunk patches.
             if depth == 0 && err.status == Some(422) {
                 let mut s = self.st.borrow_mut();
                 s.live_step = (s.live_step / 2).max(STEP);
+                s.heavy_diffs = true;
             }
             let how = if err.status == Some(404) {
                 // (no common ancestor: a history of its own)
@@ -827,20 +854,36 @@ impl<I: Io> Loader<I> {
         if total <= PER_COMMIT_MAX {
             return Ok(Some(Saved::List));
         }
-        // Fast 2-request midpoint bisection for large refused stretches (> 200 commits):
-        // jump directly to the middle page of `newer`'s history (guaranteed ancestor of `newer`)
-        // and verify `older` is its ancestor -> exact disjoint 50/50 split in 2 requests!
+        // Fast split for large refused stretches (> 200 commits): pick up to 4 evenly-spaced
+        // checkpoints (~150 commits apart) along `newer`'s history so heavy-diff stretches like
+        // solidcore's 600-commit chunks (~19 MB per 100 commits) split straight to ~150-commit
+        // parts in ONE step instead of cascading through multiple 10-second GitHub 422 timeouts!
         if total > 200 && total < u32::MAX {
-            let mid_page = (total / 200).max(1);
-            if let Ok((mid_items, _)) = self.retrying(|| self.io.list(Some(newer), mid_page)).await {
-                if let Some(mid) = mid_items.get(mid_items.len() / 2) {
-                    if mid.sha != older && mid.sha != newer && self.contains(older, &mid.sha).await? {
-                        return Ok(Some(Saved::Parts {
-                            adds: vec![],
-                            parts: vec![(older.to_string(), mid.sha.clone()), (mid.sha.clone(), newer.to_string())],
-                        }));
+            let want_parts = (total.div_ceil(150)).clamp(2, 4);
+            let mut mids: Vec<String> = Vec::new();
+            for k in 1..want_parts {
+                let target_idx = (total * k) / want_parts;
+                let page = target_idx / 100 + 1;
+                let offset = (target_idx % 100) as usize;
+                if let Ok((it, _)) = self.retrying(|| self.io.list(Some(newer), page)).await {
+                    if let Some(m) = it.get(offset).or_else(|| it.last()) {
+                        if m.sha != older && m.sha != newer && !mids.contains(&m.sha) {
+                            mids.push(m.sha.clone());
+                        }
                     }
                 }
+            }
+            // Keep only checkpoints that strictly descend from `older` (and each other, oldest first)
+            let mut chain = vec![older.to_string()];
+            for m in mids.into_iter().rev() {
+                if self.contains(chain.last().unwrap(), &m).await? {
+                    chain.push(m);
+                }
+            }
+            chain.push(newer.to_string());
+            if chain.len() >= 3 {
+                let parts: Vec<(String, String)> = chain.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect();
+                return Ok(Some(Saved::Parts { adds: vec![], parts }));
             }
         }
         // Fetch just enough pages along `newer`'s line to pick split points cleanly (at most 4

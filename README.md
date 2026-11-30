@@ -48,8 +48,8 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
     opens one again, the browser asking for permission when it must. Elsewhere it opens the
     picker.
 - **gitFighter**: finds the fights in the history and replays them, early-arcade style. A fight is
-  two authors changing or deleting files the other touched last, back and forth: at least 3
-  exchanges, each side landing one, no pause over 3 weeks (lockfiles don't count). The list shows
+  two authors changing or deleting files the other touched last, back and forth: each side
+  landing 2 blows at least (one reply and over isn't a fight), no pause over 3 weeks (lockfiles don't count). The list shows
   each fight's two authors, exchanges, hits each way, dates and the files fought over; filter it by
   player, opponent or file, and sort it (most exchanges, closest, latest, earliest, longest).
   The list has two tabs: **Pair fights**, and the **Arena**: battles of three or more contributors
@@ -83,8 +83,9 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   shoulder blades, a radius and ulna, a hinged jaw; hydraulics where the muscles would be); an "Agent …" wears a
   black suit and sunglasses (🕶️). A human's skin is [MakeHuman](http://www.makehumancommunity.org/)'s body
   (`core/src/fighter_mh.rs`; its assets are CC0): baked once (`scripts/fetch_makehuman.sh`, then
-  `scripts/bake_makehuman.py`) into `www/fighter-body.bin` (2.1 MB, 1.3 MB gzipped; fetched when
-  gitFighter opens): its mesh without the hands (the fists and gloves are drawn over them), its
+  `scripts/bake_makehuman.py`) into `www/fighter-body.bin` (2.9 MB, 1.7 MB gzipped; fetched when
+  gitFighter opens): its mesh, its teeth and tongue (MakeHuman's own, fitted to each body as
+  MakeHuman fits its proxies, their colours taken from their textures), its
   skeleton's weights folded onto the fighter rig's 13 bones, and its macro targets, each on its
   own. Each body is made at run time from MakeHuman's macro sliders, mixed as MakeHuman's own
   modifiers mix its targets (`BodyShape`): age (25, its young adult, to 90), gender, muscle,
@@ -196,7 +197,7 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   keys and chat pings; a breeze, gulls and a far foghorn on the rooftop over the bay); and music made from a chord progression in a
   style for each room (techno, dark, lo-fi, synthwave, an arcade theme). Sound and Music switch off
   separately; nothing plays before a click. Everything is in the arena: a "choose your fighters"
-  card over it before the fight, then a bar along its bottom (play, the scrubber, speed, new fight,
+  card over it before the fight, then a bar along its bottom (play, the scrubber, new fight,
   room, sound, music, full screen, which falls back to filling the window where the browser won't
   go full screen; in it the bar hides while the mouse rests). Keys: Space plays or pauses, ← → step
   through the moves, F goes full screen, Esc leaves it. `cargo run --release -p gitjourney-core --example fight < log` replays a `git log` (see
@@ -340,5 +341,5 @@ a project's history. gitJourney's playback is its own code (Rust, wgpu), extendi
 recording.
 
 gitFighter's people are built on [MakeHuman](http://www.makehumancommunity.org/)'s base mesh,
-skeleton and shape targets (by Manuel Bastioni and the MakeHuman team), released under CC0 1.0;
+skeleton, shape targets, teeth and tongue (by Manuel Bastioni and the MakeHuman team), released under CC0 1.0;
 gitJourney uses its assets only, not its code.

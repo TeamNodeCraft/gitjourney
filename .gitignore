@@ -1,6 +1,7 @@
 /target
 /www/*.wasm
 /www/viz/
+/www/web/
 
 # the MakeHuman assets the body is baked from (scripts/fetch_makehuman.sh)
 assets-src/

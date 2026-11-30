@@ -4,9 +4,25 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
-# The thin wasm layer: plain `extern "C"` exports over gitjourney-core, no wasm-bindgen.
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
 gitjourney-core = { path = "../core" }
+wasm-bindgen = "=0.2.100"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+  "AbortController", "AbortSignal", "console", "DomStringMap", "AddEventListenerOptions", "CanvasRenderingContext2d", "CssStyleDeclaration",
+  "DataTransfer", "DataTransferItem", "DataTransferItemList", "Document", "DomRect", "DomStringList",
+  "DomTokenList", "DragEvent", "Element", "Event", "EventTarget", "FileList", "Headers", "History",
+  "HtmlAnchorElement", "HtmlButtonElement", "HtmlCanvasElement", "HtmlCollection", "HtmlDetailsElement",
+  "HtmlElement", "HtmlFormElement", "HtmlImageElement", "HtmlInputElement", "HtmlSelectElement",
+  "HtmlTableCellElement", "IdbCursorWithValue", "IdbDatabase", "IdbFactory", "IdbObjectStore",
+  "IdbOpenDbRequest", "IdbRequest", "IdbTransaction", "IdbTransactionMode", "IntersectionObserver",
+  "IntersectionObserverEntry", "IntersectionObserverInit", "Location", "MediaQueryList", "MouseEvent", "Node",
+  "NodeList", "Performance", "PointerEvent", "ReadableStream", "ReadableStreamDefaultReader", "Request",
+  "RequestCache", "RequestInit", "ResizeObserver", "Response", "ScrollBehavior", "ScrollIntoViewOptions",
+  "ScrollLogicalPosition", "ScrollToOptions", "Storage", "TextDecodeOptions", "TextDecoder", "UrlSearchParams",
+  "Window",
+] }

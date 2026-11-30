@@ -2,7 +2,7 @@
 # Fetches the MakeHuman assets (CC0) that scripts/bake_makehuman.py bakes into www/fighter-body.bin:
 # the base mesh, the default skeleton and its weights, and the macro targets for a young adult and
 # an old one (gender, muscle and weight, the ethnic mix, height), from github.com/makehumancommunity/makehuman, into
-# assets-src/makehuman/ (not committed: ~9 MB). Then: python3 scripts/bake_makehuman.py
+# assets-src/makehuman/ (not committed: ~12 MB), with MakeHuman's teeth and tongue. Then: python3 scripts/bake_makehuman.py
 set -eu
 cd "$(dirname "$0")/.."
 D=assets-src/makehuman
@@ -31,4 +31,10 @@ for g in female male; do
   done
 done
 get LICENSE.md "$D/LICENSE.md"
+# MakeHuman's own teeth and tongue (CC0), from its system assets pack: just their files, read out of
+# the 281 MB zip by range requests (their textures are read only by the bake, for the vertices'
+# colours; nothing of them is shipped but those)
+python3 -I scripts/fetch_zip_entries.py \
+  https://files2.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip \
+  "$D/system" teeth/teeth_base/ tongue/tongue01/
 echo "fetched into $D: $(ls "$D/targets" | wc -l | tr -d ' ') targets"

@@ -1346,9 +1346,6 @@ impl Arena {
     pub fn playing(&self) -> bool {
         self.game.playing
     }
-    pub fn set_speed(&mut self, s: f64) {
-        self.game.speed = s;
-    }
     pub fn seek(&mut self, i: u32) {
         self.game.seek(i as usize);
     }

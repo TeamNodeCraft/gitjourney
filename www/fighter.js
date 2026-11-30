@@ -57,7 +57,6 @@ async function ensureArena() {
       sizeCanvas();
       const a = await viz.create_arena(el('gf-canvas'));
       a.set_room(scene);
-      a.set_speed(+el('gf-speed').value);
       el('gf-backend').textContent = `Drawn with wgpu on ${a.backend()}`;
       el('gf-backend').hidden = false;
       audioRoom(scene);
@@ -342,7 +341,7 @@ function renderFights() {
   el('gf-status').textContent = !hist.upTo ? (askingHistory ? '' : 'Loading the history…')
     : !all.length ? (mode === 'arena'
       ? `No battles yet: three or more contributors overwriting each other's work, each hitting and being hit (6 exchanges, no pause over 3 weeks)${loading}.`
-      : `No fights yet: nobody has overwritten the same work back and forth (3 exchanges, no pause over 3 weeks)${loading}.`)
+      : `No fights yet: nobody has overwritten the same work back and forth (each landing 2 blows at least, no pause over 3 weeks)${loading}.`)
       : `${fmt.format(shown.length)} of ${fmt.format(all.length)} ${what}${shown.length > 100 ? ' (the first 100 shown)' : ''}${loading}`;
 }
 
@@ -788,7 +787,7 @@ function frameBody(now) {
   try { arena.frame(dt); } catch (e) { el('gf-status').textContent = `gitFighter stopped: ${e?.message ?? e}`; return; }
   const h = arena.hud();
   showHud(h);
-  audioFrame(h, names, (n) => !!n && !!viz?.is_bot(n), +el('gf-speed').value, fighting && arena.playing());
+  audioFrame(h, names, (n) => !!n && !!viz?.is_bot(n), fighting && arena.playing());
   if (fighting) {
     const [i, count, , , , , , , , , , round, , , , ts, over, waiting] = h;
     const slider = el('gf-scrub');
@@ -914,7 +913,6 @@ export function initFighter() {
   for (const id of ['gf-vs', 'gf-sort']) el(id).addEventListener('change', renderFights);
   el('gf-file').addEventListener('input', renderFights);
   el('gf-play').addEventListener('click', () => { if (arena && fighting) { arena.set_playing(!arena.playing()); syncPlay(); } });
-  el('gf-speed').addEventListener('change', (e) => arena?.set_speed(+e.target.value));
   el('gf-scrub').addEventListener('input', (e) => { arena?.seek(+e.target.value); shownCaption = -2; });
   el('gf-new').addEventListener('click', backToPicker);
   el('gf-share')?.addEventListener('click', shareFight);

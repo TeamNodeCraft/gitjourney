@@ -35,6 +35,24 @@ struct MhBody {
     /// vertex deltas in MakeHuman space from curled fist -> open splayed palm facing forward
     /// (driven on the GPU by corrective driver 8 during Force Push / Special / Super blasts)
     open_hand_deltas: Vec<(u16, V3)>,
+    /// the vertices that are the body's (those after it are anchors only: helper vertices
+    /// MakeHuman's proxies are fitted to)
+    n_body: usize,
+    /// MakeHuman's own mouth: its teeth and tongue (see MhProxy)
+    proxies: Vec<MhProxy>,
+}
+
+/// One of MakeHuman's proxies (a .mhclo: its teeth, its tongue), fitted to the body as MakeHuman
+/// fits them: each vertex its three base vertices by their weights, plus its offset scaled by the
+/// body's own measures (the distance between two vertices along each axis, over its length then).
+struct MhProxy {
+    name: String,
+    /// x, y, z: (vertex a, vertex b, length)
+    scales: [(u16, u16, f32); 3],
+    refs: Vec<([u16; 3], [f32; 3], V3)>,
+    /// each vertex's colour (sRGB), from its texture
+    cols: Vec<[u8; 3]>,
+    tris: Vec<[u16; 3]>,
 }
 
 /// One of MakeHuman's targets: the vertices it moves and how far, and how far it moves each joint.
@@ -332,6 +350,14 @@ fn mh_fold_weights(
     let mut folded: Vec<[f32; BONES]> = vec![[0.0; BONES]; nv];
     let mut marks = vec![0u8; nv];
     let ghs = [joints[MJ_SHOULDER[0]], joints[MJ_SHOULDER[1]]];
+    // (each arm's axis in MakeHuman's A-pose, the joint to the elbow; and the way from it, across
+    // the arm, towards the body: its armpit's side)
+    let arm_axis = [0, 1].map(|s| norm(sub(joints[MJ_ELBOW[s]], ghs[s])));
+    let arm_in = [0, 1].map(|s| {
+        let a = arm_axis[s];
+        let c = norm([-a[1], a[0], 0.0]);
+        if c[0] * ghs[s][0] < 0.0 { c } else { mul3(c, -1.0) }
+    });
 
     for i in 0..nv {
         let mut hw = 0.0f32;
@@ -357,38 +383,72 @@ fn mh_fold_weights(
         // Only mark strict inner vermilion lips (> 0.78) so we never paint a wide lipstick ring
         marks[i] = (if lw > 0.78 { 1 } else { 0 }) | (if hw > 0.5 { 2 } else { 0 });
 
-        // Keep B_SCAP strictly on the upper shoulder/scapula cap (above gh[1] - 0.12):
-        // lower armpit/lat vertices below the shoulder joint must follow B_TORSO so raising the
-        // arm overhead never swings the lower ribcage/armpit wall outward like a bat-wing!
+        // The shoulder, as a game rig weights it. The shoulder blade's own skin fades in from the
+        // spine out to the shoulder (the trapezius by the neck stays with the chest: turned with
+        // the blade it folded through itself). And the arm takes the skin below and inside its
+        // joint (the armpit, the side of the chest, the lats) only from the armpit's crease down
+        // the arm: MakeHuman's weights, made in its A-pose, run the arm a long way down the side of
+        // the chest, and all of that swung out with an arm raised overhead, the chest's side
+        // ballooning into wings. Above and outside the joint (the deltoid, the cap of the shoulder)
+        // the arm keeps its skin: it lifts with the arm, as it does.
         let p = verts[i];
         for side in 0..2 {
             let gh = ghs[side];
+            let lat = ease(((p[0] / gh[0] - 0.35) / 0.4).clamp(0.0, 1.0));
             let w_sc = folded[i][B_SCAP[side]];
             if w_sc > 0.0 {
-                if p[1] < gh[1] - 0.12 {
-                    let drop = ((gh[1] - 0.12 - p[1]) / 0.35).clamp(0.0, 1.0);
-                    folded[i][B_SCAP[side]] = w_sc * (1.0 - drop);
-                    folded[i][B_TORSO] += w_sc * drop;
-                }
-                let w_rem = folded[i][B_SCAP[side]];
-                if w_rem > 0.0 && p[2] > gh[2] + 0.15 {
-                    let front = ((p[2] - gh[2] - 0.15) / 0.3).clamp(0.0, 1.0);
-                    folded[i][B_SCAP[side]] = w_rem * (1.0 - front);
-                    folded[i][B_CLAV[side]] += w_rem * front;
-                }
+                folded[i][B_SCAP[side]] = w_sc * lat;
+                folded[i][B_TORSO] += w_sc * (1.0 - lat);
             }
+            // Keep clavicle influence on the collarbone and outer shoulder, but fade it smoothly
+            // into B_TORSO down the front chest so raising the arms overhead never shears across
+            // the pec/nipple line and tents the chest or shirt into cones.
+            let w_cl = folded[i][B_CLAV[side]];
+            if w_cl > 0.0 {
+                let hi = ease(((p[1] - (gh[1] - 0.85)) / 0.85).clamp(0.0, 1.0));
+                let keep_cl = hi.max(lat);
+                folded[i][B_CLAV[side]] = w_cl * keep_cl;
+                folded[i][B_TORSO] += w_cl * (1.0 - keep_cl);
+            }
+            let u = folded[i][B_UPPER[side]];
+            if u <= 0.0 {
+                continue;
+            }
+            let rel = sub(p, gh);
+            let t = dot3(rel, arm_axis[side]);
+            let radial = sub(rel, mul3(arm_axis[side], t));
+            let r = len3(radial);
+            if r < 1e-4 {
+                continue;
+            }
+            // (how much it's on the armpit's side of the arm, not the deltoid's)
+            let inside = ease(((dot3(radial, arm_in[side]) / r - 0.15) / 0.5).clamp(0.0, 1.0));
+            // (how far down the arm: none at the joint, all of MakeHuman's by 7.5 cm along)
+            let along = ease(((t - 0.05) / 0.7).clamp(0.0, 1.0));
+            let keep = 1.0 - inside * (1.0 - along);
+            let moved = u * (1.0 - keep);
+            folded[i][B_UPPER[side]] = u - moved;
+            folded[i][B_TORSO] += moved;
         }
-
         // Smooth B_TORSO <-> B_HEAD transition across the neck (including the back of the neck,
         // where MakeHuman's raw neck01 meets head directly with no neck02 overlap), so nodding or
         // turning the head bends the nape smoothly instead of pinching a hard seam.
         let neck_y = joints[MJ_NECK][1];
         let head_y = joints[MJ_HEAD][1];
-        if p[1] >= neck_y - 0.1 && p[1] <= head_y + 0.25 {
+        // (the neck's column only: not the face in front of it, the chin, the lips, the mouth's
+        // inside, which are the head's, and the jaw's, wholly; given the torso they stayed behind
+        // as the head turned, the lips tearing and the teeth slipping out of line)
+        // (fading out smoothly towards the face, and with what the jaw and the mouth move: a hard
+        // edge there would shear the throat as the head turns)
+        let jawed = ((folded[i][B_JAW] + folded[i][B_MOUTH[0]] + folded[i][B_MOUTH[1]]) / 0.35).clamp(0.0, 1.0);
+        let face = ((p[2] - joints[MJ_NECK][2] - 0.55) / 0.3).clamp(0.0, 1.0).max(jawed);
+        if p[1] >= neck_y - 0.1 && p[1] <= head_y + 0.25 && face < 1.0 {
             let w_th = folded[i][B_TORSO] + folded[i][B_HEAD];
             if w_th > 0.5 {
                 let u = ((p[1] - neck_y) / (head_y - neck_y).max(0.2)).clamp(0.0, 1.0);
-                let hb = ease(u);
+                let hb = ease(u) + (1.0 - ease(u)) * face;
+                // (towards the front, as MakeHuman has it: its head's share kept)
+                let hb = hb.max(folded[i][B_HEAD] / w_th * face);
                 folded[i][B_HEAD] = w_th * hb;
                 folded[i][B_TORSO] = w_th * (1.0 - hb);
             }
@@ -501,14 +561,18 @@ fn parse_mh(b: &[u8]) -> Result<MhBody, String> {
         *v = u32::from_le_bytes(take(4)?.try_into().unwrap());
     }
     let [version, nv, nt, ntargets, nj] = u32s.map(|v| v as usize);
-    if !matches!(version, 2 | 3) || nj != MH_JOINTS || nv == 0 || nv > 65535 {
+    if !matches!(version, 2..=4) || nj != MH_JOINTS || nv == 0 || nv > 65535 {
         return Err(format!("an unexpected body file (version {version}, {nv} vertices, {nj} joints)"));
     }
     let f32s = |s: &[u8]| -> Vec<f32> { s.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
     let v3s = |f: Vec<f32>| -> Vec<V3> { f.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect() };
 
-    let (mut verts, bones, weights, marks, tris, joints, open_hand_deltas) = if version == 3 {
+    let mut n_body = nv;
+    let (mut verts, bones, weights, marks, tris, joints, open_hand_deltas) = if version >= 3 {
         let nbones = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+        if version == 4 {
+            n_body = (u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize).min(nv);
+        }
         let mut verts = v3s(f32s(take(nv * 12)?));
         let mut raw_bones = Vec::with_capacity(nbones);
         for _ in 0..nbones {
@@ -593,7 +657,36 @@ fn parse_mh(b: &[u8]) -> Result<MhBody, String> {
         let joints = v3s(f32s(take(nj * 12)?));
         targets.push(MhTarget { name, moves, joints });
     }
-    Ok(MhBody { verts, bones, weights, marks, tris, joints, targets, open_hand_deltas })
+    let mut proxies = Vec::new();
+    if version == 4 {
+        let u32_ = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
+        let n = u32_(take(4)?) as usize;
+        for _ in 0..n {
+            let len = take(1)?[0] as usize;
+            let name = String::from_utf8_lossy(take(len)?).into_owned();
+            let mut scales = [(0u16, 0u16, 1f32); 3];
+            for sc in &mut scales {
+                let s = take(12)?;
+                *sc = (u32_(&s[0..4]) as u16, u32_(&s[4..8]) as u16, f32::from_le_bytes(s[8..12].try_into().unwrap()));
+            }
+            let np = u32_(take(4)?) as usize;
+            let mut refs = Vec::with_capacity(np);
+            for _ in 0..np {
+                let r = take(36)?;
+                let f = |k: usize| f32::from_le_bytes(r[12 + k * 4..16 + k * 4].try_into().unwrap());
+                refs.push(([0, 1, 2].map(|k| u32_(&r[k * 4..k * 4 + 4]) as u16), [f(0), f(1), f(2)], [f(3), f(4), f(5)]));
+            }
+            let cols = take(np * 3)?.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+            let nt = u32_(take(4)?) as usize;
+            let tris: Vec<[u16; 3]> = take(nt * 6)?.chunks_exact(6).map(|c| [0, 1, 2].map(|k| u16::from_le_bytes([c[k * 2], c[k * 2 + 1]]))).collect();
+            let bad = refs.iter().any(|r| r.0.iter().any(|&i| i as usize >= nv)) || scales.iter().any(|s| s.0 as usize >= nv || s.1 as usize >= nv) || tris.iter().flatten().any(|&i| i as usize >= np);
+            if bad {
+                return Err(format!("proxy {name} refers to a vertex that isn't there"));
+            }
+            proxies.push(MhProxy { name, scales, refs, cols, tris });
+        }
+    }
+    Ok(MhBody { verts, bones, weights, marks, tris, joints, targets, open_hand_deltas, n_body, proxies })
 }
 
 /// How much of each of MakeHuman's targets a body takes, as MakeHuman's macro modifiers mix them:
@@ -748,7 +841,10 @@ fn align(a: V3, b: V3, ref_: V3) -> [V3; 3] {
 
 /// A fighter's skin from MakeHuman's body, in the rig's bind pose: positions, normals, colours
 /// (alpha: the material), bones and weights, and its triangles; and its neck's base.
-fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<u32>, V3) {
+/// The mouth MakeHuman made (its proxies), fitted: vertices and triangles.
+type Mouth = (Vec<SkinVert>, Vec<u32>);
+
+fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<u32>, V3, Mouth) {
     // their body, from MakeHuman's sliders: its targets mixed in, the vertices and the joints
     let mix = mh_mix(mh, &look.body);
     let mut verts = mh.verts.clone();
@@ -914,21 +1010,8 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
             // Front torso only (q[0] > 0.02)
             if q[0] > 0.02 {
                 let front = ((q[0] - 0.02) / 0.07).clamp(0.0, 1.0);
-                // 1. Male Pectoralis Major:
-                //    - Remove rounded lower-breast droop right under the nipple line (y ~ 0.36..0.41)
-                let droop = bell(q[1] - 0.375, 0.042) * bell(az - 0.095, 0.068) * front;
-                q[0] -= 0.013 * masc * droop;
-                q[1] += 0.009 * masc * droop;
-                //    - Build broad, flat, angular upper & mid pectoral plate (y ~ 0.42..0.55)
-                let pec_plate = bell(q[1] - 0.475, 0.075) * bell(az - 0.092, 0.082) * front;
-                let sternal_cleft = 1.0 - 0.72 * bell(az, 0.024);
-                q[0] += 0.012 * masc * musc * pec_plate * sternal_cleft;
-                //    - Crisp lower pectoral border groove (y ~ 0.39)
-                let pec_groove = bell(q[1] - 0.395, 0.018) * bell(az - 0.09, 0.08) * front;
-                q[0] -= 0.0045 * masc * musc * pec_groove;
-
-                // 2. Prominent Rectus Abdominis (6-pack abs) + Linea Alba + Tendinous Intersections:
-                if q[1] > 0.05 && q[1] < 0.39 && az < 0.13 {
+                // 1. Prominent Rectus Abdominis (6-pack abs) + Linea Alba + Tendinous Intersections:
+                if q[1] > 0.05 && q[1] < 0.37 && az < 0.13 {
                     let ab_z = bell(az - 0.042, 0.042);
                     // Three pairs of sculpted abdominal blocks (upper, mid, lower)
                     let ab1 = bell(q[1] - 0.325, 0.044);
@@ -939,10 +1022,10 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
                     let linea = bell(az, 0.017) * bell(q[1] - 0.23, 0.15);
                     // Horizontal tendinous intersections between ab pairs
                     let inter = (bell(q[1] - 0.28, 0.014) + bell(q[1] - 0.19, 0.014)).min(1.0) * bell(az, 0.085);
-                    q[0] += (0.016 * ab_blocks * ab_z - 0.006 * linea - 0.005 * inter) * masc * musc * front;
+                    q[0] += (0.014 * ab_blocks * ab_z - 0.005 * linea - 0.004 * inter) * masc * musc * front;
                 }
 
-                // 3. External Obliques & Iliac V-taper (lateral abdomen, y ~ 0.08..0.32, az ~ 0.11..0.18)
+                // 2. External Obliques & Iliac V-taper (lateral abdomen, y ~ 0.08..0.32, az ~ 0.11..0.18)
                 let obliq = bell(q[1] - 0.19, 0.11) * bell(az - 0.135, 0.045) * front;
                 q[0] += 0.008 * masc * musc * obliq;
                 q[2] += q[2].signum() * 0.005 * masc * musc * obliq;
@@ -953,6 +1036,78 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
                 let sculpted = world(torso_m, q);
                 v.pos = add3(v.pos, mul3(sub(sculpted, v.pos), tw));
             }
+        }
+
+        // Preserve MakeHuman's natural broad male pectorals, while erasing the dense 3D nipple
+        // clusters (~40 tiny vertices packed in 1.5 cm) and the small rounded breast mounds under
+        // them: triangle-area weighting prevents the dense nipple cluster from outvoting the chest
+        // around it, and a tighter kernel targeted to the nipple/lower-breast band keeps the upper
+        // and outer pectoral volume intact.
+        let qs: Vec<V3> = out.iter().take(mh.n_body).map(|v| world(&torso_inv, v.pos)).collect();
+        let mut v_area = vec![0.0f32; qs.len()];
+        for t in &mh.tris {
+            let [a, b, c] = t.map(|idx| idx as usize);
+            if a < qs.len() && b < qs.len() && c < qs.len() {
+                let ab = sub(qs[b], qs[a]);
+                let ac = sub(qs[c], qs[a]);
+                let area = 0.5 * len3(cross(ab, ac)) / 3.0;
+                v_area[a] += area;
+                v_area[b] += area;
+                v_area[c] += area;
+            }
+        }
+        let weight: Vec<f32> = qs
+            .iter()
+            .map(|q| {
+                let az = q[2].abs();
+                if q[0] <= 0.02 {
+                    return 0.0;
+                }
+                let across = ((az - 0.025) / 0.03).clamp(0.0, 1.0) * (1.0 - ((az - 0.135) / 0.035).clamp(0.0, 1.0));
+                let down_up = ((q[1] - 0.33) / 0.05).clamp(0.0, 1.0) * (1.0 - ((q[1] - 0.49) / 0.05).clamp(0.0, 1.0));
+                masc * across * down_up
+            })
+            .collect();
+        let region: Vec<usize> = (0..qs.len())
+            .filter(|&i| {
+                weight[i] > 0.0 || {
+                    let q = qs[i];
+                    q[0] > 0.02 && q[2].abs() < 0.22 && q[1] > 0.27 && q[1] < 0.57
+                }
+            })
+            .collect();
+        let mut depth: Vec<f32> = qs.iter().map(|q| q[0]).collect();
+        for _ in 0..3 {
+            let was = depth.clone();
+            for &i in &region {
+                if weight[i] <= 0.0 {
+                    continue;
+                }
+                let (yi, zi) = (qs[i][1], qs[i][2]);
+                let (mut sum, mut wsum) = (0.0f32, 0.0f32);
+                for &j in &region {
+                    let (dy, dz) = (qs[j][1] - yi, qs[j][2] - zi);
+                    let d2 = dy * dy + dz * dz;
+                    if d2 < 0.038 * 0.038 {
+                        let w = v_area[j] * (-d2 / (2.0 * 0.017 * 0.017)).exp();
+                        sum += was[j] * w;
+                        wsum += w;
+                    }
+                }
+                if wsum > 0.0 {
+                    depth[i] = sum / wsum;
+                }
+            }
+        }
+        for (i, v) in out.iter_mut().enumerate().take(qs.len()) {
+            let k = weight[i];
+            if k <= 0.0 {
+                continue;
+            }
+            let q = qs[i];
+            let mut p = q;
+            p[0] = q[0] + (depth[i] - q[0]) * k;
+            v.pos = world(torso_m, p);
         }
     }
 
@@ -1014,6 +1169,35 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
         let col = if mh.marks[i] & 1 != 0 { lip } else { look.skin };
         v.col = [col[0], col[1], col[2], M_SKIN];
     }
+    // the eyebrows, in the skin's own colour, on the brow ridge above each of MakeHuman's eyes (as
+    // a game's face paints them in its texture; boxes set on the rig's head floated off this face
+    // or sank into it, a fair-haired one's showing as patches): each an arch, fullest at its
+    // inner end, highest a little outward, tapering to its tail, a shade darker than the hair; on
+    // the skin, so the brows' bones move them with the expression
+    let head_inv = invert(&bind[B_HEAD]);
+    let eyes = [0, 1].map(|k| world(&head_inv, fit_of(B_HEAD).apply(joint(MJ_EYE[k]))));
+    let brow = [look.hair[0] * 0.6, look.hair[1] * 0.58, look.hair[2] * 0.56];
+    for v in out.iter_mut().take(mh.n_body) {
+        let q = world(&head_inv, v.pos);
+        for e in &eyes {
+            let side = if e[2] < 0.0 { -1.0 } else { 1.0 };
+            let u = (q[2] - e[2]) * side;
+            if !(-0.02..0.03).contains(&u) || q[0] < e[0] - 0.012 {
+                continue;
+            }
+            let arch = 0.017 + 0.004 * (1.0 - ((u - 0.004) / 0.022).powi(2)).max(0.0);
+            let half = 0.0042 - 0.002 * ((u + 0.016) / 0.042).clamp(0.0, 1.0);
+            let dy = (q[1] - e[1] - arch).abs();
+            let band = 1.0 - ((dy - half * 0.6) / (half * 0.7)).clamp(0.0, 1.0);
+            let ends = ((u + 0.018) / 0.006).clamp(0.0, 1.0) * (1.0 - ((u - 0.02) / 0.007).clamp(0.0, 1.0));
+            let w = 0.85 * band * ends;
+            if w > 0.0 {
+                for c in 0..3 {
+                    v.col[c] = v.col[c] * (1.0 - w) + brow[c] * w;
+                }
+            }
+        }
+    }
     // Attach open-palm blend shape (driver 8) to hand vertices so bare hands smoothly open and
     // push palms-forward during Force Push / Special / Super energy blasts!
     for &(idx, d_mh) in &mh.open_hand_deltas {
@@ -1032,7 +1216,59 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
     let indices = mh.tris.iter().flat_map(|t| t.map(|i| i as u32)).collect();
     // (the neck's base, in the bind pose: where a collar sits)
     let neck = fit_of(B_TORSO).apply(joint(MJ_NECK));
-    (out, indices, neck)
+    // MakeHuman's mouth: each proxy's vertices placed as MakeHuman places them (their base
+    // vertices by their weights, the offset scaled by this body's measures), then by the bones of
+    // the base vertex they follow most (the head's for the upper teeth, the jaw's for the lower
+    // and the tongue), as the skin is
+    let mut mouth: Mouth = (Vec::new(), Vec::new());
+    for px in &mh.proxies {
+        let first = mouth.0.len() as u32;
+        let sc: [f32; 3] = [0, 1, 2].map(|a| {
+            let (i, j, l) = px.scales[a];
+            (verts[i as usize][a] - verts[j as usize][a]).abs() / l.max(1e-6)
+        });
+        // (the tongue a little lower, lying in the floor of the mouth: at MakeHuman's own height its
+        // top showed as a pink strip between the teeth whenever the jaw dropped)
+        let shift = if px.name == "tongue" { [0.0, -0.05, -0.03] } else { [0.0; 3] };
+        for (k, (r, w, off)) in px.refs.iter().enumerate() {
+            let mut p = add3([off[0] * sc[0], off[1] * sc[1], off[2] * sc[2]], shift);
+            for m in 0..3 {
+                p = add3(p, mul3(verts[r[m] as usize], w[m]));
+            }
+            // (rigid, as teeth are: wholly on the jaw if what it hangs on follows the jaw most,
+            // else wholly on the head; MakeHuman's helpers carry some of the neck, which would
+            // leave the upper teeth behind as the head turns)
+            let main = r[(0..3).max_by(|&a, &b| w[a].total_cmp(&w[b])).unwrap_or(0)] as usize;
+            let (bs, ws) = (mh.bones[main], mh.weights[main]);
+            let jaw: u32 = (0..4).filter(|&q| bs[q] as usize == B_JAW).map(|q| ws[q] as u32).sum();
+            let bone = if jaw * 2 >= 255 { B_JAW } else { B_HEAD };
+            let pos = fit_of(bone).apply(p);
+            let mut c = px.cols[k].map(|v| (v as f32 / 255.0).powf(2.2));
+            if px.name == "teeth" {
+                // (the enamel brighter than its texture's shaded grey; the gums as they are)
+                let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+                if hi - lo < 0.25 * hi {
+                    c = c.map(|v| (v * 1.9).min(0.8));
+                }
+            }
+            mouth.0.push(SkinVert { pos, nor: [0.0; 3], col: [c[0], c[1], c[2], M_SKIN], bones: [bone as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0], corr: NO_CORR });
+        }
+        for t in &px.tris {
+            let [a, b, c] = t.map(|i| first as usize + i as usize);
+            let n = cross(sub(mouth.0[b].pos, mouth.0[a].pos), sub(mouth.0[c].pos, mouth.0[a].pos));
+            for i in [a, b, c] {
+                mouth.0[i].nor = add3(mouth.0[i].nor, n);
+            }
+            mouth.1.extend_from_slice(&[a as u32, b as u32, c as u32]);
+        }
+        let _ = &px.name;
+    }
+    for v in &mut mouth.0 {
+        v.nor = norm(v.nor);
+    }
+    // (the anchors, no part of the skin)
+    out.truncate(mh.n_body);
+    (out, indices, neck, mouth)
 }
 
 /// Corrective blend shapes, as a rig's are: how the skin moves as a joint bends, beyond what its
@@ -1117,11 +1353,6 @@ fn corrective_shapes(verts: &mut [SkinVert], bind: &[M4; BONES]) {
             let qt = world(&inv[B_TORSO], v.pos);
             let az = qt[2].abs();
             let side_i = if qt[2] < 0.0 { 0usize } else { 1usize };
-            // Pectoralis major flexing/lifting with its side's arm (driver 2/3)
-            if qt[0] > 0.04 && qt[1] > 0.39 && qt[1] < 0.57 && az > 0.02 && az < 0.18 {
-                let pec = bell(qt[1] - 0.48, 0.075) * bell(az - 0.095, 0.08);
-                offer(0.011 * pec, 2 + side_i);
-            }
             // Latissimus dorsi flaring along the upper lateral back with arm elevation (driver 2/3)
             if qt[0] < 0.01 && qt[1] > 0.28 && qt[1] < 0.54 && az > 0.08 {
                 let lat = bell(qt[1] - 0.42, 0.11) * bell(az - 0.15, 0.075);
@@ -1218,6 +1449,9 @@ pub struct BodyFit {
 /// skin it lies there, and its colour and fabric there.
 struct Garment {
     on: Vec<Option<(f32, V3, f32)>>,
+    /// a neckline: how far each skin vertex is below it (positive: covered), to lay the garment's
+    /// edge exactly along it rather than along the mesh's triangles
+    collar: Option<Vec<f32>>,
     /// how much it drapes (smoothing passes): a gi hangs over the muscles, a T-shirt shows them a
     /// little, jeans hug them
     drape: u32,
@@ -1518,8 +1752,347 @@ fn mh_generate_hair(
 /// thigh) as cloth does; the skin under a garment isn't drawn. The hair over it, a surface of its
 /// own fitted to the skull. The skin's occlusion from all of them. And what the body measures
 /// where the rigid parts go (see `BodyFit`).
+/// A garment draped by physics, as a game's cloth is (position-based dynamics: particles and
+/// constraints, solved a few dozen times over, fast and light): each edge keeps its length, each
+/// pair of triangles keeps its bend (the points across it their distance: a little stiff, so the
+/// fabric bridges a hollow, the navel, the grooves of the abs, rather than sinking into it),
+/// gravity hangs it a little, and the body holds it out (each particle 3 mm off the skin under it,
+/// along that skin's normal); its cut edges stay where they're cut. Solved once, on the body in
+/// its bind pose; the skinning moves it after. `at[i]`: skin vertex i's garment vertex (or none).
+fn drape_solve(verts: &mut [SkinVert], at: &[u32], tris: &[[u32; 3]], edge: &[bool], bare: usize, under: Option<&[u32]>) {
+    if std::env::var("MH_DRAPE").is_ok() {
+        let lo = (0..bare).filter(|&i| edge[i] && at[i] != u32::MAX).map(|i| verts[i].pos).filter(|p| p[1] > 0.9 && p[1] < 1.2 && p[0] > 0.05 && p[2].abs() < 0.05).count();
+        let all = (0..bare).filter(|&i| edge[i] && at[i] != u32::MAX).count();
+        eprintln!("drape: {all} edge vertices, {lo} of them on the belly's front");
+        for i in 0..bare {
+            let p = verts[i].pos;
+            if edge[i] && at[i] != u32::MAX && p[0] > 0.08 && p[1] > 1.03 && p[1] < 1.2 && p[2].abs() < 0.04 {
+                eprintln!("  pinned on the belly: skin {i} at {:?} nor {:?}", p.map(|v| (v * 1000.0).round() / 1000.0), verts[i].nor.map(|v| (v * 100.0).round() / 100.0));
+            }
+        }
+    }
+    const THICK: f32 = 0.003;
+    const ITERS: usize = 30;
+    // (the particles: the garment's vertices, by their skin vertex)
+    let idx: Vec<usize> = (0..bare).filter(|&i| at[i] != u32::MAX).collect();
+    let mut x: Vec<V3> = vec![[0.0; 3]; bare];
+    for &i in &idx {
+        x[i] = verts[at[i] as usize].pos;
+    }
+    // stretch: each edge; bend: across each edge two triangles share, their far corners
+    let mut stretch: HashMap<(u32, u32), f32> = HashMap::new();
+    let mut opposite: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    for t in tris {
+        for (a, b, o) in [(t[0], t[1], t[2]), (t[1], t[2], t[0]), (t[2], t[0], t[1])] {
+            let key = (a.min(b), a.max(b));
+            stretch.entry(key).or_insert_with(|| len3(sub(x[a as usize], x[b as usize])));
+            opposite.entry(key).or_default().push(o);
+        }
+    }
+    let stretch: Vec<(u32, u32, f32)> = stretch.into_iter().map(|((a, b), l)| (a, b, l)).collect();
+    let bend: Vec<(u32, u32, f32)> = opposite
+        .values()
+        .filter(|o| o.len() == 2)
+        .map(|o| (o[0], o[1], len3(sub(x[o[0] as usize], x[o[1] as usize]))))
+        .collect();
+    let pinned = |i: usize| edge[i];
+    // (which way is out from each skin point: the way the cloth starts from it, over the smoothed
+    // body; the skin's own normal turns sideways, even inwards, down in the navel, and the cloth
+    // was dragged in after it)
+    let out_dir: Vec<V3> = (0..bare).map(|i| if at[i] == u32::MAX { [0.0; 3] } else { let d = sub(x[i], verts[i].pos); if len3(d) > 1e-6 { norm(d) } else { verts[i].nor } }).collect();
+    let project = |x: &mut Vec<V3>, a: usize, b: usize, rest: f32, k: f32| {
+        let d = sub(x[b], x[a]);
+        let l = len3(d);
+        if l < 1e-7 {
+            return;
+        }
+        let (wa, wb) = (if pinned(a) { 0.0 } else { 1.0 }, if pinned(b) { 0.0 } else { 1.0 });
+        let w = wa + wb;
+        if w == 0.0 {
+            return;
+        }
+        let c = mul3(d, k * (l - rest) / (l * w));
+        x[a] = add3(x[a], mul3(c, wa));
+        x[b] = sub(x[b], mul3(c, wb));
+    };
+    for _ in 0..ITERS {
+        // (gravity: just a little hang; more, and it bunched up over the hem it hangs from)
+        for &i in &idx {
+            if !pinned(i) {
+                x[i][1] -= 0.00013;
+            }
+        }
+        for &(a, b, rest) in &stretch {
+            project(&mut x, a as usize, b as usize, rest, 1.0);
+        }
+        for &(a, b, rest) in &bend {
+            project(&mut x, a as usize, b as usize, rest, 0.6);
+        }
+        // (the body: never closer to the skin than its thickness; nor to the garment under it,
+        // where there's one (a top over the trousers' waistband, which poked through it))
+        for &i in &idx {
+            let n = out_dir[i];
+            let mut floor = |s: V3| {
+                let d = dot3(sub(x[i], s), n);
+                if d < THICK {
+                    x[i] = add3(x[i], mul3(n, THICK - d));
+                }
+            };
+            floor(verts[i].pos);
+            if let Some(u) = under {
+                if u[i] != u32::MAX {
+                    floor(verts[u[i] as usize].pos);
+                }
+            }
+        }
+    }
+    // (stiffness at the scale of a dent: the bends hold across one edge, and where the skin's
+    // triangles crowd (the navel's ring) a few millimetres' pucker passed them all. Cloth this
+    // stiff bridges a hollow; so each particle below its neighbours' middle is lifted to it, out
+    // only, never in, so it neither sinks into the body nor smooths the folds away)
+    let mut nbrs: Vec<Vec<u32>> = vec![vec![]; bare];
+    for &(a, b, _) in &stretch {
+        nbrs[a as usize].push(b);
+        nbrs[b as usize].push(a);
+    }
+    for _ in 0..12 {
+        let prev = x.clone();
+        for &i in &idx {
+            if pinned(i) || nbrs[i].is_empty() {
+                continue;
+            }
+            let mid = mul3(nbrs[i].iter().fold([0.0f32; 3], |a, &j| add3(a, prev[j as usize])), 1.0 / nbrs[i].len() as f32);
+            let d = dot3(sub(mid, prev[i]), out_dir[i]);
+            if d > 0.0 {
+                x[i] = add3(x[i], mul3(out_dir[i], d));
+            }
+        }
+    }
+    // (and the navel's inner rings, lifted out of its hollow onto the bridge over it, were
+    // folded over each other: each corner of a triangle facing in is moved to its neighbours'
+    // middle along the cloth too, till none does)
+    for _ in 0..40 {
+        let mut folded = vec![false; bare];
+        for t in tris {
+            let [a, b, c] = t.map(|i| i as usize);
+            let (u, w) = (sub(x[b], x[a]), sub(x[c], x[a]));
+            let n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+            let out = add3(add3(out_dir[a], out_dir[b]), out_dir[c]);
+            if dot3(n, out) <= 0.0 {
+                folded[a] = true;
+                folded[b] = true;
+                folded[c] = true;
+            }
+        }
+        if !folded.iter().any(|&f| f) {
+            break;
+        }
+        let prev = x.clone();
+        for &i in &idx {
+            if folded[i] && !pinned(i) && !nbrs[i].is_empty() {
+                let mid = mul3(nbrs[i].iter().fold([0.0f32; 3], |a, &j| add3(a, prev[j as usize])), 1.0 / nbrs[i].len() as f32);
+                let d = sub(mid, prev[i]);
+                let up = dot3(d, out_dir[i]);
+                x[i] = add3(prev[i], if up < 0.0 { sub(d, mul3(out_dir[i], up)) } else { d });
+            }
+        }
+    }
+    if std::env::var("MH_DRAPE").is_ok() {
+        // (the navel: the deepest point of the belly's front, and the cloth over it and round it)
+        let navel = idx.iter().copied().filter(|&i| { let p = verts[i].pos; p[0] > 0.05 && p[1] > 1.0 && p[1] < 1.2 && p[2].abs() < 0.012 }).min_by(|&a, &b| verts[a].pos[0].total_cmp(&verts[b].pos[0]));
+        if let Some(n) = navel {
+            let s = verts[n].pos;
+            eprintln!("navel skin {:?} nor {:?}; cloth there {:?} (edge {})", s, verts[n].nor, x[n], edge[n]);
+            for &i in &idx {
+                let p = verts[i].pos;
+                if (p[1] - s[1]).abs() < 0.004 && (p[2] - s[2]).abs() < 0.05 {
+                    eprintln!("   z {:+.3}: skin x {:.3}, cloth x {:.3}", p[2], p[0], x[i][0]);
+                }
+            }
+        }
+    }
+    if std::env::var("MH_DRAPE").is_ok() {
+        // (the pucker: the particle furthest in from its neighbours' middle, on the belly)
+        let mut worst = (0f32, 0usize);
+        for &i in &idx {
+            let p = verts[i].pos;
+            if !(p[0] > 0.05 && p[1] > 0.98 && p[1] < 1.25 && p[2].abs() < 0.08) {
+                continue;
+            }
+            let nb: Vec<usize> = stretch.iter().filter(|e| e.0 as usize == i || e.1 as usize == i).map(|e| if e.0 as usize == i { e.1 as usize } else { e.0 as usize }).collect();
+            if nb.is_empty() {
+                continue;
+            }
+            let mid = mul3(nb.iter().fold([0.0f32; 3], |a, &j| add3(a, x[j])), 1.0 / nb.len() as f32);
+            let dent = mid[0] - x[i][0];
+            if dent > worst.0 {
+                worst = (dent, i);
+            }
+        }
+        let i = worst.1;
+        let nb: Vec<usize> = stretch.iter().filter(|e| e.0 as usize == i || e.1 as usize == i).map(|e| if e.0 as usize == i { e.1 as usize } else { e.0 as usize }).collect();
+        eprintln!("  pucker {:.1} mm: skin {i} at {:?} nor {:?}; cloth {:?}; out {:?}; pinned {}; neighbours {:?}", worst.0 * 1000.0, verts[i].pos, verts[i].nor, x[i], out_dir[i], edge[i], nb.iter().map(|&j| (j, x[j][0])).collect::<Vec<_>>());
+        for &i in &idx {
+            let p = verts[i].pos;
+            if p[0] > 0.08 && p[1] > 1.0 && p[1] < 1.2 && p[2].abs() < 0.05 && len3(sub(x[i], p)) < 0.012 && false {
+                let nb: Vec<usize> = stretch.iter().filter(|e| e.0 as usize == i || e.1 as usize == i).map(|e| if e.0 as usize == i { e.1 as usize } else { e.0 as usize }).collect();
+                eprintln!("  hugging: skin {i} at {:?} nor {:?}, cloth {:?}, out {:?}, {} edges, pinned {}", p.map(|v| (v * 1000.0).round() / 1000.0), verts[i].nor.map(|v| (v * 100.0).round() / 100.0), x[i].map(|v| (v * 1000.0).round() / 1000.0), out_dir[i].map(|v| (v * 100.0).round() / 100.0), nb.len(), edge[i]);
+            }
+        }
+    }
+    for &i in &idx {
+        let v = &mut verts[at[i] as usize];
+        v.pos = x[i];
+        // (cloth doesn't flex muscles or breathe: of the skin's corrective shapes, only the
+        // joints' creases (the elbows, the shoulders, the knees, the hips) bend it; the abs'
+        // took it down into the navel)
+        if !(0.0..=7.5).contains(&v.corr[3]) {
+            v.corr = NO_CORR;
+        }
+    }
+}
+
+/// The mouth's inside. MakeHuman's own teeth and tongue (its proxies, fitted in mh_skin), the
+/// upper teeth on the head, the lower and the tongue on the jaw; and, since its body has no mouth
+/// of its own (MakeHuman paints the inside dark with its skin texture), a dark lining behind them,
+/// made here in the head's frame (x forward, y up, z across) from where the lips are: half an
+/// ellipsoid opening forward, its roof on the head and its floor on the jaw, as wide as a smile
+/// opens the lips. Without them a dropped jaw (a laugh, a shout, a blow's pain) showed the head's
+/// own inside.
+fn mh_mouth(verts: &mut Vec<SkinVert>, indices: &mut Vec<u32>, marks: &[u8], bare: usize, head: &M4, mouth: Mouth) {
+    let head_inv = invert(head);
+    let lips: Vec<V3> = (0..bare.min(marks.len())).filter(|&i| marks[i] & 1 != 0).map(|i| world(&head_inv, verts[i].pos)).collect();
+    if lips.len() < 8 {
+        return;
+    }
+    // (where the lips meet: the widest gap up the middle of them; each lip's front there; their
+    // half width, the corners not marked, at least a mouth's)
+    let mut ys: Vec<f32> = lips.iter().filter(|q| q[2].abs() < 0.01).map(|q| q[1]).collect();
+    ys.sort_by(|a, b| a.total_cmp(b));
+    if ys.len() < 4 {
+        return;
+    }
+    let gap = (1..ys.len()).max_by(|&a, &b| (ys[a] - ys[a - 1]).total_cmp(&(ys[b] - ys[b - 1]))).expect("some");
+    let mid_y = (ys[gap] + ys[gap - 1]) / 2.0;
+    let front_of = |upper: bool| {
+        lips.iter().filter(|q| q[2].abs() < 0.01 && (q[1] > mid_y) == upper).map(|q| q[0]).fold(f32::MIN, f32::max)
+    };
+    let (front_up, front_lo) = (front_of(true), front_of(false));
+    let front_lo = if front_lo == f32::MIN { front_up - 0.004 } else { front_lo };
+    let half = lips.iter().map(|q| q[2].abs()).fold(0f32, f32::max).clamp(0.022, 0.03);
+    if std::env::var("MH_MOUTH").is_ok() {
+        eprintln!("mouth: meet {mid_y:.4} upper front {front_up:.4} lower front {front_lo:.4} half {half:.4}");
+    }
+    // (the lining's front just behind the upper lip)
+    let x0 = front_up - 0.0075;
+    // the upper lip raised by a smile (driver 14): its middle lifted a few millimetres off the front
+    // teeth, most at the lip's edge, fading out up towards the nose and round to the corners
+    let up_dir = sub(world(head, [0.0, 1.0, 0.0]), world(head, [0.0; 3]));
+    let fwd_dir = sub(world(head, [1.0, 0.0, 0.0]), world(head, [0.0; 3]));
+    for v in verts[..bare].iter_mut() {
+        if v.corr[3] >= 0.0 {
+            continue;
+        }
+        let q = world(&head_inv, v.pos);
+        let above = q[1] - mid_y;
+        // (the inner edge too, curled in just below where the lips meet)
+        if q[0] < front_up - 0.025 || !(-0.007..0.02).contains(&above) || q[2].abs() > half * 1.15 {
+            continue;
+        }
+        let k = (1.0 - (above / 0.02).max(0.0)).powi(2) * (1.0 - (q[2].abs() / (half * 1.15)).powi(2));
+        if k <= 0.01 {
+            continue;
+        }
+        let d = add3(mul3(up_dir, 0.0045 * k), mul3(fwd_dir, 0.0008 * k));
+        v.corr = [d[0], d[1], d[2], 14.0];
+    }
+    let to_rig = |q: V3| world(head, q);
+    let dir = |n: V3| norm(sub(world(head, n), world(head, [0.0; 3])));
+    let push = |verts: &mut Vec<SkinVert>, q: V3, n: V3, col: V3, ao: f32, jaw: f32| -> u32 {
+        // (on the head, or the jaw, or between near the lips' line)
+        let (bones, weights) = if jaw >= 1.0 {
+            ([B_JAW as f32, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])
+        } else if jaw <= 0.0 {
+            ([B_HEAD as f32, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])
+        } else {
+            ([B_HEAD as f32, B_JAW as f32, 0.0, 0.0], [1.0 - jaw, jaw, 0.0, 0.0])
+        };
+        verts.push(SkinVert { pos: to_rig(q), nor: dir(n), col: [col[0], col[1], col[2], M_SKIN + 0.5 * (1.0 - ao).clamp(0.0, 0.98)], bones, weights, corr: NO_CORR });
+        (verts.len() - 1) as u32
+    };
+    let quad = |indices: &mut Vec<u32>, a: u32, b: u32, c: u32, d: u32| indices.extend_from_slice(&[a, b, c, a, c, d]);
+    // the lining: half an ellipsoid opening forward, its rim round the teeth's backs; the roof on
+    // the head, the floor (and the tongue) on the jaw
+    let dark = [0.075, 0.022, 0.024];
+    // (as wide as a smile opens the lips, its rim bent back at the sides to stay inside the cheeks)
+    let (cx, ry, rz, rx) = (x0 - 0.003, 0.017, (half * 1.55).max(0.034), 0.034);
+    const LAT: usize = 10;
+    const LON: usize = 24;
+    let mut grid: Vec<Vec<u32>> = Vec::new();
+    for i in 0..=LAT {
+        // (from the rim (forward) to the back of the throat)
+        let a = std::f32::consts::FRAC_PI_2 * i as f32 / LAT as f32;
+        let mut row = Vec::new();
+        for j in 0..=LON {
+            let b = std::f32::consts::TAU * j as f32 / LON as f32;
+            let (y, z) = (b.sin() * a.cos(), b.cos() * a.cos());
+            let x = -a.sin();
+            let q = [cx + rx * x - 0.02 * z * z, mid_y + ry * y, rz * z];
+            // (inward)
+            let n = norm([-x / rx, -y / ry, -z / rz]);
+            let jaw = (0.5 - y * 3.0).clamp(0.0, 1.0);
+            let deep = 0.4 + 0.6 * (1.0 - i as f32 / LAT as f32);
+            row.push(push(verts, q, n, dark, 0.3 * deep, jaw));
+        }
+        grid.push(row);
+    }
+    for i in 0..LAT {
+        for j in 0..LON {
+            quad(indices, grid[i][j], grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1]);
+        }
+    }
+    // MakeHuman's teeth and tongue, darker the further back they are (the mouth's shadow)
+    let (mv, mi) = mouth;
+    if std::env::var("MH_MOUTH").is_ok() {
+        let qs: Vec<V3> = mv.iter().map(|v| world(&head_inv, v.pos)).collect();
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for q in &qs {
+            for a in 0..3 {
+                lo[a] = lo[a].min(q[a]);
+                hi[a] = hi[a].max(q[a]);
+            }
+        }
+        let mut by: std::collections::BTreeMap<String, usize> = Default::default();
+        for v in &mv {
+            let key = (0..4).filter(|&k| v.weights[k] > 0.0).map(|k| format!("{}:{:.2}", v.bones[k], v.weights[k])).collect::<Vec<_>>().join(" ");
+            *by.entry(key).or_default() += 1;
+        }
+        eprintln!("  mouth bones: {by:?}");
+        // (the skin round the mouth: what it follows)
+        let mut skin_by: std::collections::BTreeMap<String, usize> = Default::default();
+        for v in &verts[..bare] {
+            let q = world(&head_inv, v.pos);
+            if q[0] > 0.03 && q[1] > -0.11 && q[1] < -0.03 && q[2].abs() < 0.05 {
+                let torso: f32 = (0..4).filter(|&k| v.bones[k] as usize == B_TORSO).map(|k| v.weights[k]).sum();
+                let key = format!("torso {:.1}, x {:.2}", torso, (q[0] * 50.0).round() / 50.0);
+                *skin_by.entry(key).or_default() += 1;
+            }
+        }
+        eprintln!("  mouth skin: {skin_by:?}");
+        eprintln!("  mouth parts (head frame): x {:.4}..{:.4} y {:.4}..{:.4} z {:.4}..{:.4}; lips front {front_up:.4}/{front_lo:.4}, meet {mid_y:.4}, half {half:.4}", lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
+    }
+    let first = verts.len() as u32;
+    for mut v in mv {
+        let q = world(&head_inv, v.pos);
+        let dark = ((front_up - 0.006 - q[0]) / 0.04).clamp(0.0, 1.0) * 0.75;
+        v.col[3] = M_SKIN + 0.5 * dark;
+        verts.push(v);
+    }
+    indices.extend(mi.into_iter().map(|i| first + i));
+}
+
 fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], hair: Parts, prim: &dyn Fn((usize, Shape, V3, f32)) -> Prim) -> SkinMesh {
-    let (mut skin, indices, neck) = mh_skin(mh, look, bind);
+    let (mut skin, indices, neck, mouth) = mh_skin(mh, look, bind);
     corrective_shapes(&mut skin, bind);
     let o = |m: &M4| world(m, [0.0; 3]);
     let outfit = if look.agent { 99 } else { look.outfit };
@@ -1538,11 +2111,11 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
     let (top, bottom) = match outfit {
         0 => (Some(Top { col: look.gi, mat: M_CLOTH, loose: 0.03, sleeve: 0.07, low: 0.06, v: 0.24, band: None, drape: 12 }), Some(Bottom { col: look.gi, mat: M_CLOTH, loose: 0.026, flare: 0.035, hem: ankle + 0.08, band: None, drape: 10 })),
         1 => (Some(Top { col: look.gi, mat: M_CLOTH, loose: 0.03, sleeve: 0.42, low: 0.06, v: 0.2, band: None, drape: 12 }), Some(Bottom { col: look.gi, mat: M_CLOTH, loose: 0.026, flare: 0.035, hem: ankle + 0.08, band: None, drape: 10 })),
-        2 => (Some(Top { col: look.top, mat: M_KNIT, loose: 0.012, sleeve: 0.15, low: -0.03, v: 0.0, band: Some(shade_(look.top, 0.6)), drape: 5 }), Some(Bottom { col: look.bottom, mat: M_TWILL, loose: 0.02, flare: 0.02, hem: ankle + 0.06, band: None, drape: 8 })),
-        3 => (Some(Top { col: look.top, mat: M_KNIT, loose: 0.024, sleeve: 0.55, low: 0.01, v: 0.0, band: Some(shade_(look.top, 0.78)), drape: 10 }), Some(Bottom { col: look.bottom, mat: M_DENIM, loose: 0.007, flare: 0.004, hem: ankle + 0.05, band: None, drape: 2 })),
+        2 => (Some(Top { col: look.top, mat: M_KNIT, loose: 0.018, sleeve: 0.15, low: -0.03, v: 0.0, band: Some(shade_(look.top, 0.6)), drape: 5 }), Some(Bottom { col: look.bottom, mat: M_TWILL, loose: 0.02, flare: 0.02, hem: ankle + 0.06, band: None, drape: 8 })),
+        3 => (Some(Top { col: look.top, mat: M_KNIT, loose: 0.03, sleeve: 0.55, low: 0.01, v: 0.0, band: Some(shade_(look.top, 0.78)), drape: 10 }), Some(Bottom { col: look.bottom, mat: M_DENIM, loose: 0.007, flare: 0.004, hem: ankle + 0.05, band: None, drape: 2 })),
         4 => (None, Some(Bottom { col: look.bottom, mat: M_SHINY, loose: 0.022, flare: 0.0, hem: knee + 0.14, band: Some(look.trim), drape: 6 })),
-        99 => (Some(Top { col: dark, mat: M_WOOL, loose: 0.018, sleeve: 0.55, low: 0.05, v: 0.2, band: None, drape: 10 }), Some(Bottom { col: dark, mat: M_WOOL, loose: 0.014, flare: 0.004, hem: ankle + 0.05, band: None, drape: 8 })),
-        _ => (Some(Top { col: look.gi, mat: M_SHINY, loose: 0.02, sleeve: 0.55, low: 0.01, v: 0.0, band: Some(look.trim), drape: 8 }), Some(Bottom { col: look.gi, mat: M_SHINY, loose: 0.018, flare: 0.006, hem: ankle + 0.05, band: None, drape: 6 })),
+        99 => (Some(Top { col: dark, mat: M_WOOL, loose: 0.022, sleeve: 0.55, low: 0.05, v: 0.2, band: None, drape: 10 }), Some(Bottom { col: dark, mat: M_WOOL, loose: 0.014, flare: 0.004, hem: ankle + 0.05, band: None, drape: 8 })),
+        _ => (Some(Top { col: look.gi, mat: M_SHINY, loose: 0.024, sleeve: 0.55, low: 0.01, v: 0.0, band: Some(look.trim), drape: 8 }), Some(Bottom { col: look.gi, mat: M_SHINY, loose: 0.018, flare: 0.006, hem: ankle + 0.05, band: None, drape: 6 })),
     };
     // High, snug waistband on boxer trunks (outfit 4) so the glutes are completely covered;
     // slightly higher natural waist on trousers too so no bum crack ever shows.
@@ -1590,11 +2163,11 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                 Some(((b.loose * top_taper) + b.flare * down + extra_loose, col, b.mat))
             })
             .collect();
-        cloths.push(Garment { on, drape: b.drape });
+        cloths.push(Garment { on, drape: b.drape, collar: None });
     }
     if let Some(t) = &top {
         let up_inv = [invert(&bind[B_UPPER[0]]), invert(&bind[B_UPPER[1]])];
-        let on = skin
+        let on: Vec<Option<(f32, V3, f32)>> = skin
             .iter()
             .map(|v| {
                 let main = v.bones[0] as usize;
@@ -1685,7 +2258,18 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                 Some((loose, col, t.mat))
             })
             .collect();
-        cloths.push(Garment { on, drape: t.drape });
+        let below_collar: Vec<f32> = skin.iter().map(|v| collar(v) - v.pos[1]).collect();
+        // (snug at the neck, as a crew neck is: drawn in over its last 4 cm, so there's no gap
+        // between it and the neck to see its inside through)
+        let on: Vec<Option<(f32, V3, f32)>> = on.into_iter().zip(&below_collar).map(|(o, &g)| o.map(|(l, c, m)| (l * (0.3 + 0.7 * (g / 0.04).clamp(0.0, 1.0)), c, m))).collect();
+        if std::env::var("MH_DRAPE").is_ok() {
+            for (i, v) in skin.iter().enumerate() {
+                if on[i].is_none() && v.pos[1] > 0.9 && v.pos[1] < 1.2 && v.pos[0] > 0.05 && v.pos[2].abs() < 0.05 {
+                    eprintln!("top misses skin {i} at {:?}: bones {:?} weights {:?}", v.pos.map(|x| (x * 1000.0).round() / 1000.0), v.bones, v.weights.map(|w| (w * 100.0).round() / 100.0));
+                }
+            }
+        }
+        cloths.push(Garment { on, drape: t.drape, collar: Some(below_collar) });
     }
 
     // the skin under a garment, not drawn (a triangle stays if any of its corners is uncovered, so
@@ -1794,6 +2378,10 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
     // the hair
     out.verts = skin;
     let bare = out.verts.len();
+    // (each garment's vertex for each skin vertex, as made: the one under the next)
+    let mut under: Option<Vec<u32>> = None;
+    // (and where its triangles are in the indices, by their skin corners)
+    let mut under_tris: Option<(usize, Vec<[u32; 3]>, Vec<u32>)> = None;
     for c in &cloths {
         let mut at = vec![u32::MAX; bare];
         let first = out.verts.len();
@@ -1837,6 +2425,41 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                 b_near[b as usize].push(a);
             }
         }
+        // A neckline laid exactly along its line: each edge vertex by it moved over the skin to where
+        // the line crosses, towards its neighbours past it (as a sewn neckline is a clean curve;
+        // cut along MakeHuman's triangles it was a staircase, its hem showing in dark wedges)
+        if let Some(g) = &c.collar {
+            let mut skin_near: Vec<Vec<u32>> = vec![Vec::new(); bare];
+            for t in indices.chunks(3) {
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    if (a as usize) < bare && (b as usize) < bare {
+                        skin_near[a as usize].push(b);
+                        skin_near[b as usize].push(a);
+                    }
+                }
+            }
+            for i in 0..bare {
+                if !edge[i] || at[i] == u32::MAX || !(0.0..0.03).contains(&g[i]) {
+                    continue;
+                }
+                let loose = c.on[i].map_or(0.0, |x| x.0);
+                let here = add3(out.verts[i].pos, mul3(out.verts[i].nor, loose));
+                let (mut sum, mut n) = ([0.0f32; 3], 0);
+                for &j in &skin_near[i] {
+                    let j = j as usize;
+                    if at[j] != u32::MAX || g[j] > 0.0 {
+                        continue;
+                    }
+                    let t = g[i] / (g[i] - g[j]);
+                    let there = add3(out.verts[j].pos, mul3(out.verts[j].nor, loose));
+                    sum = add3(sum, add3(here, mul3(sub(there, here), t)));
+                    n += 1;
+                }
+                if n > 0 {
+                    out.verts[at[i] as usize].pos = mul3(sum, 1.0 / n as f32);
+                }
+            }
+        }
         // Smooth boundary loops gently along their edge so MakeHuman's triangle grid doesn't create
         // sawtooth hems/cuffs/collars, while keeping them at their garment clearance off the skin.
         for _ in 0..3 {
@@ -1860,24 +2483,81 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                 }
             }
         }
-        for _ in 0..c.drape {
-            let was: Vec<V3> = (0..bare).map(|i| if at[i] == u32::MAX { [0.0; 3] } else { out.verts[at[i] as usize].pos }).collect();
+        // A top hangs over the body rather than following it (laid over the smoothed body, above),
+        // then draped a little, each pass a step in and a slightly bigger one back (Taubin's: no
+        // shrinking), and kept off the skin only enough not to pass through it: it rests on the
+        // chest, the shoulders and the shoulder blades and bridges the hollows between (the abs,
+        // under the pecs, the spine), a little stiff, as cloth is. Held half its looseness off
+        // every point of the skin it followed every muscle, shrink-wrapped. (Trousers as before:
+        // jeans hug.)
+        let top = c.collar.is_some();
+        if top {
+            // (stiff: laid over the body's broad shape, not its detail: the skin it covers smoothed
+            // hard (Taubin's, many passes: the muscles, the grooves between them, the crevices
+            // gone, the torso's shape and size kept), the top hung its looseness off that, along
+            // that smooth surface's own normals; its cut edges where they are)
+            let mut smooth: Vec<V3> = (0..bare).map(|i| out.verts[i].pos).collect();
+            for _ in 0..100 {
+                for &lambda in &[0.6f32, -0.62] {
+                    let was = smooth.clone();
+                    for i in 0..bare {
+                        if at[i] == u32::MAX || near[i].is_empty() || edge[i] {
+                            continue;
+                        }
+                        let mut m = [0.0f32; 3];
+                        for &j in &near[i] {
+                            m = add3(m, was[j as usize]);
+                        }
+                        let m = mul3(m, 1.0 / near[i].len() as f32);
+                        smooth[i] = add3(was[i], mul3(sub(m, was[i]), lambda));
+                    }
+                }
+            }
+            let mut sn = vec![[0.0f32; 3]; bare];
+            for t in &tris {
+                let [a, b, d] = t.map(|i| smooth[i as usize]);
+                let n = cross(sub(b, a), sub(d, a));
+                for &i in t {
+                    sn[i as usize] = add3(sn[i as usize], n);
+                }
+            }
+            // (the smooth surface's normals turned out, all of them one way: the way most of the
+            // skin's face; vertex by vertex, the navel's, which face into it, turned the cloth in)
+            let agree: f32 = (0..bare).filter(|&i| at[i] != u32::MAX).map(|i| dot3(sn[i], out.verts[i].nor).signum()).sum();
+            let out_sign = if agree < 0.0 { -1.0 } else { 1.0 };
             for i in 0..bare {
-                if at[i] == u32::MAX || near[i].is_empty() || edge[i] {
+                if at[i] == u32::MAX || edge[i] {
                     continue;
                 }
-                let mut m = [0.0f32; 3];
-                for &j in &near[i] {
-                    m = add3(m, was[j as usize]);
-                }
-                let m = mul3(m, 1.0 / near[i].len() as f32);
-                let v = &mut out.verts[at[i] as usize];
-                v.pos = mul3(add3(v.pos, m), 0.5);
-                let (skin_at, n, loose) = (out.verts[i].pos, out.verts[i].nor, c.on[i].unwrap().0);
-                let v = &mut out.verts[at[i] as usize];
-                let d = dot3(sub(v.pos, skin_at), n);
-                if d < loose * 0.5 {
-                    v.pos = add3(v.pos, mul3(n, loose * 0.5 - d));
+                let loose = c.on[i].unwrap().0;
+                let n = mul3(norm(sn[i]), out_sign);
+                out.verts[at[i] as usize].pos = add3(smooth[i], mul3(n, loose));
+            }
+            drape_solve(&mut out.verts, &at, &tris, &edge, bare, under.as_deref());
+        }
+        // (a top's drape is the solver's, above)
+        let (passes, steps): (u32, &[f32]) = if top { (0, &[]) } else { (c.drape, &[0.5]) };
+        for _ in 0..passes {
+            for &lambda in steps {
+                let was: Vec<V3> = (0..bare).map(|i| if at[i] == u32::MAX { [0.0; 3] } else { out.verts[at[i] as usize].pos }).collect();
+                for i in 0..bare {
+                    if at[i] == u32::MAX || near[i].is_empty() || edge[i] {
+                        continue;
+                    }
+                    let mut m = [0.0f32; 3];
+                    for &j in &near[i] {
+                        m = add3(m, was[j as usize]);
+                    }
+                    let m = mul3(m, 1.0 / near[i].len() as f32);
+                    let v = &mut out.verts[at[i] as usize];
+                    v.pos = add3(v.pos, mul3(sub(m, v.pos), lambda));
+                    let (skin_at, n, loose) = (out.verts[i].pos, out.verts[i].nor, c.on[i].unwrap().0);
+                    let floor = if top { 0.003 } else { loose * 0.5 };
+                    let v = &mut out.verts[at[i] as usize];
+                    let d = dot3(sub(v.pos, skin_at), n);
+                    if d < floor {
+                        v.pos = add3(v.pos, mul3(n, floor - d));
+                    }
                 }
             }
         }
@@ -1896,7 +2576,20 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
         for v in &mut out.verts[first..] {
             v.nor = norm(v.nor);
         }
+        // (the garment under a top, where the top wholly covers it, not drawn: as a game hides
+        // what's tucked under a shirt; there it only ever showed through, the trousers' waist
+        // poking out through a T-shirt's front. A band under the top's hem stays: no gap)
+        if c.collar.is_some() {
+            if let Some((start, utris, uat)) = under_tris.take() {
+                let inside = |i: u32| at[i as usize] != u32::MAX && !edge[i as usize];
+                let kept: Vec<u32> = utris.iter().filter(|t| !t.iter().all(|&i| inside(i))).flat_map(|t| t.map(|i| uat[i as usize])).collect();
+                out.indices.splice(start..start + utris.len() * 3, kept);
+            }
+        }
+        let start = out.indices.len();
         out.indices.extend(tris.iter().flat_map(|t| t.map(|i| at[i as usize])));
+        under = Some(at.clone());
+        under_tris = Some((start, tris.clone(), at.clone()));
 
         // Emit solidified turned-under thickness rims along every garment boundary loop (hems,
         // cuffs, collars, V-necks) so garments look like thick tailored fabric, never paper shells.
@@ -1907,13 +2600,18 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                     let sv = out.verts[idx as usize];
                     let ov = out.verts[at[idx as usize] as usize];
                     let loose = c.on[idx as usize].unwrap().0;
-                    // Turn cleanly inward toward the skin surface, slightly darkened for hem shadow
-                    let inner_pos = add3(sv.pos, mul3(sv.nor, (loose * 0.1).min(0.002)));
+                    // Turn cleanly inward toward the skin surface, slightly darkened for hem shadow:
+                    // straight in from the edge as it lies (a neckline's moved along its line), to
+                    // just off the skin, an even narrow band
+                    let _ = loose;
+                    let depth = (dot3(sub(ov.pos, sv.pos), sv.nor) - 0.0015).max(0.0);
+                    let inner_pos = sub(ov.pos, mul3(sv.nor, depth));
                     let rim_nor = norm(sub(inner_pos, ov.pos));
                     let mut col = ov.col;
-                    col[0] *= 0.72;
-                    col[1] *= 0.72;
-                    col[2] *= 0.72;
+                    // (the turned-under inside, in its own shadow)
+                    col[0] *= 0.45;
+                    col[1] *= 0.45;
+                    col[2] *= 0.45;
                     inner_at[idx as usize] = out.verts.len() as u32;
                     out.verts.push(SkinVert { pos: inner_pos, nor: rim_nor, col, ..sv });
                 }
@@ -2027,5 +2725,8 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
 
     let (skin, rest) = out.verts.split_at_mut(bare);
     mh_occlusion(skin, rest);
+    if !look.agent {
+        mh_mouth(&mut out.verts, &mut out.indices, &mh.marks, bare, &bind[B_HEAD], mouth);
+    }
     SkinMesh { verts: out.verts, indices: out.indices, bind_inv, key: look_key(look), fit: Some(fit) }
 }

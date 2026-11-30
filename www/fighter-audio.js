@@ -284,15 +284,14 @@ function say(text) {
 
 /**
  * Called every frame with the HUD (see Arena.hud): plays what has just happened. `names` are the
- * two fighters, `robot(name)` whether a fighter is a robot, `speed` the playback's.
+ * two fighters, `robot(name)` whether a fighter is a robot.
  * Moving along by one move plays its sounds; a jump (the scrubber) plays nothing.
  */
-export function audioFrame(h, names, robot, speed, playing) {
+export function audioFrame(h, names, robot, playing) {
   if (!ctx || !soundOn || !active) return;
   const [i, , s, dur, kindN, w, , dmg, block, ko, perfect, round, winner] = h;
   const kind = KIND[kindN];
   const t = ctx.currentTime;
-  const fast = speed >= 8;
   if (i !== st.idx) {
     const next = i === st.idx + 1;
     st.idx = i;
@@ -306,26 +305,27 @@ export function audioFrame(h, names, robot, speed, playing) {
       cheer(t, 1.4);
       say((winner < 0 ? CALLS.draw() : CALLS.winner(names[winner])).say);
     } else if (kind === 'charge') {
-      if (!fast && Math.random() < 0.6) sfx.charge(t);
+      if (Math.random() < 0.6) sfx.charge(t);
     } else if (kind === 'special' || kind === 'super') {
       sfx.charge(t, true);
-      if (kind === 'super' && !fast) say(CALLS.super().say);
+      if (kind === 'super') say(CALLS.super().say);
     } else if (kind === 'forcepush') {
       sfx.charge(t, true);
-      if (!fast) say(CALLS.forcepush().say);
+      say(CALLS.forcepush().say);
     } else if (kind === 'rebase') {
       sfx.timewarp(t);
-      if (!fast) say(CALLS.rebase().say);
+      say(CALLS.rebase().say);
     } else if (kind === 'revert') {
       sfx.rewind(t);
-      if (!fast) say(CALLS.revert().say);
+      say(CALLS.revert().say);
     } else if (kind === 'undo' || kind === 'hotfix') {
       sfx.heal(t);
-      if (!fast) say((kind === 'undo' ? CALLS.undo() : CALLS.hotfix()).say);
+      say((kind === 'undo' ? CALLS.undo() : CALLS.hotfix()).say);
     } else if (kind === 'fumble') {
-      if (!fast) { sfx.slip(t + 0.1 / speed); say(CALLS.fumble().say); }
-    } else if (kind in DUR && !fast) {
-      sfx.whoosh(t + DUR[kind] * IMPACT[kind] * 0.4 / speed, kind === 'kick' ? 1.3 : 1);
+      sfx.slip(t + 0.1);
+      say(CALLS.fumble().say);
+    } else if (kind in DUR) {
+      sfx.whoosh(t + DUR[kind] * IMPACT[kind] * 0.4, kind === 'kick' ? 1.3 : 1);
     }
   }
   if (!playing) return;
@@ -336,8 +336,7 @@ export function audioFrame(h, names, robot, speed, playing) {
   }
   if (kind in IMPACT && !st.impact && s >= DUR[kind] * IMPACT[kind]) {
     st.impact = true;
-    // (at high speed, only the bigger blows, and not too many at once)
-    if (fast && dmg < 8 && !ko) return;
+    // (not too many at once)
     if (t - st.lastSfx < 0.04) return;
     st.lastSfx = t;
     // (whom the blow is aimed at: in the arena, the move's target, not simply 'the other one')
@@ -351,7 +350,7 @@ export function audioFrame(h, names, robot, speed, playing) {
     else if (kind === 'forcepush') { sfx.shockwave(t); sfx.blast(t, dmg); }
     else sfx.blast(t, dmg);
     const combo = h[30] ?? 1;
-    if (combo >= 3 && !fast) say(CALLS.streak(combo).say);
+    if (combo >= 3) say(CALLS.streak(combo).say);
     if (!block && robot(foe)) sfx.clang(t);
     if (!block && dmg >= 10) cheer(t, Math.min(1.2, dmg / 20));
   }
