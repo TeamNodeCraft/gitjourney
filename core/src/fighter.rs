@@ -2783,10 +2783,11 @@ fn draw_human(p: &mut Pen, r: &Rig, look: &Look, fit: Option<BodyFit>) {
         }
         2 => p.el(t, [wc, 0.06, 0.0], [2.0 * wr - 0.004, 0.05, 2.0 * wz - 0.004], mat([0.05, 0.03, 0.02], LIT, 0.4)),
         3 => {
-            // a hoodie: relaxed flat draped hood across the upper back + collar roll (no floating egg)
-            p.el(&rz(&tr(t, -0.088, 0.60, 0.0), 0.28), [0.0; 3], [0.095, 0.145, 0.255], top);
-            p.el(t, [-0.012, 0.672, 0.0], [0.165, 0.062, 0.185], mat(shade(look.top, 0.88), LIT, 0.05));
+            // On MakeHuman bodies, the hoodie hood is a real Verlet cloth-physics sheet (`hood_sheet`
+            // in fighter_cloth.rs) and the kangaroo pocket is contoured on the skinned hoodie.
             if fit.is_none() {
+                p.el(&rz(&tr(t, -0.088, 0.60, 0.0), 0.28), [0.0; 3], [0.095, 0.145, 0.255], top);
+                p.el(t, [-0.012, 0.672, 0.0], [0.165, 0.062, 0.185], mat(shade(look.top, 0.88), LIT, 0.05));
                 p.bx(t, [belly, 0.22, 0.0], [0.03, 0.14, 0.26], mat(shade(look.top, 0.85), LIT, 0.05));
             }
         }
@@ -7280,6 +7281,44 @@ mod tests {
                 g.advance(0.05);
                 g.build(16.0 / 9.0);
                 assert!(g.scene.parts.iter().all(|p| p.m.iter().all(|v| v.is_finite())));
+            }
+        }
+    }
+
+    #[test]
+    fn no_outfit_is_missing_back_of_head_or_neck() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../www/fighter-body.bin");
+        let bytes = std::fs::read(path).expect("fighter-body.bin");
+        set_human_base(&bytes).expect("load mh");
+        for outfit in [0u8, 1, 2, 3, 4, 5] {
+            let mut l = look_for("hoodie_probe", 0);
+            l.outfit = outfit;
+            l.headwear = 3;
+            l.facial = 2;
+            l.hair_style = 1;
+            let m = human_mesh(&l);
+            // Count skin triangles (M_SKIN == 1.0) in the back-of-head & neck region
+            let head_y = world(&bind_pose()[B_HEAD], [0.0; 3])[1];
+            let mut slices = [0usize; 6];
+            let mut min_x = [9.0f32; 6];
+            for t in m.indices.chunks(3) {
+                let v0 = &m.verts[t[0] as usize];
+                if (v0.col[3].round() - M_SKIN).abs() > 0.1 {
+                    continue;
+                }
+                let cy = (v0.pos[1] + m.verts[t[1] as usize].pos[1] + m.verts[t[2] as usize].pos[1]) / 3.0;
+                let cx = (v0.pos[0] + m.verts[t[1] as usize].pos[0] + m.verts[t[2] as usize].pos[0]) / 3.0;
+                // 6 horizontal bands from neck base (head_y - 0.20) to crown (head_y + 0.10)
+                let idx = ((cy - (head_y - 0.20)) / 0.05).floor() as isize;
+                if (0..6).contains(&idx) && cx < 0.02 {
+                    slices[idx as usize] += 1;
+                    min_x[idx as usize] = min_x[idx as usize].min(cx);
+                }
+            }
+            eprintln!("outfit {outfit}: head_y={head_y:.3} back_tris={slices:?} min_x={min_x:?}");
+            // Every band from neck up to crown must have back-facing skin geometry (no missing head/neck!)
+            for b in 1..6 {
+                assert!(slices[b] >= 10, "outfit {outfit} missing back of head/neck in band {b}: {slices:?}");
             }
         }
     }

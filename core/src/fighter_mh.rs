@@ -76,6 +76,7 @@ const MJ_ELBOW: [usize; 2] = [5, 13];
 const MJ_WRIST: [usize; 2] = [6, 14];
 const MJ_EYE: [usize; 2] = [7, 15];
 const MJ_NECK: usize = 16;
+const MJ_HEAD: usize = 17;
 const MJ_CROWN: usize = 18;
 const MJ_WAIST: usize = 19;
 const MH_JOINTS: usize = 21;
@@ -378,6 +379,21 @@ fn mh_fold_weights(
             }
         }
 
+        // Smooth B_TORSO <-> B_HEAD transition across the neck (including the back of the neck,
+        // where MakeHuman's raw neck01 meets head directly with no neck02 overlap), so nodding or
+        // turning the head bends the nape smoothly instead of pinching a hard seam.
+        let neck_y = joints[MJ_NECK][1];
+        let head_y = joints[MJ_HEAD][1];
+        if p[1] >= neck_y - 0.1 && p[1] <= head_y + 0.25 {
+            let w_th = folded[i][B_TORSO] + folded[i][B_HEAD];
+            if w_th > 0.5 {
+                let u = ((p[1] - neck_y) / (head_y - neck_y).max(0.2)).clamp(0.0, 1.0);
+                let hb = ease(u);
+                folded[i][B_HEAD] = w_th * hb;
+                folded[i][B_TORSO] = w_th * (1.0 - hb);
+            }
+        }
+
         // Gentle graduation for torso-wall vertices well below the shoulder socket (keeping
         // MakeHuman's native A-pose armpit weights intact right around the glenohumeral joint!)
         for side in 0..2 {
@@ -675,8 +691,9 @@ enum Fit {
     Limb { from: V3, axis: V3, along: f32, girth: f32, len: f32, rot: [V3; 3], to: V3 },
     /// the hips and the chest: from MakeHuman's `from` to the rig's `to`, `s` everywhere but up,
     /// `up` upward; the chest's sides widened by up to `wide` at the shoulders' height, from the
-    /// waist and back to none at the neck (heights in MakeHuman's)
-    Trunk { from: V3, to: V3, s: f32, up: f32, wide: f32, waist: f32, shoulder: f32, neck: f32 },
+    /// waist and back to none at the neck (heights in MakeHuman's); above the shoulders it also
+    /// blends smoothly (`neck_dx`, `neck_dy`) so the neck meets `Fit::Head` seamlessly at `head_y`.
+    Trunk { from: V3, to: V3, s: f32, up: f32, wide: f32, waist: f32, shoulder: f32, neck: f32, head_y: f32, neck_dx: f32, neck_dy: f32 },
     /// the head: scaled by `s` from MakeHuman's `from` (between the eyes) to the rig's `to`
     Head { from: V3, to: V3, s: f32 },
 }
@@ -694,14 +711,15 @@ impl Fit {
                 let q = add3(mul3(axis, a), mul3(across, girth));
                 add3(to, [dot3(rot[0], q), dot3(rot[1], q), dot3(rot[2], q)])
             }
-            &Fit::Trunk { from, to, s, up, wide, waist, shoulder, neck } => {
+            &Fit::Trunk { from, to, s, up, wide, waist, shoulder, neck, head_y, neck_dx, neck_dy } => {
                 let q = mh_axes(sub(p, from));
                 let k = if p[1] < shoulder {
                     1.0 + (wide - 1.0) * ease((p[1] - waist) / (shoulder - waist))
                 } else {
                     1.0 + (wide - 1.0) * (1.0 - ease((p[1] - shoulder) / (neck - shoulder)))
                 };
-                add3(to, [q[0] * s, q[1] * up, q[2] * s * k])
+                let nt = if p[1] > shoulder { ease(((p[1] - shoulder) / (head_y - shoulder).max(0.2)).clamp(0.0, 1.0)) } else { 0.0 };
+                add3(to, [q[0] * s + neck_dx * nt, q[1] * up + neck_dy * nt, q[2] * s * k])
             }
             &Fit::Head { from, to, s } => add3(to, mul3(mh_axes(sub(p, from)), s)),
         }
@@ -756,13 +774,30 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
         let up = (rig_shoulders[1] - rig_hips[1]) / (shoulders[1] - hips[1]);
         let half = (joint(MJ_SHOULDER[0])[0] - joint(MJ_SHOULDER[1])[0]).abs() * 0.5 * s;
         let rig_half = (o(&bind[B_UPPER[0]])[2] - o(&bind[B_UPPER[1]])[2]).abs() * 0.5;
-        let trunk = Fit::Trunk { from: hips, to: rig_hips, s, up, wide: (rig_half / half).max(1.0), waist: joint(MJ_WAIST)[1], shoulder: shoulders[1], neck: joint(MJ_NECK)[1] };
-        let hip = Fit::Trunk { from: hips, to: rig_hips, s, up: s, wide: 1.0, waist: 0.0, shoulder: 1.0, neck: 2.0 };
         // (the head by its eyes, onto the rig's: as tall from them to the crown as the rig's head)
         let eyes = mid3(joint(MJ_EYE[0]), joint(MJ_EYE[1]));
         let rig_eyes = world(&bind[B_HEAD], [0.083, 0.01, 0.0]);
         let rig_crown = world(&bind[B_HEAD], [0.0, 0.14, 0.0]);
         let head = Fit::Head { from: eyes, to: rig_eyes, s: (rig_crown[1] - rig_eyes[1]) / (joint(MJ_CROWN)[1] - eyes[1]) };
+        // Align Fit::Trunk's neck seamlessly with Fit::Head at MJ_HEAD so there is zero step/overhang at the back of the head!
+        let mh_head_j = joint(MJ_HEAD);
+        let raw_trunk = Fit::Trunk { from: hips, to: rig_hips, s, up, wide: (rig_half / half).max(1.0), waist: joint(MJ_WAIST)[1], shoulder: shoulders[1], neck: joint(MJ_NECK)[1], head_y: mh_head_j[1], neck_dx: 0.0, neck_dy: 0.0 };
+        let head_at = head.apply(mh_head_j);
+        let trunk_at = raw_trunk.apply(mh_head_j);
+        let trunk = Fit::Trunk {
+            from: hips,
+            to: rig_hips,
+            s,
+            up,
+            wide: (rig_half / half).max(1.0),
+            waist: joint(MJ_WAIST)[1],
+            shoulder: shoulders[1],
+            neck: joint(MJ_NECK)[1],
+            head_y: mh_head_j[1],
+            neck_dx: head_at[0] - trunk_at[0],
+            neck_dy: head_at[1] - trunk_at[1],
+        };
+        let hip = Fit::Trunk { from: hips, to: rig_hips, s, up: s, wide: 1.0, waist: 0.0, shoulder: 1.0, neck: 2.0, head_y: 3.0, neck_dx: 0.0, neck_dy: 0.0 };
         let limb = |a: V3, b: V3, ra: V3, rb: V3, ref_: V3| {
             let axis = norm(mh_axes(sub(b, a)));
             let along = len3(sub(rb, ra)) / len3(sub(b, a));
@@ -1512,7 +1547,8 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
     // High, snug waistband on boxer trunks (outfit 4) so the glutes are completely covered;
     // slightly higher natural waist on trousers too so no bum crack ever shows.
     let waist_top = if outfit == 4 { hip + 0.165 } else { hip + 0.115 };
-    let collar = |v: &SkinVert| neck[1] + 0.005 - 0.045 * ((v.pos[0] - neck[0]) / 0.09).clamp(0.0, 1.0);
+    // Keep collars at the anatomical base of the neck so no top ever culls back-of-neck/head skin
+    let collar = |v: &SkinVert| neck[1] - 0.012 - 0.045 * ((v.pos[0] - neck[0]) / 0.09).clamp(0.0, 1.0);
     let mut cloths: Vec<Garment> = Vec::new();
     let bottom_loose_top = bottom.as_ref().map_or(0.0, |b| b.loose);
     if let Some(b) = &bottom {

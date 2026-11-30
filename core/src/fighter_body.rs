@@ -562,8 +562,9 @@ fn human_sections(look: &Look) -> Vec<SectionSpec> {
     match if suit { 0 } else { look.facial } {
         1 => p.push(blob(hd, [0.025, -0.08, 0.0], [0.157, 0.105, 0.152], shade(hair, 0.9), hm)),
         2 => {
-            p.push(blob(hd, [0.03, -0.085, 0.0], [0.165, 0.13, 0.16], hair, hm));
-            p.push(blob(hd, [0.08, -0.12, 0.0], [0.07, 0.08, 0.09], hair, hm));
+            // Fitted beard hugging the jawline and chin (not extending back across the neck!)
+            p.push(blob(hd, [0.052, -0.082, 0.0], [0.118, 0.118, 0.148], hair, hm));
+            p.push(blob(hd, [0.084, -0.115, 0.0], [0.068, 0.075, 0.088], hair, hm));
             p.push(blob(hd, [0.108, -0.052, 0.0], [0.02, 0.018, 0.065], hair, hm));
         }
         3 => p.push(blob(hd, [0.107, -0.052, 0.0], [0.02, 0.018, 0.068], hair, hm)),

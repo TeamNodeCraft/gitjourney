@@ -41,6 +41,8 @@ struct Sheet {
     links: Vec<(usize, usize, f32)>,
     /// whether the first and last columns join (a ring round the waist)
     ring: bool,
+    /// whether this sheet is a draped hoodie hood (sewn to the collar, resting over the upper back)
+    hood: bool,
     col: V3,
     mat: f32,
 }
@@ -140,7 +142,60 @@ fn sheet(bone: usize, y: f32, (rx, rz): (f32, f32), (a0, a1): (f32, f32), w: usi
             }
         }
     }
-    Sheet { w, h, pts: Vec::new(), prev: Vec::new(), rest, bone, links, ring, col, mat }
+    Sheet { w, h, pts: Vec::new(), prev: Vec::new(), rest, bone, links, ring, hood: false, col, mat }
+}
+
+/// A real 3D draped hoodie hood sewn around the collar (row 0 pinned to `B_TORSO`), arching softly
+/// over the nape and draping down the upper back with Verlet cloth physics so it bounces, lifts,
+/// and sways naturally whenever the fighter moves their upper body.
+fn hood_sheet(b: f32, col: V3) -> Sheet {
+    let (w, h) = (13usize, 6usize);
+    let mut rest = Vec::with_capacity(w * h);
+    // Angle spans around the back & sides of the neck: from front-right (+0.45π) around back (π) to front-left (+1.55π)
+    let (a0, a1) = (PI * 0.45, PI * 1.55);
+    for row in 0..h {
+        let rf = row as f32 / (h - 1) as f32;
+        // Row 0 hugs the collar seam snugly; middle rows arch outward & back over the shoulders;
+        // final rows drape down the upper back and taper gently into the rounded hood pocket.
+        let arch = (rf * PI).sin();
+        let drop = rf.powf(1.25) * 0.235;
+        let back_push = (0.045 * arch + 0.088 * rf) * b.max(0.95);
+        // Width across the shoulders flares then tapers slightly toward the hood's rounded crown tip
+        let z_scale = 1.0 + 0.55 * arch - 0.18 * rf * rf;
+        let rx = 0.092 * b.clamp(0.9, 1.15);
+        let rz = 0.098 * b.clamp(0.9, 1.15) * z_scale;
+        for i in 0..w {
+            let t = i as f32 / (w - 1) as f32;
+            let a = a0 + (a1 - a0) * t;
+            // Center of the hood back (t = 0.5, a = π) hangs slightly lower and fuller than the side edges
+            let mid = (t * PI).sin();
+            let px = -0.008 + a.cos() * rx - back_push * (0.35 + 0.65 * mid);
+            let py = 0.662 - drop * (0.65 + 0.35 * mid) + 0.018 * arch * mid;
+            let pz = a.sin() * rz;
+            rest.push([px, py, pz]);
+        }
+    }
+    let mut links = Vec::new();
+    let at = |r: usize, c: usize| r * w + c;
+    let dist = |a: usize, b: usize, rest: &Vec<V3>| len3(sub(rest[a], rest[b]));
+    for r in 0..h {
+        for c in 0..w {
+            if c + 1 < w {
+                links.push((at(r, c), at(r, c + 1), dist(at(r, c), at(r, c + 1), &rest)));
+            }
+            if r + 1 < h {
+                links.push((at(r, c), at(r + 1, c), dist(at(r, c), at(r + 1, c), &rest)));
+                if c + 1 < w {
+                    links.push((at(r, c), at(r + 1, c + 1), dist(at(r, c), at(r + 1, c + 1), &rest)));
+                    links.push((at(r, c + 1), at(r + 1, c), dist(at(r, c + 1), at(r + 1, c), &rest)));
+                }
+            }
+            if r + 2 < h {
+                links.push((at(r, c), at(r + 2, c), dist(at(r, c), at(r + 2, c), &rest)));
+            }
+        }
+    }
+    Sheet { w, h, pts: Vec::new(), prev: Vec::new(), rest, bone: B_TORSO, links, ring: false, hood: true, col, mat: M_KNIT }
 }
 
 /// What a look has that hangs and swings.
@@ -187,6 +242,8 @@ fn cloth_for(look: &Look) -> Cloth {
         for z in [-0.04f32, 0.04] {
             c.strands.push(strand(B_TORSO, [0.155 * b, 0.6, z], [0.4, -1.0, 0.0], 3, 0.055, 0.4, (0.014, 0.014, 1.0), [0.8, 0.8, 0.78], LIT));
         }
+        // Real cloth-physics hoodie hood draped from the back/side collar over the upper back
+        c.sheets.push(hood_sheet(b, shade(look.top, 0.94)));
     }
     // a gi's skirt below the belt, a suit jacket's tails
     if matches!(outfit, 0 | 1) {
@@ -227,7 +284,7 @@ impl Cloth {
             return;
         }
         let (rx, rz) = (wr * 0.96, wz * 0.96);
-        for sh in self.sheets.iter_mut().filter(|s| s.bone == B_TORSO) {
+        for sh in self.sheets.iter_mut().filter(|s| s.bone == B_TORSO && !s.hood) {
             let (a0, a1) = if sh.ring { (0.0f32, PI * 2.0) } else { (PI * 0.55, PI * 1.45) };
             let y0 = if sh.ring { 0.075 } else { 0.1 };
             let drop = if sh.ring { 0.062 } else { 0.065 };
@@ -334,18 +391,29 @@ impl Cloth {
                         }
                     }
                     for i in sh.w..n {
-                        // Gentle downward rest-shape pull near the belt so the skirt drapes down naturally
                         let row = i / sh.w;
-                        let k = 0.09 / (row * row) as f32;
                         let target = at(sh.bone, sh.rest[i]);
-                        sh.pts[i] = add3(sh.pts[i], scale3(sub(target, sh.pts[i]), k));
-                        for c in &colliders[1..] {
-                            sh.pts[i] = c.push(sh.pts[i]);
-                        }
-                        // Never let the skirt invert upwards above the row sewn above it
-                        let above_y = sh.pts[i - sh.w][1] - 0.015;
-                        if sh.pts[i][1] > above_y {
-                            sh.pts[i][1] = above_y;
+                        if sh.hood {
+                            // Fleece hoodie hood: keeps cozy draped cowl volume near the collar while
+                            // bouncing, lifting, and swaying freely with upper-body motion!
+                            let k = 0.16 / (row as f32).powf(1.35);
+                            sh.pts[i] = add3(sh.pts[i], scale3(sub(target, sh.pts[i]), k));
+                            // Collide with head & upper torso so the hood never clips into the neck or back
+                            for c in &colliders[..3] {
+                                sh.pts[i] = c.push(sh.pts[i]);
+                            }
+                        } else {
+                            // Gentle downward rest-shape pull near the belt so the skirt drapes down naturally
+                            let k = 0.09 / (row * row) as f32;
+                            sh.pts[i] = add3(sh.pts[i], scale3(sub(target, sh.pts[i]), k));
+                            for c in &colliders[1..] {
+                                sh.pts[i] = c.push(sh.pts[i]);
+                            }
+                            // Never let the skirt invert upwards above the row sewn above it
+                            let above_y = sh.pts[i - sh.w][1] - 0.015;
+                            if sh.pts[i][1] > above_y {
+                                sh.pts[i][1] = above_y;
+                            }
                         }
                     }
                 }
