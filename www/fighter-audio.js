@@ -3,9 +3,11 @@
 // - Fight sounds, from the moment the HUD reports: whooshes, punches, kicks, a sweep's slide,
 //   charge-ups and energy blasts, block clangs (a metal clang when a robot takes the hit), the
 //   K.O., the round bell, a victory fanfare; an announcer through the browser's speech, if it has one.
-// - Each room's ambience: server fans and beeps, the basement's boiler and drips, a coffee shop's
-//   chatter and cups, typing in the bedroom, the gaming PC's fans and clicky keys, wind and a
-//   crowd on the rooftop (the crowd and the chatter react to the big hits).
+// - Each room's own ambience, quiet under the fight: the server room's air conditioning, hard drives
+//   and UPS beep; the basement's echoing drips, furnace and pipes; the café's grinder, steam wand,
+//   till and door bell; a clock, crickets and a passing car at 3 a.m.; the gaming rig's fans, coil
+//   whine, clicky keys and chat pings; wind, a far siren and birds on the rooftop. (The rooftop's
+//   crowd and the café cheer the big hits.)
 // - Music: a loop made from a chord progression, with a style for each room (techno, dark, lo-fi,
 //   synthwave, an arcade fight theme), scheduled a little ahead on the audio clock.
 //
@@ -43,7 +45,7 @@ export function audioStart() {
       master = gain(0.8, comp);
       comp.connect(ctx.destination);
       sfxBus = gain(0.9, master);
-      ambBus = gain(0.45, master);
+      ambBus = gain(0.2, master);
       musicBus = gain(musicOn ? 0.32 : 0, master);
       // two seconds of white noise, for everything noisy
       noise = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
@@ -199,8 +201,8 @@ const sfx = {
 /** A crowd's reaction (the rooftop, the coffee shop): a swell of voices. */
 function cheer(t, size = 1) {
   if (room !== 5 && room !== 2) return;
-  const peak = room === 5 ? 0.5 * size : 0.18 * size;
-  for (const f of [500, 900, 1500]) hiss(t, 1.4 * size, peak / 2, ambBus, { freq: f, q: 0.8, attack: 0.15 });
+  const peak = room === 5 ? 0.22 * size : 0.08 * size;
+  for (const f of [500, 900, 1500]) hiss(t, 1.4 * size, peak / 2, sfxBus, { freq: f, q: 0.8, attack: 0.15 });
 }
 
 let voices = null;
@@ -343,50 +345,96 @@ function typing(t, keys, loud = 0.12, clicky = false) {
   }
 }
 
+/** An echo for one room's sounds (a basement's drips): returns its input and how to remove it. */
+function echo(delay, feedback, wet) {
+  const input = gain(1, ambBus);
+  const d = ctx.createDelay(1);
+  d.delayTime.value = delay;
+  const fb = gain(feedback);
+  const out = gain(wet, ambBus);
+  input.connect(d);
+  d.connect(fb);
+  fb.connect(d);
+  d.connect(out);
+  return [input, () => { input.disconnect(); d.disconnect(); fb.disconnect(); out.disconnect(); }];
+}
+
+/** A swell of filtered noise: up over `rise`, down over `fall` (a gust, a car passing, a furnace). */
+function swell(t, rise, fall, peak, out, { type = 'bandpass', freq = 500, to = null, q = 0.6 } = {}) {
+  const src = ctx.createBufferSource();
+  src.buffer = noise;
+  src.loop = true;
+  const f = ctx.createBiquadFilter();
+  f.type = type;
+  f.Q.value = q;
+  f.frequency.setValueAtTime(freq, t);
+  if (to) f.frequency.exponentialRampToValueAtTime(to, t + rise + fall);
+  const g = gain(0, out);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(peak, t + rise);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + rise + fall);
+  src.connect(f);
+  f.connect(g);
+  src.start(t, Math.random());
+  src.stop(t + rise + fall + 0.1);
+}
+
+// Each room's own sound: a quiet bed, and the few things that make it that place.
 const ROOMS = [
-  // server room: fans, a coil's whine, beeps
+  // server room: the air conditioning's drone, fan blades beating, hard drives seeking, the UPS beeping
   () => [
-    bed(ambBus, { freq: 260, level: 0.5, wobble: 0.1, rate: 0.3 }),
-    bed(ambBus, { type: 'bandpass', freq: 1200, q: 0.5, level: 0.08 }),
-    drone(ambBus, 7800, 'sine', 0.004),
-    drone(ambBus, 120, 'sine', 0.05),
-    every(3, 9, (t) => { const f = [880, 1320, 1760][Math.floor(Math.random() * 3)]; tone(f, 'square', t, 0.08, 0.03, ambBus); if (Math.random() < 0.4) tone(f, 'square', t + 0.14, 0.08, 0.03, ambBus); }),
+    bed(ambBus, { freq: 140, level: 0.35, wobble: 0.15, rate: 0.13 }),
+    bed(ambBus, { type: 'bandpass', freq: 900, q: 0.7, level: 0.05, wobble: 0.5, rate: 23 }),
+    drone(ambBus, 60, 'sine', 0.03),
+    drone(ambBus, 7400, 'sine', 0.0025),
+    every(1.5, 4, (t) => { const n = 3 + Math.floor(Math.random() * 6); for (let k = 0; k < n; k++) hiss(t + k * (0.02 + Math.random() * 0.05), 0.006, 0.12, ambBus, { type: 'highpass', freq: 4500 }); }),
+    every(22, 40, (t) => tone(2048, 'square', t, 0.12, 0.02, ambBus)),
   ],
-  // basement: the boiler's rumble, drips, a knock in the pipes
+  // basement: drips into a puddle (echoing), the furnace firing up now and then, a pipe's clank
+  () => {
+    const [drips, stopEcho] = echo(0.21, 0.35, 0.5);
+    return [
+      bed(ambBus, { freq: 90, level: 0.3, wobble: 0.2, rate: 0.05 }),
+      stopEcho,
+      every(0.9, 2.6, (t) => { const f = 1400 + Math.random() * 900; tone(f, 'sine', t, 0.09, 0.05, drips, { to: f * 1.6, attack: 0.001 }); }),
+      every(25, 45, (t) => { tone(48, 'sine', t, 4.5, 0.12, ambBus, { attack: 0.6 }); swell(t, 0.5, 4.0, 0.12, ambBus, { type: 'lowpass', freq: 300 }); }),
+      every(12, 28, (t) => { tone(310, 'triangle', t, 0.5, 0.05, ambBus, { attack: 0.001 }); tone(467, 'sine', t, 0.4, 0.03, ambBus, { attack: 0.001 }); }),
+    ];
+  },
+  // coffee shop: a low murmur, cups, the grinder, the steam wand, the till, the door's bell
   () => [
-    bed(ambBus, { freq: 120, level: 0.55, wobble: 0.3, rate: 0.07 }),
-    drone(ambBus, 50, 'sine', 0.06),
-    every(1.5, 5, (t) => tone(1800 + Math.random() * 1400, 'sine', t, 0.18, 0.05, ambBus, { to: 900, attack: 0.001 })),
-    every(8, 20, (t) => { for (let k = 0; k < 3; k++) { tone(90, 'sine', t + k * 0.18, 0.2, 0.25, ambBus, { to: 50 }); hiss(t + k * 0.18, 0.08, 0.15, ambBus, { type: 'lowpass', freq: 800 }); } }),
+    bed(ambBus, { type: 'bandpass', freq: 550, q: 0.7, level: 0.12, wobble: 0.35, rate: 0.21 }),
+    every(2, 5, (t) => { const f = 2800 + Math.random() * 1800; tone(f, 'sine', t, 0.25, 0.02, ambBus, { attack: 0.001 }); }),
+    every(25, 45, (t) => { tone(170, 'sawtooth', t, 2.6, 0.012, ambBus, { attack: 0.15 }); swell(t, 0.2, 2.4, 0.06, ambBus, { freq: 2200, q: 1.2 }); }),
+    every(30, 55, (t) => swell(t, 0.4, 2.6, 0.05, ambBus, { type: 'highpass', freq: 3500 })),
+    every(35, 70, (t) => { tone(2637, 'sine', t, 0.6, 0.025, ambBus, { attack: 0.001 }); tone(3136, 'sine', t + 0.12, 0.8, 0.02, ambBus, { attack: 0.001 }); }),
+    every(40, 80, (t) => { tone(1319, 'sine', t, 1.2, 0.02, ambBus, { attack: 0.001 }); tone(1047, 'sine', t + 0.25, 1.4, 0.02, ambBus, { attack: 0.001 }); }),
   ],
-  // coffee shop: chatter, cups and spoons, the espresso machine
+  // bedroom at 3 a.m.: a clock ticking, crickets outside, a car passing now and then, typing
+  () => {
+    let tock = false;
+    return [
+      bed(ambBus, { freq: 400, level: 0.04 }),
+      every(1, 1, (t) => { tock = !tock; hiss(t, 0.012, 0.05, ambBus, { freq: tock ? 2600 : 3400, q: 6 }); }),
+      every(0.7, 2.2, (t) => { for (let c = 0; c < 3; c++) for (let p = 0; p < 4; p++) tone(4600, 'sine', t + c * 0.12 + p * 0.018, 0.012, 0.012, ambBus, { attack: 0.002 }); }),
+      every(25, 50, (t) => swell(t, 2.5, 3.0, 0.05, ambBus, { type: 'lowpass', freq: 250, to: 600 })),
+      every(5, 12, (t) => typing(t, 5 + Math.floor(Math.random() * 12), 0.05)),
+    ];
+  },
+  // gaming PC: the rig's fans, its coil whine, a clicky keyboard, mouse clicks, a chat ping
   () => [
-    bed(ambBus, { type: 'bandpass', freq: 600, q: 0.6, level: 0.22, wobble: 0.4, rate: 0.23 }),
-    bed(ambBus, { type: 'bandpass', freq: 1300, q: 0.8, level: 0.1, wobble: 0.5, rate: 0.37 }),
-    every(1.5, 4.5, (t) => { const f = 2600 + Math.random() * 2000; tone(f, 'sine', t, 0.3, 0.035, ambBus, { attack: 0.001 }); tone(f * 1.51, 'sine', t, 0.2, 0.015, ambBus, { attack: 0.001 }); }),
-    every(14, 30, (t) => hiss(t, 2.5, 0.12, ambBus, { type: 'highpass', freq: 3000, attack: 0.3 })),
-    every(4, 10, (t) => typing(t, 4 + Math.floor(Math.random() * 8), 0.05)),
+    bed(ambBus, { freq: 320, level: 0.14, wobble: 0.1, rate: 0.4 }),
+    drone(ambBus, 6150, 'sine', 0.002),
+    every(1.2, 3.5, (t) => typing(t, 4 + Math.floor(Math.random() * 8), 0.07, true)),
+    every(0.8, 2.4, (t) => { hiss(t, 0.012, 0.08, ambBus, { type: 'highpass', freq: 2500 }); hiss(t + 0.08, 0.012, 0.06, ambBus, { type: 'highpass', freq: 2500 }); }),
+    every(18, 40, (t) => { tone(880, 'sine', t, 0.18, 0.03, ambBus); tone(1320, 'sine', t + 0.1, 0.3, 0.03, ambBus); }),
   ],
-  // bedroom, 3 a.m.: the room's hush, a computer's fan, typing in bursts, a crackle
+  // rooftop at dusk: gusts of wind, the city's hum below, a siren far off, birds going home
   () => [
-    bed(ambBus, { freq: 500, level: 0.1 }),
-    drone(ambBus, 98, 'sine', 0.02),
-    every(2, 6, (t) => typing(t, 6 + Math.floor(Math.random() * 14), 0.1)),
-    every(0.3, 1.2, (t) => hiss(t, 0.01, 0.06, ambBus, { type: 'highpass', freq: 4000 })),
-  ],
-  // gaming PC: big fans, a clicky keyboard, mouse clicks
-  () => [
-    bed(ambBus, { freq: 380, level: 0.35, wobble: 0.15, rate: 0.5 }),
-    drone(ambBus, 147, 'sine', 0.02),
-    every(1.5, 4, (t) => typing(t, 5 + Math.floor(Math.random() * 10), 0.12, true)),
-    every(0.8, 2.5, (t) => { hiss(t, 0.015, 0.15, ambBus, { type: 'highpass', freq: 2500 }); hiss(t + 0.09, 0.015, 0.12, ambBus, { type: 'highpass', freq: 2500 }); }),
-  ],
-  // rooftop: the wind, the city below, the crowd murmuring
-  () => [
-    bed(ambBus, { type: 'bandpass', freq: 500, q: 0.4, level: 0.35, wobble: 0.6, rate: 0.08 }),
-    bed(ambBus, { freq: 180, level: 0.2 }),
-    bed(ambBus, { type: 'bandpass', freq: 900, q: 0.7, level: 0.07, wobble: 0.5, rate: 0.2 }),
-    every(10, 25, (t) => { tone(440, 'square', t, 0.25, 0.012, ambBus); tone(554, 'square', t + 0.3, 0.3, 0.012, ambBus); }),
+    bed(ambBus, { freq: 160, level: 0.12 }),
+    every(4, 10, (t) => swell(t, 1.2 + Math.random(), 2.5 + Math.random() * 2, 0.12, ambBus, { freq: 350 + Math.random() * 300, to: 700, q: 0.5 })),
+    every(30, 60, (t) => { const o = tone(700, 'sine', t, 6, 0.006, ambBus, { attack: 1.5 }); const l = ctx.createOscillator(); l.frequency.value = 0.4; const lg = gain(150); l.connect(lg); lg.connect(o.frequency); l.start(t); l.stop(t + 6.1); }),
+    every(6, 15, (t) => { const f = 3000 + Math.random() * 1500; for (let k = 0; k < 2 + Math.floor(Math.random() * 3); k++) tone(f, 'sine', t + k * 0.15, 0.08, 0.008, ambBus, { to: f * 1.3, attack: 0.005 }); }),
   ],
 ];
 

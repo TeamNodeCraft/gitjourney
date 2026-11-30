@@ -72,9 +72,11 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   reflections, 4× multisampled. `www/fighter.js` feeds it the playback's history and draws the
   HUD. Sound (`www/fighter-audio.js`, the Web Audio API, all synthesised, no files): fight sounds
   timed to the blows (whooshes, punches, kicks, blasts, blocks, a clang when a robot is hit, the
-  K.O., the bell, a fanfare) and an announcer through the browser's speech; each room's ambience
-  (server fans and beeps, a boiler and drips, café chatter and cups, typing, a gaming rig's clicky
-  keys, wind and a crowd that cheers the big hits); and music made from a chord progression in a
+  K.O., the bell, a fanfare) and an announcer through the browser's speech; each room's own
+  ambience, quiet under the fight (the server room's air conditioning, hard drives and UPS beep;
+  the basement's echoing drips, furnace and pipes; the café's grinder, steam wand, till and door
+  bell; a clock, crickets and a passing car at 3 a.m.; the gaming rig's fans, coil whine, clicky
+  keys and chat pings; wind, a far siren and birds on the rooftop, whose crowd cheers big hits); and music made from a chord progression in a
   style for each room (techno, dark, lo-fi, synthwave, an arcade theme). Sound and Music switch off
   separately; nothing plays before a click. `cargo run --release -p gitjourney-core --example fight < log` replays a `git log` (see
   `core/examples/fight.rs`) through the rules.
