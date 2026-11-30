@@ -49,7 +49,13 @@ struct VO {
 @vertex
 fn vs(i: VI) -> VO {
     let m = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
-    let w = m * vec4<f32>(i.pos, 1.0);
+    // (lit, skin and metal parts: p.w narrows a cylinder toward its bottom; a limb tapering)
+    var pos = i.pos;
+    if (i.p.y < 0.5 || i.p.y > 5.5) {
+        let k = 1.0 - i.p.w * (0.5 - pos.y);
+        pos = vec3<f32>(pos.x * k, pos.y, pos.z * k);
+    }
+    let w = m * vec4<f32>(pos, 1.0);
     // (normals by the cofactor matrix: right for stretched spheres and mirrored reflections)
     let c0 = i.m0.xyz; let c1 = i.m1.xyz; let c2 = i.m2.xyz;
     let cof = mat3x3<f32>(cross(c1, c2), cross(c2, c0), cross(c0, c1));
@@ -60,7 +66,7 @@ fn vs(i: VI) -> VO {
     o.n = cof * i.nor * select(-1.0, 1.0, det >= 0.0);
     o.color = i.color;
     o.p = i.p;
-    o.l = i.pos;
+    o.l = pos;
     return o;
 }
 
@@ -109,6 +115,53 @@ fn shade(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, spec: f32)
     }
     let fres = pow(1.0 - max(dot(n, v), 0.0), 3.0);
     c += fres * (u.sky.rgb * 0.9 + vec3<f32>(0.015));
+    c += albedo * u.key_dir.w;
+    return c;
+}
+
+/// skin: softer light, warm where it turns to shadow (light scattered under the skin), a sheen
+fn skin(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, spec: f32) -> vec3<f32> {
+    var c = shade(w, n, v, albedo, 0.0) * 0.92;
+    let L = u.key_dir.xyz;
+    let d = dot(n, L);
+    let sss = smoothstep(-0.45, 0.1, d) * (1.0 - smoothstep(0.1, 0.6, d));
+    c += albedo * vec3<f32>(0.9, 0.25, 0.12) * u.key.rgb * sss * 0.6;
+    for (var i = 0; i < 8; i++) {
+        let lp = u.lights[i];
+        let ld = normalize(lp.xyz - w);
+        let att = pow(clamp(1.0 - length(lp.xyz - w) / max(lp.w, 0.001), 0.0, 1.0), 2.0) * u.light_cols[i].w;
+        let dd = dot(n, ld);
+        c += albedo * vec3<f32>(0.9, 0.25, 0.12) * u.light_cols[i].rgb * att * (smoothstep(-0.45, 0.1, dd) * (1.0 - smoothstep(0.1, 0.6, dd))) * 0.4;
+    }
+    let h = normalize(L + v);
+    c += u.key.rgb * pow(max(dot(n, h), 0.0), 24.0) * (0.06 + spec * 0.12) * max(d, 0.0);
+    return c;
+}
+
+/// what a mirror finish sees in direction r: the room's ground and sky, a bright horizon, the key light
+fn env(r: vec3<f32>) -> vec3<f32> {
+    // (chrome is contrast: dark below the horizon, bright above, a hard line between)
+    let up = smoothstep(-0.04, 0.12, r.y);
+    var e = mix(u.ground.rgb * 0.6, u.sky.rgb * 3.5 + u.fog.rgb * 1.5 + vec3<f32>(0.06), up);
+    e += vec3<f32>(0.5) * exp(-abs(r.y - 0.14) * 30.0);
+    e += u.key.rgb * pow(max(dot(r, u.key_dir.xyz), 0.0), 30.0) * 3.0;
+    return e;
+}
+
+/// metal: mostly reflection (tinted by its colour), sharp highlights from every light
+fn metal(w: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, spec: f32) -> vec3<f32> {
+    let r = reflect(-v, n);
+    var c = albedo * env(r) * (0.55 + 0.35 * spec);
+    c += albedo * (u.key.rgb * max(dot(n, u.key_dir.xyz), 0.0) + mix(u.ground.rgb, u.sky.rgb, n.y * 0.5 + 0.5)) * 0.25;
+    for (var i = 0; i < 8; i++) {
+        let lp = u.lights[i];
+        let d = lp.xyz - w;
+        let ld = normalize(d);
+        let att = pow(clamp(1.0 - length(d) / max(lp.w, 0.001), 0.0, 1.0), 2.0) * u.light_cols[i].w;
+        c += u.light_cols[i].rgb * att * (pow(max(dot(r, ld), 0.0), 60.0) * 2.5 * (albedo + vec3<f32>(0.15)) + albedo * max(dot(n, ld), 0.0) * 0.3);
+    }
+    let fres = pow(1.0 - max(dot(n, v), 0.0), 5.0);
+    c = mix(c, env(r) * 0.6, fres * 0.5);
     c += albedo * u.key_dir.w;
     return c;
 }
@@ -202,7 +255,7 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
             let g = max(lines(q.x, 1.0, 0.02, fwq), lines(q.y, 1.0, 0.02, fwq));
             extra = hsv(q.x * 0.07 + q.y * 0.03 - u.ground.w * 0.1) * g * 0.6 * exp(-abs(q.y + 1.0) * 0.15);
         }
-    } else if (mode > 4.5) {
+    } else if (mode > 4.5 && mode < 5.5) {
         // walls: their pattern in the plane they face
         var a: vec2<f32>;
         if (abs(n.z) > 0.5) { a = i.w.xy; } else if (abs(n.x) > 0.5) { a = i.w.zy; } else { a = i.w.xz; }
@@ -234,7 +287,15 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
             albedo = albedo * (1.0 + 0.4 * hash2(floor(a / 0.7))) * (1.0 - 0.6 * edge);
         }
     }
-    var c = shade(i.w, n, v, albedo, spec) + albedo * i.p.x + extra;
+    var c: vec3<f32>;
+    if (mode > 5.5 && mode < 6.5) {
+        c = skin(i.w, n, v, albedo, spec);
+    } else if (mode > 6.5) {
+        c = metal(i.w, n, v, albedo, spec);
+    } else {
+        c = shade(i.w, n, v, albedo, spec);
+    }
+    c += albedo * i.p.x + extra;
     c = fogged(c, dist);
     var a = i.color.a;
     if (a < 1.0 && mode < 0.5) {
@@ -504,6 +565,10 @@ impl Arena {
     }
     pub fn stop(&mut self) {
         self.game.stop();
+    }
+    /// Whether a contributor fights as the elite endoskeleton here (an AI or a bot near the top).
+    pub fn is_elite(&self, name: &str) -> bool {
+        self.game.look_of(name, 0).elite
     }
     /// Shows two players in the arena before their fight: each contributor's own fighter.
     pub fn preview(&mut self, p1: &str, p2: &str) {

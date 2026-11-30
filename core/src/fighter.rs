@@ -464,6 +464,8 @@ const UNLIT: f32 = 2.0;
 const DISC: f32 = 3.0;
 const SKY: f32 = 4.0;
 const BUILDING: f32 = 5.0;
+const SKIN: f32 = 6.0;
+const METAL: f32 = 7.0;
 
 /// A room's light, as the shader takes it: fog (rgb, how far it reaches), the key light's
 /// direction (w: a hit's flash) and colour, the ambient from above and below (w: the time), and
@@ -620,13 +622,15 @@ pub struct Look {
     pub robot: bool,
     /// an "Agent …": a black suit, a white shirt and tie, sunglasses
     pub agent: bool,
+    /// a top AI or bot (top 3, or a tenth of the commits): the chrome battle endoskeleton
+    pub elite: bool,
 }
 
 /// the slots' own colours, for the headbands, gloves and effects: Player 1 blue, Player 2 orange
 const ACCENTS: [V3; 2] = [[0.2, 0.55, 1.0], [1.0, 0.42, 0.08]];
 const LOOKS: [Look; 2] = [
-    Look { gi: [0.05, 0.12, 0.42], trim: [0.75, 0.72, 0.62], accent: ACCENTS[0], skin: [0.55, 0.33, 0.22], hair: [0.015, 0.012, 0.012], belt: [0.02, 0.02, 0.025], hair_style: 0, robot: false, agent: false },
-    Look { gi: [0.48, 0.04, 0.03], trim: [0.85, 0.6, 0.18], accent: ACCENTS[1], skin: [0.68, 0.45, 0.31], hair: [0.32, 0.17, 0.05], belt: [0.02, 0.02, 0.025], hair_style: 0, robot: false, agent: false },
+    Look { gi: [0.05, 0.12, 0.42], trim: [0.75, 0.72, 0.62], accent: ACCENTS[0], skin: [0.55, 0.33, 0.22], hair: [0.015, 0.012, 0.012], belt: [0.02, 0.02, 0.025], hair_style: 0, robot: false, agent: false, elite: false },
+    Look { gi: [0.48, 0.04, 0.03], trim: [0.85, 0.6, 0.18], accent: ACCENTS[1], skin: [0.68, 0.45, 0.31], hair: [0.32, 0.17, 0.05], belt: [0.02, 0.02, 0.025], hair_style: 0, robot: false, agent: false, elite: false },
 ];
 
 /// An AI or an automated account, by its git name: Claude, ChatGPT, Copilot, Codex, Gemini, Devin,
@@ -694,6 +698,7 @@ pub fn look_for(name: &str, slot: usize) -> Look {
         hair_style: (pick(7) * 5.0) as u8 % 5,
         robot,
         agent: is_agent(name),
+        elite: false,
     }
 }
 
@@ -704,11 +709,6 @@ fn shade(c: V3, k: f32) -> V3 {
     [c[0] * k, c[1] * k, c[2] * k]
 }
 
-/// a sphere stretched along a limb: from the joint `m` down `len`, `w` thick
-fn limb(s: &mut Scene, m: &M4, len: f32, w: f32, d: f32, c: V3, glow: f32, spec: f32) {
-    s.lit(SPHERE, sc(&tr(m, 0.0, -len / 2.0, 0.0), w, len * 1.12, d), c, glow, spec);
-}
-
 struct Opts {
     glow: f32,
     flash: f32,
@@ -716,21 +716,22 @@ struct Opts {
     mirror: bool,
 }
 
-fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &Look) {
-    if look.robot {
-        return draw_robot(s, k, x, pose, o, look);
-    }
+/// A fighter's skeleton in the pose: the frames the body parts hang from. Each limb frame sits at
+/// its joint with local -y running down the bone and +x forward.
+struct Rig {
+    hip: M4,
+    torso: M4,
+    head: M4,
+    /// thigh (at the hip joint) and shin (at the knee), left then right
+    legs: [(M4, M4); 2],
+    /// upper arm (at the shoulder) and forearm (at the elbow), left then right
+    arms: [(M4, M4); 2],
+    /// which side each limb is on (-1 left, 1 right: the z of its joint)
+    side: [f32; 2],
+}
+
+fn rig(k: usize, x: f32, pose: &Pose, o: &Opts) -> Rig {
     let face = if k == 0 { 1.0 } else { -1.0 };
-    let dim = if o.mirror { 0.55 } else { 1.0 };
-    let suit = look.agent;
-    let (gi, trim, accent, skin, hair) = if suit {
-        // (a black suit, a white shirt, dark slicked hair)
-        (shade([0.012, 0.012, 0.015], dim), shade([0.8, 0.8, 0.78], dim), shade(look.accent, dim), shade(look.skin, dim), shade([0.02, 0.016, 0.014], dim))
-    } else {
-        (shade(look.gi, dim), shade(look.trim, dim), shade(look.accent, dim), shade(look.skin, dim), shade(look.hair, dim))
-    };
-    let shoe = shade([0.01, 0.01, 0.01], dim);
-    let g = o.glow + o.flash;
     let bob = (o.time * 4.0).sin() * 0.025 * (1.0 - pose[FALL].abs().min(1.0));
     let hip_y = 0.98 - pose[CROUCH] * 0.5 + pose[Y] + bob;
     let mut root = if o.mirror { sc(&I4, 1.0, -1.0, 1.0) } else { I4 };
@@ -742,194 +743,464 @@ fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &L
         root = rz(&root, -pose[FALL]);
     }
     let hip = tr(&root, 0.0, hip_y, 0.0);
-    // legs: baggy trousers, bare feet
-    for (z, h, kn) in [(-0.13, pose[HIPL], pose[KNL]), (0.13, pose[HIPR], pose[KNR])] {
-        let m = rz(&tr(&hip, 0.0, 0.0, z), h);
-        let (tw, sw) = if suit { (0.19, 0.15) } else { (0.25, 0.2) };
-        limb(s, &m, 0.46, tw, tw, gi, g, 0.1);
-        let m2 = rz(&tr(&m, 0.0, -0.44, 0.0), kn);
-        s.lit(SPHERE, sc(&m2, sw, sw, sw), gi, g, 0.1);
-        limb(s, &m2, 0.4, sw, sw, gi, g, 0.1);
-        if suit {
-            // (polished black shoes)
-            s.lit(SPHERE, sc(&tr(&m2, 0.07, -0.47, 0.0), 0.3, 0.1, 0.13), shoe, g, 1.8);
-        } else {
-            s.lit(SPHERE, sc(&tr(&m2, 0.0, -0.38, 0.0), 0.24, 0.1, 0.24), gi, g, 0.1); // (the cuff)
-            s.lit(SPHERE, sc(&tr(&m2, 0.0, -0.44, 0.0), 0.1, 0.1, 0.1), skin, g, 0.3);
-            s.lit(SPHERE, sc(&tr(&m2, 0.08, -0.48, 0.0), 0.28, 0.08, 0.12), skin, g, 0.3);
-        }
-    }
-    // body: trousers, belt, the jacket open at the chest
     let torso = ry(&rz(&hip, -pose[LEAN]), pose[TWIST]);
-    s.lit(SPHERE, sc(&tr(&hip, 0.0, 0.02, 0.0), 0.32, 0.26, 0.44), gi, g, 0.1);
-    s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.17, 0.0), 0.29, 0.32, 0.38), gi, g, 0.1);
-    let belt = shade(look.belt, dim);
-    s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.08, 0.0), 0.32, 0.09, 0.42), belt, g, 0.6);
-    let sway = (o.time * 5.0 + k as f32).sin() * 0.15;
-    for z in [-0.05, 0.05] {
-        s.lit(CUBE, sc(&tr(&rz(&tr(&torso, 0.16, 0.06, z), 0.15 + sway), 0.0, -0.11, 0.0), 0.03, 0.22, 0.05), belt, g, 0.5);
+    let leg = |z: f32, h: f32, kn: f32| {
+        let m = rz(&tr(&hip, 0.0, 0.0, z), h);
+        let m2 = rz(&tr(&m, 0.0, -0.44, 0.0), kn);
+        (m, m2)
+    };
+    let arm = |z: f32, sh: f32, el: f32| {
+        let m = rz(&tr(&torso, 0.0, 0.58, z), sh);
+        let m2 = rz(&tr(&m, 0.0, -0.29, 0.0), el);
+        (m, m2)
+    };
+    Rig {
+        hip,
+        torso,
+        head: tr(&torso, 0.03, 0.84, 0.0),
+        legs: [leg(-0.12, pose[HIPL], pose[KNL]), leg(0.12, pose[HIPR], pose[KNR])],
+        arms: [arm(-0.29, pose[SHL], pose[ELL]), arm(0.29, pose[SHR], pose[ELR])],
+        side: [-1.0, 1.0],
     }
-    s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.44, 0.0), 0.31, 0.4, 0.52), gi, g, if suit { 0.5 } else { 0.1 });
-    if suit {
-        // the shirt, a thin black tie, the lapels, a pocket square in the side's colour
-        s.lit(SPHERE, sc(&tr(&torso, 0.09, 0.5, 0.0), 0.18, 0.26, 0.17), trim, g, 0.3);
-        s.lit(CUBE, sc(&tr(&rz(&tr(&torso, 0.178, 0.46, 0.0), -0.12), 0.0, 0.0, 0.0), 0.02, 0.3, 0.045), shoe, g, 1.0);
-        s.lit(SPHERE, sc(&tr(&torso, 0.17, 0.6, 0.0), 0.04, 0.04, 0.05), shoe, g, 1.0);
-        for z in [-0.1f32, 0.1] {
-            s.lit(CUBE, sc(&tr(&rx(&tr(&torso, 0.155, 0.5, z), z.signum() * 0.25), 0.0, 0.0, 0.0), 0.03, 0.3, 0.06), gi, g, 0.6);
-        }
-        s.lit(CUBE, sc(&tr(&torso, 0.155, 0.56, -0.18), 0.02, 0.04, 0.07), accent, g + 0.3, 0.4);
-        s.lit(SPHERE, sc(&tr(&torso, 0.03, 0.66, 0.0), 0.17, 0.08, 0.17), trim, g, 0.3); // (the collar)
+}
+
+/// a material: its colour and mode (LIT, SKIN or METAL) and its specular
+#[derive(Clone, Copy)]
+struct Mat {
+    c: V3,
+    mode: f32,
+    spec: f32,
+    glow: f32,
+}
+
+fn mat(c: V3, mode: f32, spec: f32) -> Mat {
+    Mat { c, mode, spec, glow: 0.0 }
+}
+
+/// Draws into the scene with a fighter's own glow (a super, a hit's flash) and dimming (the
+/// reflection).
+struct Pen<'a> {
+    s: &'a mut Scene,
+    glow: f32,
+    dim: f32,
+}
+
+impl Pen<'_> {
+    fn put(&mut self, mesh: usize, m: &M4, p: V3, d: V3, mt: Mat) {
+        self.put_t(mesh, m, p, d, 0.0, mt);
+    }
+    /// `taper`: how much narrower the bottom of a cylinder is than its top (the shader narrows it)
+    fn put_t(&mut self, mesh: usize, m: &M4, p: V3, d: V3, taper: f32, mt: Mat) {
+        let c = shade(mt.c, self.dim);
+        self.s.put(OPAQUE, mesh, sc(&tr(m, p[0], p[1], p[2]), d[0], d[1], d[2]), [c[0], c[1], c[2], 1.0], [self.glow + mt.glow, mt.mode, mt.spec, taper]);
+    }
+    /// a smooth limb down the frame's y from y0 to y1: a tapered cylinder, `w0` thick at the top and
+    /// `w1` at the bottom (`depth`: its thickness front to back, relative), rounded at both ends
+    fn seg(&mut self, m: &M4, y0: f32, y1: f32, w0: f32, w1: f32, depth: f32, mt: Mat) {
+        let h = (y0 - y1).abs();
+        self.put_t(CYL, m, [0.0, (y0 + y1) / 2.0, 0.0], [w0 * depth, h, w0], 1.0 - w1 / w0, mt);
+        self.el(m, [0.0, y0, 0.0], [w0 * depth, w0, w0], mt);
+        self.el(m, [0.0, y1, 0.0], [w1 * depth, w1, w1], mt);
+    }
+    /// an ellipsoid at `p` in frame `m`, `d` across
+    fn el(&mut self, m: &M4, p: V3, d: V3, mt: Mat) {
+        self.put(SPHERE, m, p, d, mt);
+    }
+    fn bx(&mut self, m: &M4, p: V3, d: V3, mt: Mat) {
+        self.put(CUBE, m, p, d, mt);
+    }
+    /// a cylinder along the frame's y
+    fn cy(&mut self, m: &M4, p: V3, d: V3, mt: Mat) {
+        self.put(CYL, m, p, d, mt);
+    }
+    /// a cylinder across the frame (along z): an axle, an actuator
+    fn axle(&mut self, m: &M4, p: V3, w: f32, len: f32, mt: Mat) {
+        let f = rx(&tr(m, p[0], p[1], p[2]), PI / 2.0);
+        self.put(CYL, &f, [0.0; 3], [w, len, w], mt);
+    }
+    /// a bar from a to b (in frame `m`), `w` thick
+    fn bar(&mut self, m: &M4, a: V3, b: V3, w: f32, mt: Mat) {
+        let d = sub(b, a);
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-4);
+        // (turn y onto the bar: first about z, then about y)
+        let yaw = (-d[2]).atan2(d[0]);
+        let pitch = (d[0] * d[0] + d[2] * d[2]).sqrt().atan2(d[1]);
+        let f = rz(&ry(&tr(m, (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0), yaw), -pitch);
+        self.put(CYL, &f, [0.0; 3], [w, len, w], mt);
+    }
+}
+
+fn world(m: &M4, p: V3) -> V3 {
+    [m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13], m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]]
+}
+
+fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &Look) {
+    let r = rig(k, x, pose, o);
+    let mut pen = Pen { s, glow: o.glow + o.flash, dim: if o.mirror { 0.55 } else { 1.0 } };
+    if look.elite {
+        draw_endo(&mut pen, &r, o, look);
+    } else if look.robot {
+        draw_robot(&mut pen, &r, o, look);
     } else {
-        s.lit(SPHERE, sc(&tr(&torso, 0.08, 0.48, 0.0), 0.2, 0.26, 0.24), skin, g, 0.35); // (the chest)
-        for z in [-0.09, 0.09] {
-            s.lit(CUBE, sc(&tr(&rz(&tr(&torso, 0.13, 0.46, z), 0.0), 0.0, 0.0, 0.0), 0.04, 0.34, 0.035), trim, g, 0.2); // (the lapels)
+        draw_human(&mut pen, &r, o, look, k);
+    }
+}
+
+/// A martial artist (or, for an agent, a man in a black suit): anatomy from ellipsoids, skin with
+/// its own soft shading, a face with eyes, nose, lips and ears, hands.
+fn draw_human(p: &mut Pen, r: &Rig, o: &Opts, look: &Look, k: usize) {
+    let suit = look.agent;
+    let skin = mat(look.skin, SKIN, 0.4);
+    let lip = mat([look.skin[0] * 0.8 + 0.06, look.skin[1] * 0.55, look.skin[2] * 0.55], SKIN, 0.6);
+    let cloth = if suit { mat([0.014, 0.014, 0.017], LIT, 0.08) } else { mat(look.gi, LIT, 0.06) };
+    let trim = if suit { mat([0.8, 0.8, 0.78], LIT, 0.2) } else { mat(look.trim, LIT, 0.1) };
+    let hair = mat(if suit { [0.02, 0.016, 0.014] } else { look.hair }, LIT, 0.55);
+    let belt = mat(look.belt, LIT, 0.3);
+    let black = mat([0.006, 0.006, 0.007], METAL, 1.0);
+    let accent = Mat { glow: 0.2, ..mat(look.accent, LIT, 0.6) };
+    // (a gi hangs loose; a suit fits)
+    let wf = if suit { 0.82 } else { 1.0 };
+
+    // legs
+    for (i, &(m, m2)) in r.legs.iter().enumerate() {
+        let _ = i;
+        p.seg(&m, 0.0, -0.44, 0.25 * wf, 0.17 * wf, 1.0, cloth);
+        p.el(&m, [0.02, -0.17, 0.0], [0.24 * wf, 0.3, 0.23 * wf], cloth); // (the thigh muscle under the cloth)
+        if suit {
+            p.seg(&m2, 0.0, -0.42, 0.16, 0.13, 1.0, cloth);
+        } else {
+            p.seg(&m2, 0.0, -0.36, 0.18, 0.21, 1.0, cloth); // (the trouser leg, loose)
+        }
+        if suit {
+            p.el(&m2, [0.07, -0.47, 0.0], [0.29, 0.1, 0.12], black);
+            p.bx(&m2, [0.07, -0.515, 0.0], [0.28, 0.02, 0.11], mat([0.02, 0.015, 0.01], LIT, 0.2));
+        } else {
+            p.seg(&m2, -0.36, -0.44, 0.075, 0.07, 1.0, skin);
+            p.el(&m2, [0.07, -0.475, 0.0], [0.25, 0.075, 0.11], skin);
+            p.el(&m2, [-0.025, -0.47, 0.0], [0.09, 0.08, 0.085], skin);
+            p.el(&m2, [0.185, -0.488, 0.0], [0.06, 0.045, 0.1], skin);
         }
     }
-    // head
-    s.lit(SPHERE, sc(&tr(&torso, 0.01, 0.68, 0.0), 0.13, 0.15, 0.13), skin, g, 0.3);
-    let head = tr(&torso, 0.03, 0.83, 0.0);
-    s.lit(SPHERE, sc(&head, 0.22, 0.26, 0.2), skin, g, 0.3);
-    s.lit(SPHERE, sc(&tr(&head, 0.04, -0.07, 0.0), 0.16, 0.11, 0.15), skin, g, 0.3);
+    // the body
+    let (h, t) = (&r.hip, &r.torso);
+    p.el(h, [0.0, 0.02, 0.0], [0.29, 0.24, 0.4], cloth);
+    // (a V: the waist narrower than the chest)
+    p.put_t(CYL, t, [-0.005, 0.36, 0.0], [0.27, 0.56, 0.44], 0.28, cloth);
+    p.el(t, [-0.01, 0.47, 0.0], [0.29, 0.32, 0.47], cloth);
+    p.el(t, [-0.02, 0.62, 0.0], [0.19, 0.12, 0.42], cloth);
+    if suit {
+        // shirt, thin tie, lapels, a pocket square in the side's colour, a buckle
+        p.el(t, [0.09, 0.5, 0.0], [0.18, 0.26, 0.17], trim);
+        let tie = mat([0.008, 0.008, 0.01], LIT, 0.8);
+        p.bx(&rz(&tr(t, 0.178, 0.46, 0.0), -0.12), [0.0; 3], [0.02, 0.3, 0.045], tie);
+        p.el(t, [0.17, 0.6, 0.0], [0.04, 0.04, 0.05], tie);
+        for z in [-0.1f32, 0.1] {
+            p.bx(&rx(&tr(t, 0.155, 0.5, z), z.signum() * 0.25), [0.0; 3], [0.03, 0.3, 0.06], cloth);
+        }
+        p.bx(t, [0.155, 0.56, -0.18], [0.02, 0.04, 0.07], accent);
+        p.el(t, [0.03, 0.66, 0.0], [0.17, 0.08, 0.17], trim);
+        p.bx(t, [0.13, 0.08, 0.0], [0.02, 0.035, 0.05], mat([0.7, 0.7, 0.72], METAL, 1.0));
+    } else {
+        // the gi open at the chest: pectorals, sternum, the top of the abs; lapels; belt and knot
+        for z in [-0.085f32, 0.085] {
+            p.el(t, [0.085, 0.5, z], [0.12, 0.14, 0.15], skin);
+            p.bx(&rx(&tr(t, 0.135, 0.42, z * 0.9), -z.signum() * 0.42), [0.0; 3], [0.03, 0.42, 0.05], trim);
+        }
+        p.el(t, [0.1, 0.43, 0.0], [0.09, 0.22, 0.1], skin);
+        p.el(t, [0.105, 0.31, 0.0], [0.07, 0.12, 0.08], skin);
+        p.el(t, [0.0, 0.08, 0.0], [0.29, 0.08, 0.37], belt);
+        let sway = (o.time * 5.0 + k as f32).sin() * 0.15;
+        for z in [-0.045, 0.045] {
+            p.bx(&rz(&tr(t, 0.16, 0.06, z), 0.15 + sway), [0.0, -0.11, 0.0], [0.03, 0.22, 0.05], belt);
+        }
+        p.el(t, [0.155, 0.08, 0.0], [0.05, 0.06, 0.07], belt);
+    }
+    p.el(t, [0.01, 0.7, 0.0], [0.12, 0.16, 0.12], skin);
+    // the head: skull, jaw, chin, cheekbones, nose, lips, ears, eyes and brows
+    let hd = &r.head;
+    p.el(hd, [-0.01, 0.03, 0.0], [0.2, 0.22, 0.18], skin);
+    p.el(hd, [0.035, -0.055, 0.0], [0.15, 0.13, 0.145], skin);
+    p.el(hd, [0.083, -0.1, 0.0], [0.05, 0.05, 0.07], skin);
+    for z in [-0.05f32, 0.05] {
+        p.el(hd, [0.075, -0.005, z], [0.05, 0.04, 0.05], skin);
+        p.el(hd, [-0.005, -0.01, z * 1.84], [0.045, 0.065, 0.02], skin);
+    }
+    p.el(&rz(&tr(hd, 0.098, -0.02, 0.0), -0.25), [0.0; 3], [0.035, 0.065, 0.03], skin);
+    p.el(hd, [0.09, -0.066, 0.0], [0.022, 0.018, 0.052], lip);
+    if suit {
+        // sunglasses and an earpiece
+        let shade_ = mat([0.004, 0.004, 0.005], METAL, 1.0);
+        for z in [-0.04f32, 0.04] {
+            p.bx(hd, [0.098, 0.012, z], [0.02, 0.04, 0.062], shade_);
+            p.bx(hd, [0.025, 0.02, z * 2.3], [0.15, 0.012, 0.01], shade_);
+        }
+        p.bx(hd, [0.103, 0.02, 0.0], [0.015, 0.012, 0.03], shade_);
+        p.el(hd, [-0.005, -0.02, 0.1], [0.03, 0.03, 0.02], mat([0.6, 0.6, 0.6], LIT, 0.8));
+        p.cy(hd, [-0.025, -0.14, 0.095], [0.008, 0.22, 0.008], mat([0.5, 0.5, 0.5], LIT, 0.5));
+    } else {
+        for z in [-0.038f32, 0.038] {
+            p.el(hd, [0.083, 0.01, z], [0.022, 0.018, 0.026], mat([0.85, 0.84, 0.8], LIT, 1.0));
+            p.el(hd, [0.094, 0.01, z], [0.006, 0.013, 0.013], mat([0.03, 0.02, 0.015], LIT, 1.5));
+            p.bx(&rx(&tr(hd, 0.094, 0.042, z), -z.signum() * 0.15), [0.0; 3], [0.015, 0.012, 0.045], hair);
+        }
+    }
+    // hair
     match if suit { 1 } else { look.hair_style } {
         0 => {
-            // spiky
-            s.lit(SPHERE, sc(&tr(&head, -0.025, 0.065, 0.0), 0.235, 0.19, 0.22), hair, g, 0.5);
-            for i in 0..5 {
-                let a = -0.9 + i as f32 * 0.45;
-                let m = rz(&tr(&head, -0.03 - 0.03 * (i as f32 - 2.0).abs(), 0.13, (i as f32 - 2.0) * 0.035), a * 0.6 + 0.4);
-                s.lit(CUBE, sc(&rx(&tr(&m, 0.0, 0.05, 0.0), (i as f32 - 2.0) * 0.25), 0.05, 0.12, 0.05), hair, g, 0.4);
+            p.el(hd, [-0.03, 0.08, 0.0], [0.21, 0.16, 0.195], hair);
+            for i in 0..6 {
+                let f = i as f32;
+                let m = rz(&tr(hd, 0.04 - f * 0.035, 0.13, (f - 2.5) * 0.03), 0.6 - f * 0.25);
+                p.bx(&rx(&m, (f - 2.5) * 0.2), [0.0, 0.05, 0.0], [0.045, 0.12, 0.045], hair);
             }
         }
-        1 => s.lit(SPHERE, sc(&tr(&head, -0.02, 0.06, 0.0), 0.24, 0.18, 0.225), hair, g, 0.5),
+        1 => {
+            p.el(hd, [-0.025, 0.075, 0.0], [0.215, 0.17, 0.198], hair);
+            p.el(hd, [-0.065, 0.0, 0.0], [0.13, 0.17, 0.185], hair);
+        }
         2 => {
-            // a ponytail, swinging
-            s.lit(SPHERE, sc(&tr(&head, -0.02, 0.06, 0.0), 0.24, 0.19, 0.225), hair, g, 0.5);
-            let m = rz(&tr(&head, -0.12, 0.05, 0.0), 0.5 + (o.time * 6.0).sin() * 0.2);
-            s.lit(SPHERE, sc(&tr(&m, 0.0, -0.15, 0.0), 0.09, 0.32, 0.09), hair, g, 0.5);
+            p.el(hd, [-0.025, 0.075, 0.0], [0.215, 0.17, 0.198], hair);
+            p.el(hd, [-0.065, 0.0, 0.0], [0.13, 0.18, 0.19], hair);
+            let m = rz(&tr(hd, -0.11, 0.06, 0.0), 0.5 + (o.time * 6.0).sin() * 0.2);
+            p.el(&m, [0.0, -0.15, 0.0], [0.08, 0.3, 0.08], hair);
         }
-        3 => {}
+        3 => p.el(hd, [-0.06, -0.01, 0.0], [0.12, 0.1, 0.186], mat(shade(look.hair, 0.7), LIT, 0.1)),
         _ => {
-            // a mohawk
-            s.lit(SPHERE, sc(&tr(&head, -0.02, 0.05, 0.0), 0.23, 0.16, 0.215), shade(hair, 0.5), g, 0.3);
+            p.el(hd, [-0.03, 0.06, 0.0], [0.2, 0.15, 0.185], mat(shade(look.hair, 0.4), LIT, 0.2));
             for i in 0..5 {
-                let m = rz(&tr(&head, 0.07 - i as f32 * 0.05, 0.13, 0.0), 0.3 - i as f32 * 0.15);
-                s.lit(CUBE, sc(&tr(&m, 0.0, 0.05, 0.0), 0.05, 0.13, 0.035), hair, g, 0.4);
+                let m = rz(&tr(hd, 0.06 - i as f32 * 0.05, 0.13, 0.0), 0.3 - i as f32 * 0.15);
+                p.bx(&m, [0.0, 0.05, 0.0], [0.05, 0.13, 0.035], hair);
             }
         }
     }
-    if suit {
-        // sunglasses: two dark lenses, a bridge, arms to the ears; an earpiece
-        for z in [-0.05f32, 0.05] {
-            s.lit(CUBE, sc(&tr(&head, 0.105, 0.01, z), 0.02, 0.045, 0.07), [0.005, 0.005, 0.006], 0.0, 3.0);
-            s.lit(CUBE, sc(&tr(&head, 0.03, 0.02, z * 2.1), 0.15, 0.012, 0.01), [0.005, 0.005, 0.006], 0.0, 2.0);
-        }
-        s.lit(CUBE, sc(&tr(&head, 0.11, 0.02, 0.0), 0.015, 0.012, 0.04), [0.005, 0.005, 0.006], 0.0, 2.0);
-        s.lit(SPHERE, sc(&tr(&head, -0.01, -0.02, 0.105), 0.03, 0.03, 0.02), [0.6, 0.6, 0.6], 0.0, 1.0);
-        s.lit(CYL, sc(&tr(&head, -0.03, -0.14, 0.1), 0.008, 0.22, 0.008), [0.5, 0.5, 0.5], 0.0, 0.5);
-    }
-    for z in [-0.045f32, 0.045] {
-        if suit {
-            continue;
-        }
-        s.lit(SPHERE, sc(&tr(&head, 0.095, 0.0, z), 0.03, 0.025, 0.03), [0.01, 0.01, 0.01], 0.0, 1.0);
-        s.lit(CUBE, sc(&rz(&tr(&head, 0.1, 0.035, z), -0.25 * z.signum() * 0.0 + 0.15), 0.02, 0.016, 0.05), hair, g, 0.2);
-    }
-    s.lit(SPHERE, sc(&tr(&head, 0.115, -0.03, 0.0), 0.03, 0.04, 0.025), skin, g, 0.3);
-    // the headband and its tails, flying behind (not with a suit)
     if !suit {
-    s.lit(SPHERE, sc(&tr(&head, -0.005, 0.045, 0.0), 0.24, 0.055, 0.225), accent, g + 0.25, 0.4);
-    for (i, z) in [-0.03f32, 0.03].into_iter().enumerate() {
-        let wave = (o.time * 9.0 + i as f32 * 1.3).sin() * 0.25;
-        let m = rz(&tr(&head, -0.11, 0.04, z), -1.1 + wave + i as f32 * 0.25);
-        s.lit(CUBE, sc(&tr(&m, 0.0, -0.17, 0.0), 0.02, 0.34, 0.05), accent, g + 0.25, 0.3);
+        // the headband and its tails, flying behind
+        p.el(hd, [-0.01, 0.06, 0.0], [0.218, 0.045, 0.203], accent);
+        for (i, z) in [-0.03f32, 0.03].into_iter().enumerate() {
+            let wave = (o.time * 9.0 + i as f32 * 1.3).sin() * 0.25;
+            let m = rz(&tr(hd, -0.115, 0.055, z), -1.1 + wave + i as f32 * 0.25);
+            p.bx(&m, [0.0, -0.17, 0.0], [0.02, 0.34, 0.05], accent);
+        }
     }
-    }
-    // arms: bare, with taped wrists and gloves
-    for (z, sh, el) in [(-0.3, pose[SHL], pose[ELL]), (0.3, pose[SHR], pose[ELR])] {
-        s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.58, z), 0.22, 0.2, 0.2), gi, g, 0.1);
-        let m = rz(&tr(&torso, 0.0, 0.58, z), sh);
-        // (a suit's sleeves, white cuffs and bare fists; or bare arms, taped wrists and gloves)
-        let arm = if suit { gi } else { skin };
-        limb(s, &m, 0.29, 0.15, 0.15, arm, g, 0.35);
-        let m2 = rz(&tr(&m, 0.0, -0.29, 0.0), el);
-        s.lit(SPHERE, sc(&m2, 0.11, 0.11, 0.11), arm, g, 0.35);
-        limb(s, &m2, 0.26, 0.12, 0.12, arm, g, 0.35);
-        s.lit(SPHERE, sc(&tr(&m2, 0.0, -0.24, 0.0), 0.12, 0.08, 0.12), trim, g, 0.2);
+    // arms: shoulders, biceps and triceps (bare for the gi, sleeved for the suit), forearms, hands
+    for (i, &(a, e)) in r.arms.iter().enumerate() {
+        let z = r.side[i];
+        // (the shoulder: a deltoid rounding into the arm)
+        p.el(t, [0.0, 0.575, z * 0.3], [0.19, 0.19, 0.18], if suit { cloth } else { skin });
         if suit {
-            s.lit(SPHERE, sc(&tr(&m2, 0.01, -0.32, 0.0), 0.13, 0.13, 0.12), skin, g, 0.35);
+            p.seg(&a, 0.0, -0.29, 0.14, 0.12, 1.0, cloth);
+            p.seg(&e, 0.0, -0.25, 0.12, 0.1, 1.0, cloth);
         } else {
-            s.lit(SPHERE, sc(&tr(&m2, 0.01, -0.33, 0.0), 0.18, 0.17, 0.16), accent, g + 0.15, 0.8);
+            p.seg(&a, 0.0, -0.29, 0.125, 0.09, 1.0, skin);
+            p.el(&a, [0.03, -0.14, 0.0], [0.085, 0.19, 0.1], skin); // (biceps)
+            p.el(&a, [-0.03, -0.11, 0.0], [0.09, 0.2, 0.1], skin); // (triceps)
+            p.seg(&e, 0.0, -0.25, 0.1, 0.07, 1.0, skin);
+            p.el(&e, [0.01, -0.07, 0.0], [0.11, 0.14, 0.105], skin); // (the forearm's muscle)
+        }
+        p.cy(&e, [0.0, -0.255, 0.0], [0.085, 0.05, 0.085], trim);
+        if suit {
+            // a bare fist
+            p.el(&e, [0.0, -0.315, 0.0], [0.1, 0.11, 0.09], skin);
+            for f in 0..4 {
+                p.el(&e, [0.05, -0.345 + (f as f32 - 1.5).abs() * 0.004, (f as f32 - 1.5) * 0.024], [0.04, 0.04, 0.026], skin);
+            }
+            p.el(&e, [0.045, -0.3, -z * 0.04], [0.035, 0.06, 0.03], skin);
+        } else {
+            // fighting gloves: a padded fist, knuckles, a cuff
+            p.el(&e, [0.012, -0.33, 0.0], [0.15, 0.15, 0.13], accent);
+            p.el(&e, [0.06, -0.35, 0.0], [0.06, 0.1, 0.115], accent);
+            p.cy(&e, [0.0, -0.27, 0.0], [0.11, 0.05, 0.11], mat(shade(look.accent, 0.4), LIT, 0.3));
         }
     }
 }
 
-/// An AI or a bot's fighter: plated limbs on dark joints, a glowing core, a visor and an aerial.
-fn draw_robot(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &Look) {
-    let face = if k == 0 { 1.0 } else { -1.0 };
-    let dim = if o.mirror { 0.55 } else { 1.0 };
-    let (plate, accent) = (shade(look.gi, dim), shade(look.accent, dim));
-    let joint = shade([0.05, 0.05, 0.06], dim);
-    let g = o.glow + o.flash;
-    let pulse = 0.8 + 0.6 * (o.time * 3.0).sin().abs();
-    let bob = (o.time * 4.0).sin() * 0.02 * (1.0 - pose[FALL].abs().min(1.0));
-    let hip_y = 0.98 - pose[CROUCH] * 0.5 + pose[Y] + bob;
-    let mut root = if o.mirror { sc(&I4, 1.0, -1.0, 1.0) } else { I4 };
-    root = tr(&root, x, 0.0, 0.0);
-    root = sc(&root, face, 1.0, 1.0);
-    if pose[FALL] != 0.0 {
-        let f = pose[FALL].abs() / 1.5;
-        root = tr(&root, -0.45 * f, 0.1 * f, 0.0);
-        root = rz(&root, -pose[FALL]);
+/// An AI or a bot: a modern humanoid robot. Plastic shells over dark metal actuators, pistons,
+/// cables, a battery on its back, a helmet with a glass face and an LED eye strip.
+fn draw_robot(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
+    let shell = mat(look.gi, LIT, 1.1);
+    let mech = mat([0.07, 0.07, 0.08], METAL, 0.8);
+    let act = mat([0.16, 0.16, 0.17], METAL, 1.0);
+    let chrome = mat([0.75, 0.75, 0.78], METAL, 1.2);
+    let rubber = mat([0.02, 0.02, 0.02], LIT, 0.2);
+    let pulse = 0.7 + 0.5 * (o.time * 3.0).sin().abs();
+    let led = Mat { glow: 2.2 * pulse, ..mat(look.accent, LIT, 0.0) };
+    // legs
+    for &(m, m2) in &r.legs {
+        p.axle(&m, [0.0; 3], 0.16, 0.2, act);
+        p.cy(&m, [0.0, -0.22, 0.0], [0.07, 0.4, 0.07], mech);
+        p.seg(&m, -0.06, -0.36, 0.19, 0.15, 0.95, shell);
+        p.cy(&m, [-0.075, -0.21, 0.0], [0.035, 0.3, 0.035], chrome);
+        p.cy(&m, [-0.075, -0.1, 0.0], [0.05, 0.12, 0.05], mech);
+        p.axle(&m2, [0.0; 3], 0.15, 0.19, act);
+        p.axle(&m2, [0.0; 3], 0.09, 0.2, Mat { glow: 1.2 * pulse, ..mat(look.accent, LIT, 0.0) });
+        p.cy(&m2, [0.0, -0.22, 0.0], [0.06, 0.38, 0.06], mech);
+        p.seg(&m2, -0.07, -0.34, 0.16, 0.12, 0.95, shell);
+        p.bx(&m2, [0.1, -0.19, 0.0], [0.01, 0.16, 0.02], led);
+        p.axle(&m2, [0.0, -0.43, 0.0], 0.09, 0.14, act);
+        p.bx(&m2, [0.07, -0.47, 0.0], [0.28, 0.07, 0.14], shell);
+        p.bx(&m2, [0.07, -0.51, 0.0], [0.29, 0.02, 0.15], rubber);
     }
-    let hip = tr(&root, 0.0, hip_y, 0.0);
-    let seg = |s: &mut Scene, m: &M4, len: f32, w: f32, c: V3| s.lit(CYL, sc(&tr(m, 0.0, -len / 2.0, 0.0), w, len, w), c, g, 1.4);
-    // legs: plated thighs and shins on ball joints, boxy feet
-    for (z, h, kn) in [(-0.14, pose[HIPL], pose[KNL]), (0.14, pose[HIPR], pose[KNR])] {
-        let m = rz(&tr(&hip, 0.0, 0.0, z), h);
-        s.lit(SPHERE, sc(&m, 0.17, 0.17, 0.17), joint, g, 1.0);
-        seg(s, &m, 0.4, 0.17, plate);
-        let m2 = rz(&tr(&m, 0.0, -0.44, 0.0), kn);
-        s.lit(SPHERE, sc(&m2, 0.15, 0.15, 0.15), joint, g, 1.0);
-        s.lit(CUBE, sc(&tr(&m2, 0.07, 0.0, 0.0), 0.06, 0.12, 0.12), accent, g + 0.2, 0.8); // (the knee guard)
-        seg(s, &m2, 0.38, 0.2, plate);
-        s.lit(CUBE, sc(&tr(&m2, 0.07, -0.46, 0.0), 0.3, 0.09, 0.16), joint, g, 0.8);
+    // pelvis, spine and bellows, chest, battery
+    let (h, t) = (&r.hip, &r.torso);
+    p.bx(h, [0.0, 0.0, 0.0], [0.24, 0.15, 0.34], mech);
+    for z in [-0.12f32, 0.12] {
+        p.el(h, [0.0, -0.01, z], [0.2, 0.18, 0.14], shell);
     }
-    // the body: a box chest with its core, ribbed waist
-    let torso = ry(&rz(&hip, -pose[LEAN]), pose[TWIST]);
-    s.lit(CUBE, sc(&tr(&hip, 0.0, 0.02, 0.0), 0.28, 0.16, 0.4), joint, g, 1.0);
+    for i in 0..5 {
+        p.cy(t, [-0.01, 0.07 + i as f32 * 0.05, 0.0], [0.22 - (i % 2) as f32 * 0.03, 0.03, 0.28], if i % 2 == 0 { mech } else { act });
+    }
+    p.cy(t, [-0.07, 0.18, 0.0], [0.06, 0.3, 0.06], chrome);
+    p.el(t, [0.0, 0.45, 0.0], [0.3, 0.36, 0.46], shell);
+    p.bx(t, [0.11, 0.48, 0.0], [0.08, 0.22, 0.28], shell);
+    p.bx(t, [0.152, 0.5, 0.0], [0.005, 0.03, 0.16], led);
+    p.bx(t, [-0.17, 0.42, 0.0], [0.1, 0.3, 0.3], mech);
+    p.bx(t, [-0.222, 0.48, 0.0], [0.005, 0.12, 0.02], led);
+    // neck and cables, the head: helmet, glass face, eye strip, ear sensors
+    p.cy(t, [0.01, 0.7, 0.0], [0.08, 0.14, 0.08], mech);
+    for z in [-0.04f32, 0.04] {
+        p.bar(t, [-0.05, 0.6, z], [-0.02, 0.76, z * 1.2], 0.018, rubber);
+    }
+    let hd = &r.head;
+    p.el(hd, [-0.005, 0.02, 0.0], [0.22, 0.24, 0.2], shell);
+    p.el(hd, [0.055, -0.005, 0.0], [0.15, 0.17, 0.175], mat([0.015, 0.015, 0.02], METAL, 1.5));
+    p.bx(hd, [0.128, 0.015, 0.0], [0.01, 0.022, 0.11], led);
+    p.bx(hd, [0.06, -0.1, 0.0], [0.08, 0.04, 0.12], shell);
+    for z in [-0.11f32, 0.11] {
+        p.axle(hd, [0.0, 0.0, z], 0.09, 0.035, act);
+        p.axle(hd, [0.0, 0.0, z * 1.12], 0.05, 0.01, Mat { glow: 1.5 * pulse, ..mat(look.accent, LIT, 0.0) });
+    }
+    // arms: shoulder actuators and caps, plated arms, pistons, hands with fingers
+    for (i, &(a, e)) in r.arms.iter().enumerate() {
+        let z = r.side[i];
+        p.axle(t, [0.0, 0.58, z * 0.29], 0.17, 0.12, act);
+        p.el(t, [0.0, 0.62, z * 0.31], [0.21, 0.14, 0.2], shell);
+        p.cy(&a, [0.0, -0.15, 0.0], [0.07, 0.27, 0.07], mech);
+        p.seg(&a, -0.05, -0.23, 0.135, 0.115, 1.0, shell);
+        p.cy(&a, [-0.06, -0.15, 0.0], [0.025, 0.22, 0.025], chrome);
+        p.axle(&e, [0.0; 3], 0.11, 0.15, act);
+        p.seg(&e, -0.05, -0.21, 0.13, 0.1, 1.0, shell);
+        p.cy(&e, [0.0, -0.265, 0.0], [0.09, 0.03, 0.09], mech);
+        hand(p, &e, z, mech, act);
+    }
+}
+
+/// A metal hand in a fist: palm, four fingers of two joints, a thumb.
+fn hand(p: &mut Pen, e: &M4, z: f32, palm: Mat, finger: Mat) {
+    p.bx(e, [0.0, -0.31, 0.0], [0.08, 0.09, 0.085], palm);
+    for f in 0..4 {
+        let fz = (f as f32 - 1.5) * 0.022;
+        p.bx(e, [0.05, -0.33, fz], [0.035, 0.03, 0.018], finger);
+        p.bx(e, [0.055, -0.36, fz], [0.025, 0.035, 0.018], finger);
+    }
+    p.bx(e, [0.04, -0.3, -z * 0.045], [0.025, 0.06, 0.02], finger);
+}
+
+/// A top AI or bot: an elite battle endoskeleton. Chrome bones and hydraulics, an open ribcage
+/// round a glowing core, a metal skull with red eyes and teeth.
+fn draw_endo(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
+    let chrome = mat([0.56, 0.57, 0.6], METAL, 1.4);
+    let dark = mat([0.06, 0.06, 0.07], METAL, 0.9);
+    let hose = mat([0.03, 0.03, 0.03], LIT, 0.4);
+    let red = Mat { glow: 3.0, ..mat([1.0, 0.04, 0.02], LIT, 0.0) };
+    let pulse = 0.7 + 0.5 * (o.time * 4.0).sin().abs();
+    // legs: femur and its big piston, knee housing, twin shin rods, a clawed foot
+    for &(m, m2) in &r.legs {
+        p.el(&m, [0.0; 3], [0.16, 0.16, 0.16], chrome);
+        p.seg(&m, -0.04, -0.4, 0.1, 0.08, 1.0, chrome);
+        p.cy(&m, [0.07, -0.17, 0.0], [0.07, 0.22, 0.07], dark);
+        p.cy(&m, [0.07, -0.33, 0.0], [0.035, 0.16, 0.035], chrome);
+        p.bx(&m, [-0.02, -0.12, 0.0], [0.08, 0.12, 0.14], dark); // (the hip actuator housing)
+        p.bar(&m, [-0.04, -0.05, 0.0], [-0.05, -0.38, 0.02], 0.02, hose);
+        p.el(&m2, [0.0; 3], [0.17, 0.15, 0.18], chrome);
+        p.axle(&m2, [0.0; 3], 0.1, 0.2, dark);
+        for dz in [-0.04f32, 0.04] {
+            p.cy(&m2, [0.02, -0.21, dz], [0.05, 0.38, 0.05], chrome);
+        }
+        p.cy(&m2, [-0.06, -0.15, 0.0], [0.08, 0.22, 0.08], dark);
+        p.cy(&m2, [-0.06, -0.3, 0.0], [0.04, 0.14, 0.04], chrome);
+        p.el(&m2, [0.0, -0.43, 0.0], [0.08, 0.08, 0.08], chrome);
+        p.bx(&m2, [0.05, -0.47, 0.0], [0.2, 0.035, 0.11], chrome);
+        for dz in [-0.035f32, 0.0, 0.035] {
+            p.bx(&m2, [0.18, -0.48, dz], [0.08, 0.025, 0.025], chrome);
+        }
+        p.bx(&m2, [-0.06, -0.48, 0.0], [0.05, 0.03, 0.04], chrome);
+    }
+    // pelvis, the spine, abdominal pistons
+    let (h, t) = (&r.hip, &r.torso);
+    p.bx(h, [0.0, 0.0, 0.0], [0.22, 0.12, 0.36], chrome);
+    p.bx(h, [0.0, -0.06, 0.0], [0.14, 0.08, 0.2], dark);
+    for i in 0..9 {
+        let y = 0.04 + i as f32 * 0.06;
+        p.cy(t, [-0.07, y, 0.0], [0.07, 0.035, 0.07], if i % 2 == 0 { chrome } else { dark });
+    }
+    for z in [-0.08f32, 0.08] {
+        p.bar(t, [0.02, -0.02, z], [0.04, 0.3, z * 1.2], 0.035, dark);
+        p.bar(t, [0.04, 0.15, z * 1.1], [0.05, 0.32, z * 1.2], 0.02, chrome);
+    }
+    // the ribcage: sternum, four ribs a side, collarbones, shoulder blades; the core inside
+    p.bx(t, [0.13, 0.47, 0.0], [0.03, 0.26, 0.06], chrome);
+    for (j, y) in [0.37f32, 0.44, 0.51, 0.58].into_iter().enumerate() {
+        let wide = 0.2 + j as f32 * 0.015;
+        for z in [-1.0f32, 1.0] {
+            p.bar(t, [0.13, y, z * 0.02], [0.03, y - 0.02, z * wide], 0.03, chrome);
+            p.bar(t, [0.03, y - 0.02, z * wide], [-0.08, y, z * 0.05], 0.03, chrome);
+        }
+    }
+    let core = Mat { glow: 2.5 * pulse, ..mat(look.accent, LIT, 0.0) };
+    p.el(t, [0.03, 0.47, 0.0], [0.11, 0.11, 0.11], core);
+    if p.dim == 1.0 {
+        let w = world(t, [0.08, 0.47, 0.0]);
+        p.s.glow(w, 0.5, look.accent, 0.5 * pulse);
+    }
+    for z in [-1.0f32, 1.0] {
+        p.bar(t, [0.13, 0.62, 0.0], [0.0, 0.6, z * 0.27], 0.03, chrome);
+        p.bx(t, [-0.1, 0.5, z * 0.13], [0.03, 0.2, 0.14], chrome);
+    }
+    // neck: stacked discs, two hoses
     for i in 0..3 {
-        s.lit(CYL, sc(&tr(&torso, 0.0, 0.1 + i as f32 * 0.07, 0.0), 0.26, 0.05, 0.32), if i % 2 == 0 { joint } else { plate }, g, 1.2);
+        p.cy(t, [0.0, 0.66 + i as f32 * 0.04, 0.0], [0.07, 0.025, 0.07], if i % 2 == 0 { chrome } else { dark });
     }
-    s.lit(CUBE, sc(&tr(&torso, 0.0, 0.46, 0.0), 0.34, 0.4, 0.52), plate, g, 1.4);
-    s.lit(CUBE, sc(&tr(&torso, 0.0, 0.46, 0.0), 0.3, 0.3, 0.56), joint, g, 0.6);
-    s.lit(SPHERE, sc(&tr(&torso, 0.17, 0.48, 0.0), 0.06, 0.15, 0.15), accent, 1.6 * pulse + g, 0.0);
-    for z in [-0.17f32, 0.17] {
-        s.lit(CUBE, sc(&tr(&torso, 0.172, 0.34, z), 0.01, 0.1, 0.08), joint, g, 0.3); // (vents)
+    for z in [-0.04f32, 0.04] {
+        p.bar(t, [-0.06, 0.6, z], [0.0, 0.78, z * 1.3], 0.02, hose);
     }
-    // the head: a box with a visor, ear discs, an aerial that blinks
-    s.lit(CYL, sc(&tr(&torso, 0.01, 0.7, 0.0), 0.1, 0.12, 0.1), joint, g, 1.0);
-    let head = tr(&torso, 0.03, 0.86, 0.0);
-    s.lit(CUBE, sc(&head, 0.24, 0.24, 0.24), plate, g, 1.5);
-    s.lit(CUBE, sc(&tr(&head, 0.122, 0.02, 0.0), 0.02, 0.06, 0.2), accent, 2.2 * pulse + g, 0.0);
-    s.lit(CUBE, sc(&tr(&head, 0.12, -0.07, 0.0), 0.01, 0.02, 0.12), joint, g, 0.5); // (the mouth grille)
-    for z in [-0.13f32, 0.13] {
-        s.lit(CYL, sc(&rx(&tr(&head, 0.0, 0.0, z), PI / 2.0), 0.13, 0.04, 0.13), joint, g, 1.0);
+    // the skull: cranium, brow, sockets with red eyes, cheekbones, nose cavity, teeth, a jaw on pistons
+    let hd = &r.head;
+    p.el(hd, [-0.015, 0.04, 0.0], [0.2, 0.2, 0.18], chrome);
+    p.bx(hd, [0.075, 0.04, 0.0], [0.05, 0.03, 0.16], chrome);
+    for z in [-0.04f32, 0.04] {
+        p.el(hd, [0.085, 0.008, z], [0.04, 0.035, 0.045], dark);
+        p.el(hd, [0.1, 0.008, z], [0.018, 0.018, 0.018], red);
+        if p.dim == 1.0 {
+            let w = world(hd, [0.11, 0.008, z]);
+            p.s.glow(w, 0.09, [1.0, 0.1, 0.05], 0.9);
+        }
+        p.bx(&ry(&tr(hd, 0.06, -0.03, z * 1.6), -z.signum() * 0.4), [0.0; 3], [0.08, 0.03, 0.035], chrome);
+        p.bx(hd, [0.0, 0.0, z * 2.35], [0.12, 0.08, 0.02], chrome);
+        p.bar(hd, [0.0, -0.02, z * 2.1], [0.05, -0.11, z * 1.8], 0.018, dark);
     }
-    s.lit(CYL, sc(&tr(&head, -0.04, 0.2, 0.0), 0.015, 0.18, 0.015), joint, g, 1.0);
-    let blink = if (o.time * 2.0).fract() < 0.5 { 2.5 } else { 0.3 };
-    s.lit(SPHERE, sc(&tr(&head, -0.04, 0.3, 0.0), 0.05, 0.05, 0.05), accent, blink + g, 0.0);
-    // arms: shoulder pads, plated arms, heavy fists
-    for (z, sh, el) in [(-0.32, pose[SHL], pose[ELL]), (0.32, pose[SHR], pose[ELR])] {
-        s.lit(CUBE, sc(&tr(&torso, 0.0, 0.64, z), 0.26, 0.1, 0.18), plate, g, 1.4);
-        let m = rz(&tr(&torso, 0.0, 0.58, z), sh);
-        s.lit(SPHERE, sc(&m, 0.16, 0.16, 0.16), joint, g, 1.0);
-        seg(s, &m, 0.27, 0.13, plate);
-        let m2 = rz(&tr(&m, 0.0, -0.29, 0.0), el);
-        s.lit(SPHERE, sc(&m2, 0.12, 0.12, 0.12), joint, g, 1.0);
-        seg(s, &m2, 0.24, 0.16, plate);
-        s.lit(CUBE, sc(&tr(&m2, 0.01, -0.32, 0.0), 0.17, 0.16, 0.16), joint, g, 1.0);
-        s.lit(CUBE, sc(&tr(&m2, 0.06, -0.32, 0.0), 0.08, 0.17, 0.17), accent, g + 0.3, 0.8);
+    p.el(hd, [0.1, -0.03, 0.0], [0.02, 0.03, 0.025], dark);
+    p.bx(hd, [0.06, -0.055, 0.0], [0.07, 0.03, 0.12], chrome);
+    for i in 0..6 {
+        let z = (i as f32 - 2.5) * 0.016;
+        p.bx(hd, [0.095, -0.075, z], [0.012, 0.022, 0.012], mat([0.85, 0.85, 0.82], METAL, 1.0));
+        p.bx(hd, [0.09, -0.1, z], [0.012, 0.02, 0.012], mat([0.85, 0.85, 0.82], METAL, 1.0));
+    }
+    p.bx(hd, [0.05, -0.12, 0.0], [0.09, 0.03, 0.13], chrome);
+    // arms: shoulder ball, humerus and piston, elbow housing, twin forearm rods, a skeletal hand
+    for (i, &(a, e)) in r.arms.iter().enumerate() {
+        let z = r.side[i];
+        p.el(t, [0.0, 0.58, z * 0.28], [0.18, 0.18, 0.18], chrome);
+        p.bx(t, [0.0, 0.65, z * 0.3], [0.2, 0.06, 0.2], chrome); // (the shoulder plate)
+        p.seg(&a, -0.04, -0.27, 0.085, 0.07, 1.0, chrome);
+        p.cy(&a, [0.06, -0.12, 0.0], [0.06, 0.16, 0.06], dark);
+        p.cy(&a, [0.06, -0.23, 0.0], [0.03, 0.1, 0.03], chrome);
+        p.el(&e, [0.0; 3], [0.13, 0.12, 0.13], chrome);
+        for dz in [-0.03f32, 0.03] {
+            p.cy(&e, [0.0, -0.14, dz], [0.04, 0.27, 0.04], chrome);
+        }
+        p.bar(&e, [-0.03, -0.02, 0.0], [-0.02, -0.24, 0.0], 0.016, hose);
+        p.el(&e, [0.0, -0.275, 0.0], [0.06, 0.05, 0.06], chrome);
+        hand(p, &e, z, chrome, chrome);
     }
 }
 
@@ -1002,7 +1273,7 @@ impl Game {
         if a == b {
             return false;
         }
-        self.looks = [look_for(self.hist.author(a), 0), look_for(self.hist.author(b), 1)];
+        self.looks = [self.look_of(self.hist.author(a), 0), self.look_of(self.hist.author(b), 1)];
         let mut f = Fight::new(a, b);
         f.catch_up(&self.hist);
         if self.done {
@@ -1015,10 +1286,22 @@ impl Game {
         true
     }
 
+    /// A contributor's fighter here: their own look, and for an AI or a bot near the top of this
+    /// history's leaderboard (top 3, or a tenth of the commits), the elite endoskeleton.
+    pub fn look_of(&self, name: &str, slot: usize) -> Look {
+        let mut l = look_for(name, slot);
+        if let (true, Some(i)) = (l.robot, self.hist.author_index(name)) {
+            let mine = self.hist.counts[i as usize];
+            let rank = 1 + self.hist.counts.iter().filter(|&&n| n > mine).count();
+            l.elite = rank <= 3 || mine as f64 >= self.hist.len() as f64 * 0.1;
+        }
+        l
+    }
+
     /// Shows two players (by name) in the arena before their fight starts.
     pub fn preview(&mut self, a: &str, b: &str) {
         if self.fight.is_none() {
-            self.looks = [look_for(a, 0), look_for(b, 1)];
+            self.looks = [self.look_of(a, 0), self.look_of(b, 1)];
         }
     }
 
@@ -1365,6 +1648,36 @@ fn string_lights(s: &mut Scene, a: V3, b: V3, n: usize, sag: f32, t: f32, colour
         let p = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f - (f * PI).sin() * sag, a[2] + (b[2] - a[2]) * f];
         let tw = 0.7 + 0.3 * (t * 3.0 + i as f32 * 1.7).sin();
         s.glow(p, 0.2, colour(i), 0.75 * tw);
+    }
+}
+
+/// Someone in a crowd, standing at `p` (their feet), `tall` of a 1.75 m person, arms raised
+/// `arms` radians (0 down): a jacket or a hoodie, trousers, a head with skin and hair.
+fn person(s: &mut Scene, i: u32, p: V3, tall: f32, arms: f32) {
+    const TOPS: [V3; 6] = [[0.12, 0.08, 0.1], [0.05, 0.08, 0.16], [0.16, 0.12, 0.06], [0.08, 0.12, 0.08], [0.35, 0.33, 0.3], [0.3, 0.05, 0.04]];
+    const SKINS: [V3; 5] = [[0.78, 0.56, 0.42], [0.62, 0.4, 0.27], [0.45, 0.27, 0.16], [0.28, 0.15, 0.09], [0.7, 0.5, 0.36]];
+    const HAIRS: [V3; 4] = [[0.015, 0.012, 0.012], [0.12, 0.06, 0.02], [0.45, 0.32, 0.12], [0.3, 0.3, 0.3]];
+    let top = TOPS[(hash(i + 1000) * 6.0) as usize % 6];
+    let skin = SKINS[(hash(i + 1001) * 5.0) as usize % 5];
+    let hair = HAIRS[(hash(i + 1002) * 4.0) as usize % 4];
+    let legs = [0.05, 0.05, 0.07];
+    let k = tall;
+    let base = at(p[0], p[1], p[2]);
+    let mut put = |mesh: usize, q: V3, d: V3, c: V3, mode: f32, taper: f32| {
+        s.put(OPAQUE, mesh, sc(&tr(&base, q[0] * k, q[1] * k, q[2] * k), d[0] * k, d[1] * k, d[2] * k), [c[0], c[1], c[2], 1.0], [0.0, mode, 0.15, taper]);
+    };
+    for z in [-0.1f32, 0.1] {
+        put(CYL, [0.0, 0.42, z], [0.15, 0.84, 0.15], legs, LIT, 0.25);
+    }
+    put(CYL, [0.0, 1.12, 0.0], [0.42, 0.56, 0.26], top, LIT, 0.2);
+    put(SPHERE, [0.0, 1.38, 0.0], [0.46, 0.18, 0.27], top, LIT, 0.0);
+    put(CYL, [0.0, 1.47, 0.0], [0.1, 0.1, 0.1], skin, SKIN, 0.0);
+    put(SPHERE, [0.0, 1.6, 0.0], [0.2, 0.24, 0.2], skin, SKIN, 0.0);
+    put(SPHERE, [0.0, 1.66, 0.0], [0.21, 0.16, 0.21], hair, LIT, 0.0);
+    for side in [-1.0f32, 1.0] {
+        let m = rx(&at(p[0], p[1] + 1.36 * k, p[2] + side * 0.24 * k), -side * arms);
+        s.put(OPAQUE, CYL, sc(&tr(&m, 0.0, -0.28 * k, 0.0), 0.11 * k, 0.56 * k, 0.11 * k), [top[0], top[1], top[2], 1.0], [0.0, LIT, 0.15, 0.2]);
+        s.put(OPAQUE, SPHERE, sc(&tr(&m, 0.0, -0.58 * k, 0.0), 0.09 * k, 0.1 * k, 0.09 * k), [skin[0], skin[1], skin[2], 1.0], [0.0, SKIN, 0.3, 0.0]);
     }
 }
 
@@ -1812,24 +2125,14 @@ fn rooftop(s: &mut Scene, t: f32, cheer: f32) {
     s.put(OPAQUE, QUAD, sc(&rx(&at(0.0, -0.4, -10.0), -PI / 2.0), 160.0, 60.0, 1.0), [0.09, 0.07, 0.07, 1.0], [0.0, FLOOR, 0.2, 1.0]);
     bx(s, [0.0, 0.15, -5.6], [30.0, 1.1, 0.5], [0.16, 0.12, 0.11], 0.1);
     bx(s, [0.0, 0.75, -5.6], [30.4, 0.12, 0.7], [0.12, 0.05, 0.04], 0.3);
-    // the crowd: silhouettes that jump on the big hits
+    // the crowd: people in jackets and hoodies, who jump and throw their arms up on the big hits
     for i in 0..34u32 {
         let fi = i as f32;
         let x = -12.5 + fi * 0.75 + hash(i + 900) * 0.3;
         let z = -3.9 - hash(i + 901) * 1.1;
         let hop = (cheer * (0.12 + hash(i + 902) * 0.2)) * ((t * 11.0 + fi * 1.7).sin() * 0.5 + 0.5);
-        let idle = (t * 1.5 + fi).sin() * 0.02;
-        let tall = 0.85 + hash(i + 903) * 0.3;
-        let c = [[0.12, 0.08, 0.1], [0.08, 0.1, 0.14], [0.14, 0.1, 0.06], [0.1, 0.12, 0.08]][(i % 4) as usize];
-        let base = -0.4 + hop + idle;
-        ell(s, [x, base + 0.55 * tall, z], [0.42, 0.95 * tall, 0.3], c, 0.1);
-        ell(s, [x, base + 1.12 * tall, z], [0.22, 0.25, 0.22], [0.3, 0.2, 0.15], 0.1);
-        if cheer > 0.4 && hash(i + 904) > 0.4 {
-            for side in [-1.0f32, 1.0] {
-                let m = rz(&at(x, base + 0.9 * tall, z), side * (2.6 + (t * 12.0 + fi).sin() * 0.25));
-                s.lit(SPHERE, sc(&tr(&m, 0.0, -0.25, 0.0), 0.09, 0.55, 0.09), c, 0.0, 0.1);
-            }
-        }
+        let arms_up = cheer > 0.4 && hash(i + 904) > 0.4;
+        person(s, i, [x, -0.4 + hop + (t * 1.5 + fi).sin() * 0.015, z], 0.85 + hash(i + 903) * 0.3, if arms_up { 2.7 + (t * 12.0 + fi).sin() * 0.25 } else { 0.15 });
     }
     // the stage: its sides (no top: its floor, drawn blended, lets the reflections through)
     let (w, d, h) = (14.0, 6.0, 0.4);
@@ -1965,6 +2268,27 @@ mod tests {
         assert!(is_agent("Agent Smith") && look_for("agent-smith", 1).agent && !look_for("Agent Smith", 0).robot);
         assert!(!is_agent("Cursor Agent") && !is_agent("Reagent") && !look_for("Ann", 0).agent);
         assert!(!look_for("Ann", 1).robot);
+    }
+
+    #[test]
+    fn top_ais_are_elite() {
+        let mut g = Game::new();
+        for i in 0..20 {
+            g.add_commit(i as f64, "claude[bot]", &[("a", 1)]);
+        }
+        for i in 0..60 {
+            g.add_commit(100.0 + i as f64, &format!("dev{}", i / 2), &[("b", 1)]);
+        }
+        g.add_commit(200.0, "dependabot[bot]", &[("c", 1)]);
+        assert!(g.look_of("claude[bot]", 0).elite);
+        assert!(!g.look_of("dependabot[bot]", 1).elite && g.look_of("dependabot[bot]", 1).robot);
+        assert!(!g.look_of("dev3", 1).elite);
+        // every build draws, mirrored or not
+        g.looks = [g.look_of("claude[bot]", 0), g.look_of("dependabot[bot]", 1)];
+        g.build(1.5);
+        g.looks = [g.look_of("dev3", 0), g.look_of("Agent Smith", 1)];
+        g.build(1.5);
+        assert!(g.scene.parts.iter().all(|p| p.m.iter().all(|v| v.is_finite())));
     }
 
     #[test]

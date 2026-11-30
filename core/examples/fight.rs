@@ -10,7 +10,7 @@ fn main() {
     std::io::stdin().read_to_string(&mut text).unwrap();
     let mut h = History::default();
     let mut cur: Option<(f64, String, Vec<(String, u8)>)> = None;
-    let mut flush = |c: Option<(f64, String, Vec<(String, u8)>)>, h: &mut History| {
+    let flush = |c: Option<(f64, String, Vec<(String, u8)>)>, h: &mut History| {
         if let Some((ts, a, ch)) = c {
             let ch: Vec<(&str, u8)> = ch.iter().map(|(p, x)| (p.as_str(), *x)).collect();
             h.add(ts, &a, &ch);
