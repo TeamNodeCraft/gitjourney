@@ -19,7 +19,7 @@ const ROOM_NAMES = [
   'Gaming PC · RGB adds 10 fps',
   'Rooftop · San Francisco, allegedly',
 ];
-const KIND = ['round', 'charge', 'punch', 'kick', 'sweep', 'special', 'super', 'final'];
+const KIND = ['round', 'charge', 'punch', 'kick', 'sweep', 'special', 'super', 'final', 'rebase', 'forcepush', 'revert', 'undo', 'hotfix', 'fumble'];
 const KO_EXTRA = 1.8;
 
 let viz = null, arena = null, creating = null, raf = 0, lastT = 0, visible = true;
@@ -76,7 +76,7 @@ function pull() {
     if (fighting) { const again = [...names]; backToPicker(); resume = again; }
   }
   for (const c of h.commits) {
-    arena.add_commit(c.ts, c.author, c.paths, Uint8Array.from(c.actions));
+    arena.add_commit(c.ts, c.author, c.msg ?? '', !!c.rebased, c.paths, Uint8Array.from(c.actions));
     msgs.push(c.msg);
   }
   hist.upTo = h.upTo;
@@ -186,6 +186,7 @@ function showHud(h) {
 
 function caption(h) {
   const [i, , , , kind, w, n, dmg, block, , , , winner, byRounds, commit] = h;
+  const [heal, combo] = [h[29] ?? 0, h[30] ?? 1];
   const k = KIND[kind];
   if (k === 'final') {
     const st = h.slice(18);
@@ -195,21 +196,37 @@ function caption(h) {
   const who = names[w], foe = names[1 - w];
   const msg = msgs[commit] ?? '';
   const said = msg ? `“${msg.length > 90 ? msg.slice(0, 89) + '…' : msg}”` : '';
-  if (k === 'charge') return `${who} commits · meter +${METER_PER_COMMIT}  ${said}`;
+  if (k === 'charge') return `git commit · ${who} · meter +${METER_PER_COMMIT}  ${said}`;
+  if (k === 'undo') return `UNDO · ${who} reverted their own commit · +${heal}  ${said}`;
+  if (k === 'hotfix') return `HOTFIX · ${who} patches up · +${heal}  ${said}`;
+  if (k === 'fumble') return `OOPS · ${who} trips over their own commit · ${heal}  ${said}`;
   const files = arena.move_files(i).split('\n').filter(Boolean);
-  const what = n ? `overwrote ${n === 1 ? 'a file' : `${fmt.format(n)} files`} of ${foe}’s${files[0] ? `: ${short(files[0])}${n > 1 ? ' …' : ''}` : ''}` : 'unleashes a full meter';
-  const tag = { punch: 'PUNCH', kick: 'KICK', sweep: 'SWEEP (deleted)', special: 'COMMIT BLAST', super: 'SUPER' }[k];
-  return `${tag} · ${who} ${what} · −${dmg}${block ? ' (blocked)' : ''}  ${said}`;
+  const them = n ? `${n === 1 ? 'a file' : `${fmt.format(n)} files`} of ${foe}’s${files[0] ? `: ${short(files[0])}${n > 1 ? ' …' : ''}` : ''}` : '';
+  const what = {
+    rebase: `rebased in out of the past${n ? `, onto ${them}` : ''}`,
+    forcepush: `wiped out ${them || `${foe}’s work`}`,
+    revert: `reverted ${foe}’s commit${n ? `, ${them}` : ''}`,
+  }[k] ?? (n ? `overwrote ${them}` : 'unleashes a full meter');
+  const tag = { punch: 'EDIT', kick: 'REFACTOR', sweep: 'git rm', special: 'BIG DIFF', super: 'SUPER', rebase: 'git rebase', forcepush: 'git push --force', revert: 'git revert' }[k];
+  return `${tag} · ${who} ${what} · −${dmg}${block ? ' (blocked)' : ''}${combo > 1 ? ` · ${combo} HIT COMBO` : ''}  ${said}`;
 }
 
 function announce(h) {
   const [, , s, dur, kind, , , , , ko, perfect, round, winner] = h;
+  const combo = h[30] ?? 1;
   const k = KIND[kind];
   let text = '', cls = '';
   if (k === 'round') { text = s < 1.1 ? `ROUND ${round}` : s < 1.9 ? 'FIGHT!' : ''; cls = s < 1.1 ? '' : 'go'; }
   else if (ko && s > dur - KO_EXTRA) { text = perfect ? 'PERFECT K.O.' : 'K.O.'; cls = 'ko'; }
   else if (k === 'final') { text = winner < 0 ? 'DRAW GAME' : `${names[winner]} WINS`; cls = 'win'; }
   else if (k === 'super' && s < 0.6) { text = 'SUPER!'; cls = 'super'; }
+  else if (k === 'forcepush' && s < 1.0) { text = 'FORCE PUSH!'; cls = 'ko'; }
+  else if (k === 'rebase' && s < 0.7) { text = 'REBASE!'; cls = 'super'; }
+  else if (k === 'revert' && s < 0.7) { text = 'REVERT!'; cls = 'super'; }
+  else if (k === 'hotfix' && s < 0.6) { text = 'HOTFIX'; cls = 'heal'; }
+  else if (k === 'undo' && s < 0.6) { text = 'UNDO'; cls = 'heal'; }
+  else if (k === 'fumble' && s > 0.3 && s < 0.9) { text = 'OOPS'; cls = 'oops'; }
+  else if (combo > 1 && s > dur * 0.4) { text = `${combo} HIT COMBO`; cls = 'combo'; }
   const a = el('gf-announce');
   if (a.textContent !== text) a.textContent = text;
   if (a.className !== cls) a.className = cls;
@@ -245,7 +262,9 @@ function frame(now) {
   if (d[2] > 1) { if (!dmg.hidden) dmg.hidden = true; }
   else {
     dmg.hidden = false;
-    dmg.textContent = `−${d[3]}`;
+    // (a heal floats up green, +N; damage and a fumble's cost, −N)
+    dmg.textContent = d[3] < 0 ? `+${-d[3]}` : `−${d[3]}`;
+    dmg.classList.toggle('heal', d[3] < 0);
     dmg.style.transform = `translate(${d[0]}px, ${d[1]}px) translate(-50%, -50%) scale(${1 + (1 - d[2]) * 0.4})`;
     dmg.style.opacity = String(1 - d[2] * d[2]);
   }

@@ -64,7 +64,14 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   touched last is an attack (a punch, a kick from 3 files, a blast from 8, a sweep when it is
   mostly deletions), harder for whoever is higher on the leaderboard at that moment; a file its
   owner touched in the last 3 days is blocked. Other commits charge the super meter (10 commits),
-  and a full meter makes the next commit a super. Points come from commits and hits; a K.O. wins
+  and a full meter makes the next commit a super. Git itself has moves: **git rebase** (a commit
+  older than the one before it in history's order (a day, in a patch; an hour, against its
+  parent locally) was placed there later, rebased or cherry-picked: it dashes in out of the past,
+  unblockable), **git push --force** (20+ of the other's files at once, 10+ deleted, or "force push"
+  in the message: a shockwave across the ring), **git revert** (reverting the other's commit, by
+  its subject; reverting your own is an **undo** that heals), **hotfix** (hotfix, urgent, critical,
+  security: heals), **oops** ("fix typo", "oops", "fixup!", "forgot…": a stumble that costs a
+  little), and **combos** (attacks with no reply between, within 30 minutes: each hit harder). Points come from commits and hits; a K.O. wins
   a round, and the history's end decides on rounds, then points. Rust throughout:
   `core/src/fighter.rs` holds the rules (plain functions of the history, tested; the same
   history gives the same fight, so the scrubber jumps anywhere), the fight's playback and each

@@ -402,7 +402,9 @@ export async function readHistory(fs, progress = () => {}) {
     const parent = c.parents[0] ? commits.get(c.parents[0]) : null;
     const paths = [], actions = [];
     await diff(parent?.tree ?? null, c.tree, '', paths, actions);
-    out.push({ sha, ts: c.ts, tz: c.tz, author: c.author, msg: c.msg, paths, actions });
+    // (older than its parent by an hour: placed there later, rebased or cherry-picked)
+    const rebased = !!parent && !Number.isNaN(parent.ts) && parent.ts - c.ts > 3600;
+    out.push({ sha, ts: c.ts, tz: c.tz, author: c.author, msg: c.msg, paths, actions, rebased });
     if (++n % 250 === 0) progress(`Working out what each commit changed… ${n.toLocaleString()} of ${total.toLocaleString()}`);
   }
   out.sort((x, y) => x.ts - y.ts);

@@ -40,12 +40,21 @@ pub struct History {
 struct Commit {
     ts: f64,
     author: u32,
+    /// its subject line
+    msg: String,
+    /// placed after a newer commit than itself: rebased or cherry-picked
+    rebased: bool,
     /// (path, action: 0 added, 1 modified, 2 removed)
     changes: Vec<(u32, u8)>,
 }
 
 impl History {
     pub fn add(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
+        self.add_full(ts, author, "", false, changes);
+    }
+    /// A commit with its subject, and whether it was placed after a newer commit than itself
+    /// (rebased or cherry-picked: an older commit than its parent in the history's order).
+    pub fn add_full(&mut self, ts: f64, author: &str, msg: &str, rebased: bool, changes: &[(&str, u8)]) {
         let a = match self.author_ix.get(author) {
             Some(&a) => a,
             None => {
@@ -73,7 +82,7 @@ impl History {
                 (id, act)
             })
             .collect();
-        self.commits.push(Commit { ts, author: a, changes });
+        self.commits.push(Commit { ts, author: a, msg: msg.to_string(), rebased, changes });
     }
     pub fn len(&self) -> usize {
         self.commits.len()
@@ -111,6 +120,18 @@ pub enum Kind {
     Special = 5,
     Super = 6,
     Final = 7,
+    /// a rebased or cherry-picked commit: a dash out of the past
+    Rebase = 8,
+    /// wiping out the other's work (20+ of their files, or 10+ deleted, or "force push")
+    ForcePush = 9,
+    /// reverting the other's commit
+    Revert = 10,
+    /// reverting your own commit: it heals
+    Undo = 11,
+    /// a hotfix, urgent, critical or security commit: it heals
+    Hotfix = 12,
+    /// "fix typo", "oops", "fixup!", "forgot…": a stumble
+    Fumble = 13,
 }
 
 impl Kind {
@@ -123,6 +144,11 @@ impl Kind {
             Kind::Special => 1.2,
             Kind::Super => 1.5,
             Kind::Final => 4.0,
+            Kind::Rebase => 1.25,
+            Kind::ForcePush => 1.8,
+            Kind::Revert => 1.15,
+            Kind::Undo | Kind::Hotfix => 0.9,
+            Kind::Fumble => 0.95,
         }
     }
     /// where in the move (0..1) the blow lands
@@ -132,12 +158,23 @@ impl Kind {
             Kind::Kick => Some(0.48),
             Kind::Sweep => Some(0.5),
             Kind::Special | Kind::Super => Some(0.62),
+            Kind::Rebase => Some(0.55),
+            Kind::ForcePush => Some(0.5),
+            Kind::Revert => Some(0.6),
             _ => None,
         }
     }
 }
 
+impl Kind {
+    /// a blow at the other fighter
+    pub fn attack(self) -> bool {
+        self.impact().is_some()
+    }
+}
+
 pub const KO_EXTRA: f64 = 1.8;
+const COMBO_S: f64 = 1800.0; // (attacks this close, with no reply between, chain into a combo)
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct State {
@@ -176,13 +213,17 @@ pub struct Move {
     pub by_rounds: bool,
     /// the first few overwritten files
     pub files: Vec<u32>,
+    /// hit points the mover gained (an undo, a hotfix), or lost to their own fumble (negative)
+    pub heal: i32,
+    /// the hit's place in a combo (1: no combo)
+    pub combo: u32,
     /// the state after the move
     pub st: State,
 }
 
 impl Move {
     fn marker(kind: Kind, ts: f64, st: State) -> Move {
-        Move { kind, w: 0, ts, commit: u32::MAX, n: 0, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, files: Vec::new(), st }
+        Move { kind, w: 0, ts, commit: u32::MAX, n: 0, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, files: Vec::new(), heal: 0, combo: 1, st }
     }
     pub fn dur(&self) -> f64 {
         self.kind.dur() + if self.ko { KO_EXTRA } else { 0.0 }
@@ -199,11 +240,15 @@ pub struct Fight {
     pub over: bool,
     /// commits played so far
     stepped: usize,
+    /// each subject's author, the latest (a revert names the subject it reverts)
+    subjects: HashMap<String, u32>,
+    /// the combo going: who, their last hit's time, how many
+    chain: Option<(usize, f64, u32)>,
 }
 
 impl Fight {
     pub fn new(a: u32, b: u32) -> Fight {
-        Fight { fighters: [a, b], owner: Vec::new(), counts: Vec::new(), st: State::default(), moves: vec![Move::marker(Kind::Round, f64::NAN, State::default())], over: false, stepped: 0 }
+        Fight { fighters: [a, b], owner: Vec::new(), counts: Vec::new(), st: State::default(), moves: vec![Move::marker(Kind::Round, f64::NAN, State::default())], over: false, stepped: 0, subjects: HashMap::new(), chain: None }
     }
 
     /// Plays the history's commits not yet played.
@@ -250,39 +295,81 @@ impl Fight {
             let rank = 1 + self.counts.iter().filter(|&&n| n > mine).count();
             // (higher on the leaderboard, harder hits)
             let power = 1.0 + if mine > theirs { 0.25 } else { 0.0 } + if rank == 1 { 0.25 } else if rank <= 3 { 0.15 } else if rank <= 10 { 0.05 } else { 0.0 };
+            let n = hit.len() as u32;
+            // what the commit's message says it is
+            let low = c.msg.to_lowercase();
+            let words: Vec<&str> = low.split(|ch: char| !ch.is_alphanumeric()).filter(|x| !x.is_empty()).collect();
+            let has = |w: &[&str]| words.iter().any(|x| w.contains(x));
+            let reverted = c.msg.strip_prefix("Revert \"").and_then(|r| r.strip_suffix('"')).and_then(|subject| self.subjects.get(subject).copied());
+            let forced = n >= 20 || gone >= 10 || (n > 0 && (low.contains("force push") || low.contains("force-push") || low.contains("push --force") || low.contains("push -f")));
+            let hotfix = has(&["hotfix", "urgent", "critical", "security"]) || low.contains("hot fix") || low.contains("hot-fix");
+            let fumble = has(&["typo", "typos", "oops", "whoops", "forgot", "oopsie"]) || low.starts_with("fixup!") || low.starts_with("squash!");
+            let base = if n > 0 { (28f64).min((4.0 + 3.0 * (n as f64).sqrt()) * power) } else { 0.0 };
+
             let st = &mut self.st;
             st.commits[w] += 1;
             st.score[w] += round(10.0 * power) as i64;
-            let n = hit.len() as u32;
-            let mut mv = Move { kind: Kind::Charge, w, ts: c.ts, commit: ci as u32, n, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, files: hit.iter().take(3).copied().collect(), st: *st };
+            let mut mv = Move { kind: Kind::Charge, w, ts: c.ts, commit: ci as u32, n, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, files: hit.iter().take(3).copied().collect(), heal: 0, combo: 1, st: *st };
             let super_ready = st.meter[w] >= 100;
-            if n > 0 || super_ready {
-                let mut dmg = if n > 0 { (28f64).min((4.0 + 3.0 * (n as f64).sqrt()) * power) } else { 0.0 };
-                if super_ready {
-                    mv.kind = Kind::Super;
-                    dmg += 12.0 * power;
-                    st.meter[w] = 0;
-                } else if gone > 0 && gone * 2 >= n {
-                    mv.kind = Kind::Sweep;
+            // (the move, and its damage before blocks and combos)
+            let mut dmg = 0.0;
+            if reverted == Some(foe) {
+                mv.kind = Kind::Revert;
+                dmg = base.max(10.0 * power);
+            } else if reverted == Some(c.author) {
+                mv.kind = Kind::Undo;
+                mv.heal = 10;
+            } else if forced {
+                mv.kind = Kind::ForcePush;
+                dmg = (40f64).min((16.0 + 3.0 * (n as f64).sqrt()) * power);
+            } else if super_ready {
+                mv.kind = Kind::Super;
+                dmg = base + 12.0 * power;
+                st.meter[w] = 0;
+            } else if c.rebased {
+                mv.kind = Kind::Rebase;
+                dmg = (30f64).min(base + 6.0 * power);
+                st.meter[w] = (st.meter[w] + 8).min(100);
+            } else if n > 0 {
+                dmg = base;
+                mv.kind = if gone > 0 && gone * 2 >= n {
+                    Kind::Sweep
                 } else if n >= 8 {
-                    mv.kind = Kind::Special;
+                    Kind::Special
                 } else if n >= 3 {
-                    mv.kind = Kind::Kick;
+                    Kind::Kick
                 } else {
-                    mv.kind = Kind::Punch;
-                }
-                if defended && mv.kind != Kind::Super {
+                    Kind::Punch
+                };
+            } else if hotfix {
+                mv.kind = Kind::Hotfix;
+                mv.heal = 6;
+            } else if fumble {
+                mv.kind = Kind::Fumble;
+                mv.heal = -2;
+            }
+            if mv.kind.attack() {
+                // (only an ordinary blow can be blocked: a force push, a rebase out of the past,
+                // a revert or a super can't)
+                if defended && matches!(mv.kind, Kind::Punch | Kind::Kick | Kind::Sweep | Kind::Special) {
                     mv.block = true;
                     dmg *= 0.3;
                 }
+                // (a combo: hits by the same fighter close together, no reply between)
+                mv.combo = match self.chain {
+                    Some((who, last, k)) if who == w && c.ts - last <= COMBO_S => k + 1,
+                    _ => 1,
+                };
+                self.chain = Some((w, c.ts, mv.combo));
+                dmg *= 1.0 + 0.15 * (mv.combo.min(4) - 1) as f64;
                 let dmg = (round(dmg) as i32).max(1);
                 mv.dmg = dmg;
                 st.hp[o] = (st.hp[o] - dmg).max(0);
                 st.hits[w] += 1;
-                st.score[w] += dmg as i64 * 10;
+                st.score[w] += dmg as i64 * 10 + if mv.combo > 1 { 50 * mv.combo as i64 } else { 0 };
                 // (taking a hit builds meter, as in the arcades)
                 st.meter[o] = (st.meter[o] + 4).min(100);
-                if !super_ready {
+                if mv.kind != Kind::Super {
                     st.meter[w] = (st.meter[w] + 3).min(100);
                 }
                 if st.hp[o] == 0 {
@@ -292,16 +379,36 @@ impl Fight {
                     st.score[w] += 1000 + if mv.perfect { 2000 } else { 0 };
                 }
             } else {
-                st.meter[w] = (st.meter[w] + METER_PER_COMMIT).min(100);
+                self.chain = None;
+                match mv.kind {
+                    Kind::Undo | Kind::Hotfix => {
+                        let before = st.hp[w];
+                        st.hp[w] = (st.hp[w] + mv.heal).min(HP);
+                        mv.heal = st.hp[w] - before;
+                        st.meter[w] = (st.meter[w] + METER_PER_COMMIT / 2).min(100);
+                    }
+                    Kind::Fumble => {
+                        // (you can't knock yourself out)
+                        let before = st.hp[w];
+                        st.hp[w] = (st.hp[w] - 2).max(1);
+                        mv.heal = st.hp[w] - before;
+                        st.meter[w] = (st.meter[w] + 5).min(100);
+                    }
+                    _ => st.meter[w] = (st.meter[w] + METER_PER_COMMIT).min(100),
+                }
             }
             mv.st = *st;
             let ko = mv.ko;
             self.moves.push(mv);
             if ko {
+                self.chain = None;
                 st.round += 1;
                 st.hp = [HP, HP];
                 self.moves.push(Move::marker(Kind::Round, c.ts, *st));
             }
+        }
+        if !c.msg.is_empty() {
+            self.subjects.insert(c.msg.clone(), c.author);
         }
         // who touched each file last (everyone's commits count: a third author frees a file)
         for &(p, act) in &c.changes {
@@ -1550,7 +1657,11 @@ impl Game {
     }
 
     pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
-        self.hist.add(ts, author, changes);
+        self.add_commit_full(ts, author, "", false, changes);
+    }
+    /// A commit with its subject and whether it was rebased (see History::add_full).
+    pub fn add_commit_full(&mut self, ts: f64, author: &str, msg: &str, rebased: bool, changes: &[(&str, u8)]) {
+        self.hist.add_full(ts, author, msg, rebased, changes);
         if let Some(f) = self.fight.as_mut() {
             f.catch_up(&self.hist);
         }
@@ -1680,6 +1791,11 @@ impl Game {
         let mut dmg = [0.0, 0.0, 2.0, 0.0];
         let mut cheer = 0f32;
         let mut aura: Option<usize> = None;
+        // (a rebase's afterimages: who, from where to where, how far along; a heal; the projectile's
+        // look: 0 energy, 1 a revert's rewind, 2 a force push's shockwave)
+        let mut ghosts: Option<(usize, f32, f32, f32)> = None;
+        let mut heal_fx: Option<(usize, f32)> = None;
+        let mut proj_kind = 0;
         if let Some(m) = &mv {
             if let Some(imp) = m.kind.impact() {
                 let (w, o) = (m.w, 1 - m.w);
@@ -1694,22 +1810,22 @@ impl Game {
                     Kind::Sweep => 1.4,
                     _ => 1.05,
                 };
-                let ranged = m.kind == Kind::Special || (m.kind == Kind::Super && m.n == 0);
+                let ranged = matches!(m.kind, Kind::Special | Kind::Revert | Kind::ForcePush) || (m.kind == Kind::Super && m.n == 0);
                 if !ranged {
                     x[w] = -face * GAP + (2.0 * face * GAP - face * reach) * bump(t, 0.0, imp * 0.7, 1.0);
                 }
                 let name = match m.kind {
-                    Kind::Punch => "punch",
+                    Kind::Punch | Kind::Rebase => "punch",
                     Kind::Kick => "kick",
                     Kind::Sweep => "sweep",
-                    Kind::Special => "special",
+                    Kind::Special | Kind::Revert | Kind::ForcePush => "special",
                     _ => "super",
                 };
                 let strike = pose_of(name);
                 pose[w] = if m.kind == Kind::Super {
                     let wind = mix(&STANCE, &pose_of("windup"), bump(t, 0.0, 0.25, imp * 0.8));
                     mix(&wind, &strike, bump(t, imp * 0.6, imp, 0.95))
-                } else if m.kind == Kind::Special {
+                } else if matches!(m.kind, Kind::Special | Kind::Revert | Kind::ForcePush) {
                     let wind = mix(&STANCE, &pose_of("windup"), bump(t, 0.0, imp * 0.35, imp * 0.6));
                     mix(&wind, &strike, bump(t, imp * 0.45, imp * 0.65, 1.0))
                 } else {
@@ -1719,15 +1835,32 @@ impl Game {
                     glow[w] = 0.35 + 0.35 * (time * 30.0).sin().abs();
                     aura = Some(w);
                 }
+                if m.kind == Kind::ForcePush {
+                    glow[w] = bump(t, 0.0, imp, 1.0) * 0.8;
+                    aura = Some(w);
+                }
+                if m.kind == Kind::Rebase {
+                    // (out of the past: afterimages trailing the dash)
+                    let dash = bump(t, 0.0, imp * 0.7, 1.0);
+                    if dash > 0.05 {
+                        ghosts = Some((w, -face * GAP, x[w], dash));
+                    }
+                }
                 if ranged {
                     let p = (t - imp * 0.4) / (imp * 0.6);
                     if p > 0.0 && p < 1.0 {
+                        let k = match m.kind {
+                            Kind::ForcePush => 2,
+                            Kind::Revert => 1,
+                            _ => 0,
+                        };
                         proj = Some((x[w] + face * 0.75 + (x[o] - x[w] - face * 1.1) * p, 1.42 + pose[w][Y] * 0.5, w, p));
+                        proj_kind = k;
                     }
                 }
                 if t >= imp {
                     let after = (t - imp) / (1.0 - imp);
-                    let kb = if m.block { 0.25 } else { 0.5 + m.dmg as f32 / 30.0 };
+                    let kb = if m.block { 0.25 } else { (0.5 + m.dmg as f32 / 30.0) * if m.kind == Kind::ForcePush { 2.2 } else { 1.0 } };
                     x[o] += face * kb * ease((after * 2.5).min(1.0)) * if m.ko { 1.0 } else { 1.0 - ease((after * 1.4 - 0.4).max(0.0)) };
                     pose[o] = if m.block {
                         mix(&STANCE, &pose_of("block"), bump(t, imp - 0.1, imp + 0.05, 1.0))
@@ -1760,6 +1893,26 @@ impl Game {
                     x[o] += face * 0.6 * ease(k);
                     pose[w] = mix(&STANCE, &pose_of("win"), ease(((s - d) / 0.6).min(1.0)));
                     cheer = 1.0;
+                }
+            } else if matches!(m.kind, Kind::Undo | Kind::Hotfix) {
+                // healing: a green glow, sparkles rising, the number
+                let t = s / m.kind.dur() as f32;
+                pose[m.w] = mix(&STANCE, &pose_of("charge"), bump(t, 0.0, 0.3, 1.0));
+                heal_fx = Some((m.w, t));
+                if m.heal > 0 && t < 0.9 {
+                    dmg = [x[m.w], 0.0, t / 0.9, -(m.heal as f32)];
+                }
+            } else if m.kind == Kind::Fumble {
+                // a stumble: a slip backwards, arms out, and a little of their own health
+                let t = s / m.kind.dur() as f32;
+                let face = if m.w == 0 { 1.0 } else { -1.0 };
+                let slip = bump(t, 0.1, 0.4, 1.0);
+                pose[m.w] = mix(&STANCE, &pose_of("hit"), slip);
+                pose[m.w][HIPL] += slip * 0.9;
+                pose[m.w][KNL] -= slip * 0.2;
+                x[m.w] -= face * 0.35 * slip;
+                if t > 0.35 && t < 0.95 && m.heal < 0 {
+                    dmg = [x[m.w], 0.0, (t - 0.35) / 0.6, -(m.heal as f32)];
                 }
             } else if m.kind == Kind::Charge {
                 let t = s / Kind::Charge.dur() as f32;
@@ -1831,6 +1984,43 @@ impl Game {
                 sc_.glow(p, 0.5 * (1.0 - ph) + 0.1, c, 0.35 * strength * (1.0 - ph));
             }
             sc_.glow([x[k], 1.0 + pose[k][Y], 0.0], 2.4, c, 0.18 * strength);
+        }
+        if let Some((w, from, to, k)) = ghosts {
+            // (translucent copies of the fighter along the dash, fading behind)
+            for g in 1..5 {
+                let f = g as f32 / 5.0;
+                let gx = to + (from - to) * f * 0.6 * k;
+                for (y, size) in [(1.35, 0.6), (0.9, 0.7), (0.45, 0.55)] {
+                    sc_.glow([gx, y + pose[w][Y], 0.0], size, [0.4, 0.85, 1.0], 0.22 * (1.0 - f) * k);
+                }
+            }
+        }
+        if let Some((w, t)) = heal_fx {
+            for i in 0..12 {
+                let ph = (t * 1.4 + i as f32 * 0.083).fract();
+                let a = i as f32 * 2.4;
+                sc_.glow([x[w] + a.cos() * 0.35, 0.2 + ph * 2.0, a.sin() * 0.25], 0.12 * (1.0 - ph) + 0.04, [0.3, 1.0, 0.45], 0.8 * (1.0 - ph));
+            }
+            sc_.glow([x[w], 1.1, 0.0], 2.0, [0.3, 1.0, 0.45], 0.2 * bump(t, 0.0, 0.3, 1.0));
+        }
+        if let (Some((px, _py, w, p)), 2) = (proj, proj_kind) {
+            // a force push: a wall of force rolling across the ring
+            let c = LOOKS[w].accent;
+            for i in 0..10 {
+                let y = 0.15 + i as f32 * 0.22;
+                sc_.glow([px, y, 0.0], 0.9 + p * 0.6, c, 0.35);
+                sc_.glow([px, y, 0.0], 0.35, [1.0, 1.0, 1.0], 0.5);
+            }
+            proj = None;
+        }
+        if let (Some((px, py, _w, _p)), 1) = (proj, proj_kind) {
+            // a revert: a rewinding ring
+            for i in 0..12 {
+                let a = i as f32 / 12.0 * PI * 2.0 - time * 14.0;
+                sc_.glow([px + a.cos() * 0.0, py + a.sin() * 0.32, a.cos() * 0.32], 0.16, [0.75, 0.6, 1.0], 0.8);
+            }
+            sc_.glow([px, py, 0.0], 0.9, [0.75, 0.6, 1.0], 0.45);
+            proj = None;
         }
         if let Some((px, py, w, p)) = proj {
             let c = LOOKS[w].accent;
@@ -2578,6 +2768,76 @@ mod tests {
         assert!(is_agent("Agent Smith") && look_for("agent-smith", 1).agent && !look_for("Agent Smith", 0).robot);
         assert!(!is_agent("Cursor Agent") && !is_agent("Reagent") && !look_for("Ann", 0).agent);
         assert!(!look_for("Ann", 1).robot);
+    }
+
+    /// A fight over `commits`: (author, subject, rebased, files changed (path, action)).
+    fn fight_of(commits: &[(&str, &str, bool, &[(&str, u8)])]) -> Fight {
+        let mut h = History::default();
+        for (i, &(a, msg, rebased, ch)) in commits.iter().enumerate() {
+            h.add_full(i as f64 * 86400.0 * 10.0, a, msg, rebased, ch);
+        }
+        let mut f = Fight::new(h.author_index("ann").unwrap(), h.author_index("bob").unwrap());
+        f.catch_up(&h);
+        f
+    }
+
+    #[test]
+    fn git_moves() {
+        let files: Vec<String> = (0..25).map(|i| format!("f{i}.rs")).collect();
+        let adds: Vec<(&str, u8)> = files.iter().map(|p| (p.as_str(), 0)).collect();
+        let edits: Vec<(&str, u8)> = files.iter().map(|p| (p.as_str(), 1)).collect();
+        // a force push: 25 of the other's files at once
+        let f = fight_of(&[("ann", "start", false, &adds), ("bob", "rewrite everything", false, &edits)]);
+        assert_eq!(f.moves[2].kind, Kind::ForcePush);
+        assert!(f.moves[2].dmg >= 25 && !f.moves[2].block);
+        // a revert of the other's commit hits; of your own, it heals
+        let f = fight_of(&[
+            ("ann", "add a", false, &[("a.rs", 0)]),
+            ("bob", "edit a", false, &[("a.rs", 1)]),
+            ("ann", "Revert \"edit a\"", false, &[("a.rs", 1)]),
+            ("bob", "Revert \"Revert \"edit a\"\"", false, &[("b.rs", 0)]),
+        ]);
+        assert_eq!(f.moves[3].kind, Kind::Revert);
+        assert!(f.moves[3].dmg >= 10);
+        // (bob's revert of ann's revert is an attack too)
+        assert_eq!(f.moves[4].kind, Kind::Revert);
+        let f = fight_of(&[
+            ("bob", "x", false, &[("x.rs", 0)]),
+            ("ann", "y", false, &[("x.rs", 1)]),
+            ("bob", "oops", false, &[("z.rs", 0)]),
+            ("bob", "add c", false, &[("c.rs", 0)]),
+            ("bob", "Revert \"add c\"", false, &[("c.rs", 2)]),
+        ]);
+        assert_eq!(f.moves[3].kind, Kind::Fumble);
+        assert_eq!(f.moves[3].heal, -2);
+        assert_eq!(f.moves[5].kind, Kind::Undo);
+        assert!(f.moves[5].heal > 0 && f.moves[5].st.hp[1] <= HP);
+        // a rebased commit dashes in out of the past; a hotfix heals
+        let f = fight_of(&[
+            ("ann", "a", false, &[("a.rs", 0)]),
+            ("bob", "b", true, &[("b.rs", 0)]),
+            ("ann", "a2", false, &[("b.rs", 1)]),
+            ("bob", "Hotfix: crash on start", false, &[("c.rs", 0)]),
+        ]);
+        assert_eq!(f.moves[2].kind, Kind::Rebase);
+        assert!(f.moves[2].dmg >= 6);
+        assert_eq!(f.moves[4].kind, Kind::Hotfix);
+        assert!(f.moves[4].heal > 0);
+    }
+
+    #[test]
+    fn combos_chain_until_a_reply() {
+        let mut h = History::default();
+        h.add(0.0, "bob", &[("a", 0), ("b", 0), ("c", 0)]);
+        for (i, p) in ["a", "b", "c"].into_iter().enumerate() {
+            h.add(10.0 * 86400.0 + i as f64 * 60.0, "ann", &[(p, 1)]);
+        }
+        h.add(20.0 * 86400.0, "bob", &[("z", 0)]);
+        let mut f = Fight::new(0, 1);
+        f.catch_up(&h);
+        let combos: Vec<u32> = f.moves.iter().filter(|m| m.kind.attack()).map(|m| m.combo).collect();
+        assert_eq!(combos, [1, 2, 3]);
+        assert!(f.moves[4].dmg > f.moves[2].dmg);
     }
 
     #[test]

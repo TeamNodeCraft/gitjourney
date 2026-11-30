@@ -523,8 +523,14 @@ async function rootCommit(item) {
 /** A patch's commits into the plan: those listed already get their files, the rest join it. */
 function addPatched(commits) {
   const fresh = [];
+  // (a commit a day older than the one before it, in the order the patch gave them (parents
+  // first), was placed there later: rebased or cherry-picked; gitFighter makes it a move. A local
+  // repository's commits know it exactly, from their parents.)
+  let lastTs = -Infinity;
   for (const c of commits) {
-    const d = { ts: Number.isNaN(c.ts) ? null : c.ts, author: c.author, paths: c.paths.join('\n'), actions: c.actions };
+    const rebased = c.rebased ?? (lastTs - c.ts > 86400);
+    if (!Number.isNaN(c.ts)) lastTs = c.ts;
+    const d = { ts: Number.isNaN(c.ts) ? null : c.ts, author: c.author, paths: c.paths.join('\n'), actions: c.actions, rebased };
     const at = planIndex.get(c.sha);
     if (at !== undefined) {
       if (got[at] === undefined || got[at] === PENDING) got[at] = d;
@@ -880,7 +886,7 @@ function flush() {
   while (fed < plan.length && got[fed] !== undefined && got[fed] !== PENDING) {
     const d = got[fed];
     if (d && d.paths) {
-      const c = { ts: d.ts ?? plan[fed].ts, k: plan[fed].k, sha: plan[fed].sha, msg: d.msg ?? plan[fed].msg ?? '', author: plan[fed].author ?? d.author, paths: d.paths, actions: d.actions };
+      const c = { ts: d.ts ?? plan[fed].ts, k: plan[fed].k, sha: plan[fed].sha, msg: d.msg ?? plan[fed].msg ?? '', author: plan[fed].author ?? d.author, paths: d.paths, actions: d.actions, rebased: !!d.rebased };
       if (started && c.ts <= player.time()) behind = true;
       player.add_commit(c.ts, c.author, c.paths, Uint8Array.from(c.actions));
       fedLog.push(c);
@@ -2542,7 +2548,7 @@ export function fightHistory(from = 0) {
   const out = [];
   for (let i = from; i < fedLog.length; i++) {
     const c = fedLog[i];
-    out.push({ sha: c.sha, ts: c.ts, author: c.author, msg: c.msg ?? '', paths: c.paths ?? '', actions: c.actions ?? [] });
+    out.push({ sha: c.sha, ts: c.ts, author: c.author, msg: c.msg ?? '', paths: c.paths ?? '', actions: c.actions ?? [], rebased: !!c.rebased });
   }
   const done = mapped && feedAt < 0 && fed >= plan.length && plan.length > 0;
   return { gen, repo, commits: out, upTo: fedLog.length, done, total: Math.max(listing.total, plan.length) };

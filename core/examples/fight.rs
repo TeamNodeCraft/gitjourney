@@ -1,5 +1,5 @@
 //! Replays a history through gitFighter's rules and prints each fight's outcome:
-//! `git log --reverse --no-merges --no-renames --name-status --format='@@%H%x09%at%x09%an%x09%s'`
+//! `git log --reverse --topo-order --no-merges --no-renames --name-status --format='@@%H%x09%at%x09%an%x09%s'`
 //! piped into `cargo run --example fight -- [p1 p2]` (by default #1 vs #2, then #2 vs #3).
 
 use gitjourney_core::fighter::{Fight, History, Kind};
@@ -9,20 +9,23 @@ fn main() {
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text).unwrap();
     let mut h = History::default();
-    let mut cur: Option<(f64, String, Vec<(String, u8)>)> = None;
-    let flush = |c: Option<(f64, String, Vec<(String, u8)>)>, h: &mut History| {
-        if let Some((ts, a, ch)) = c {
+    let mut cur: Option<(f64, String, String, Vec<(String, u8)>)> = None;
+    let mut last = f64::NEG_INFINITY;
+    let mut flush = |c: Option<(f64, String, String, Vec<(String, u8)>)>, h: &mut History| {
+        if let Some((ts, a, msg, ch)) = c {
             let ch: Vec<(&str, u8)> = ch.iter().map(|(p, x)| (p.as_str(), *x)).collect();
-            h.add(ts, &a, &ch);
+            // (as the page decides it from a patch: a day older than the commit before it)
+            h.add_full(ts, &a, &msg, last - ts > 86400.0, &ch);
+            last = ts;
         }
     };
     for l in text.lines() {
         if let Some(r) = l.strip_prefix("@@") {
             flush(cur.take(), &mut h);
             let f: Vec<&str> = r.split('\t').collect();
-            cur = Some((f[1].parse().unwrap(), f[2].to_string(), Vec::new()));
+            cur = Some((f[1].parse().unwrap(), f[2].to_string(), f.get(3).unwrap_or(&"").to_string(), Vec::new()));
         } else if let (Some(c), Some((st, p))) = (cur.as_mut(), l.split_once('\t')) {
-            c.2.push((p.to_string(), match st.as_bytes()[0] { b'A' => 0, b'D' => 2, _ => 1 }));
+            c.3.push((p.to_string(), match st.as_bytes()[0] { b'A' => 0, b'D' => 2, _ => 1 }));
         }
     }
     flush(cur.take(), &mut h);

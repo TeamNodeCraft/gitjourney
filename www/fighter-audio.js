@@ -13,9 +13,9 @@
 //
 // Nothing plays until the visitor clicks (browsers need a gesture), and both can be switched off.
 
-const KIND = ['round', 'charge', 'punch', 'kick', 'sweep', 'special', 'super', 'final'];
-const DUR = { punch: 0.9, kick: 0.95, sweep: 0.95, special: 1.2, super: 1.5 };
-const IMPACT = { punch: 0.45, kick: 0.48, sweep: 0.5, special: 0.62, super: 0.62 };
+const KIND = ['round', 'charge', 'punch', 'kick', 'sweep', 'special', 'super', 'final', 'rebase', 'forcepush', 'revert', 'undo', 'hotfix', 'fumble'];
+const DUR = { punch: 0.9, kick: 0.95, sweep: 0.95, special: 1.2, super: 1.5, rebase: 1.25, forcepush: 1.8, revert: 1.15 };
+const IMPACT = { punch: 0.45, kick: 0.48, sweep: 0.5, special: 0.62, super: 0.62, rebase: 0.55, forcepush: 0.5, revert: 0.6 };
 const KO_EXTRA = 1.8;
 
 let ctx = null, master = null, sfxBus = null, ambBus = null, musicBus = null, noise = null;
@@ -189,6 +189,28 @@ const sfx = {
     // ("FIGHT!": a brass-like chord)
     for (const f of [220, 277, 330, 440]) tone(f, 'sawtooth', t, 0.5, 0.07, sfxBus, { attack: 0.02, detune: Math.random() * 10 - 5 });
   },
+  rewind(t) {
+    // (a tape spun backwards: a wobbling glide down)
+    const o = tone(1400, 'sawtooth', t, 0.5, 0.05, sfxBus, { to: 180, attack: 0.02 });
+    const l = ctx.createOscillator(); l.frequency.value = 22; const lg = gain(120); l.connect(lg); lg.connect(o.frequency); l.start(t); l.stop(t + 0.55);
+  },
+  timewarp(t) {
+    // (a rebase: a whoosh that runs backwards, swelling into the hit)
+    hiss(t, 0.35, 0.3, sfxBus, { freq: 3000, to: 400, q: 3, attack: 0.3 });
+    tone(220, 'sine', t, 0.4, 0.15, sfxBus, { to: 880, attack: 0.3 });
+  },
+  shockwave(t) {
+    tone(55, 'sawtooth', t, 1.2, 0.25, sfxBus, { to: 30, attack: 0.05 });
+    hiss(t, 1.0, 0.9, sfxBus, { type: 'lowpass', freq: 1500, to: 60 });
+  },
+  heal(t) {
+    for (const [i, f] of [523, 659, 784, 1047].entries()) tone(f, 'sine', t + i * 0.07, 0.5, 0.06, sfxBus, { attack: 0.01 });
+  },
+  slip(t) {
+    tone(1200, 'sine', t, 0.35, 0.06, sfxBus, { to: 300 });
+    tone(110, 'sine', t + 0.35, 0.15, 0.4, sfxBus, { to: 60 });
+    hiss(t + 0.35, 0.08, 0.3, sfxBus, { type: 'lowpass', freq: 900 });
+  },
   fanfare(t) {
     const notes = [[523, 0, 0.16], [659, 0.16, 0.16], [784, 0.32, 0.16], [1047, 0.48, 0.7]];
     for (const [f, d, len] of notes) {
@@ -249,6 +271,20 @@ export function audioFrame(h, names, robot, speed, playing) {
     } else if (kind === 'special' || kind === 'super') {
       sfx.charge(t, true);
       if (kind === 'super' && !fast) say('Super');
+    } else if (kind === 'forcepush') {
+      sfx.charge(t, true);
+      if (!fast) say('Force push!');
+    } else if (kind === 'rebase') {
+      sfx.timewarp(t);
+      if (!fast) say('Rebase!');
+    } else if (kind === 'revert') {
+      sfx.rewind(t);
+      if (!fast) say('Revert!');
+    } else if (kind === 'undo' || kind === 'hotfix') {
+      sfx.heal(t);
+      if (!fast) say(kind === 'undo' ? 'Undo' : 'Hotfix');
+    } else if (kind === 'fumble') {
+      if (!fast) { sfx.slip(t + 0.1 / speed); say('Oops'); }
     } else if (kind in DUR && !fast) {
       sfx.whoosh(t + DUR[kind] * IMPACT[kind] * 0.4 / speed, kind === 'kick' ? 1.3 : 1);
     }
@@ -270,7 +306,11 @@ export function audioFrame(h, names, robot, speed, playing) {
     else if (kind === 'punch') sfx.punch(t, dmg);
     else if (kind === 'kick') sfx.kick(t, dmg);
     else if (kind === 'sweep') sfx.sweep(t, dmg);
+    else if (kind === 'rebase') sfx.punch(t, dmg + 4);
+    else if (kind === 'forcepush') { sfx.shockwave(t); sfx.blast(t, dmg); }
     else sfx.blast(t, dmg);
+    const combo = h[30] ?? 1;
+    if (combo >= 3 && !fast) say(`${combo} hit combo`);
     if (!block && robot(foe)) sfx.clang(t);
     if (!block && dmg >= 10) cheer(t, Math.min(1.2, dmg / 20));
   }

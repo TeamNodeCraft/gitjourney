@@ -561,11 +561,11 @@ impl Arena {
         self.game.room = room;
         self.game.speed = speed;
     }
-    /// A commit, oldest first: `paths` separated by '\n', `actions` one per path (0 added, 1
-    /// modified, 2 removed).
-    pub fn add_commit(&mut self, ts: f64, author: &str, paths: &str, actions: &[u8]) {
+    /// A commit, oldest first: its subject, whether it was rebased (older than the commit before it),
+    /// `paths` separated by '\n', `actions` one per path (0 added, 1 modified, 2 removed).
+    pub fn add_commit(&mut self, ts: f64, author: &str, msg: &str, rebased: bool, paths: &str, actions: &[u8]) {
         let changes: Vec<(&str, u8)> = paths.split('\n').zip(actions.iter().copied().chain(std::iter::repeat(1))).collect();
-        self.game.add_commit(ts, author, &changes);
+        self.game.add_commit_full(ts, author, msg, rebased, &changes);
     }
     pub fn commit_count(&self) -> u32 {
         self.game.hist.len() as u32
@@ -623,7 +623,8 @@ impl Arena {
     }
 
     /// The moment, for the page's HUD: [move index, moves, seconds into it, its length, kind (0
-    /// round, 1 charge, 2 punch, 3 kick, 4 sweep, 5 special, 6 super, 7 final), who moves, files
+    /// round, 1 charge, 2 punch, 3 kick, 4 sweep, 5 special, 6 super, 7 final, 8 rebase, 9 force
+    /// push, 10 revert, 11 undo, 12 hotfix, 13 fumble), who moves, files
     /// overwritten, damage, blocked, K.O., perfect, the round, winner (-1 a draw), by rounds,
     /// commit index (-1 none), ts, over, waiting, then the state as shown: hp ×2, score ×2,
     /// meter ×2, rounds ×2, round, commits ×2].
@@ -641,6 +642,8 @@ impl Arena {
         o.extend([b(h.over), b(h.waiting)]);
         let s = h.st;
         o.extend([s.hp[0] as f64, s.hp[1] as f64, s.score[0] as f64, s.score[1] as f64, s.meter[0] as f64, s.meter[1] as f64, s.rounds[0] as f64, s.rounds[1] as f64, s.round as f64, s.commits[0] as f64, s.commits[1] as f64]);
+        // (then the move's heal (negative: a fumble's cost) and its place in a combo)
+        o.extend([h.mv.map_or(0.0, |m| m.heal as f64), h.mv.map_or(1.0, |m| m.combo as f64)]);
         o
     }
     /// Move `i`'s overwritten files (the first few), '\n'-separated.
@@ -768,4 +771,4 @@ pub fn is_agent(name: &str) -> bool {
 }
 
 /// (Kind is in the HUD as its number; this keeps the numbering checked at compile time.)
-const _: () = assert!(Kind::Final as u8 == 7);
+const _: () = assert!(Kind::Final as u8 == 7 && Kind::Fumble as u8 == 13);
