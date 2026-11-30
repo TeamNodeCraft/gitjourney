@@ -605,19 +605,89 @@ fn bump(t: f32, a: f32, b: f32, c: f32) -> f32 {
     }
 }
 
-/// a fighter's colours (linear)
-struct Look {
+/// a fighter's colours (linear) and build
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
     gi: V3,
     trim: V3,
     accent: V3,
     skin: V3,
     hair: V3,
+    belt: V3,
+    /// 0 spiky, 1 short, 2 ponytail, 3 bald, 4 mohawk
+    pub hair_style: u8,
+    /// an AI or a bot: drawn as a robot
+    pub robot: bool,
 }
 
+/// the slots' own colours, for the headbands, gloves and effects: Player 1 blue, Player 2 orange
+const ACCENTS: [V3; 2] = [[0.2, 0.55, 1.0], [1.0, 0.42, 0.08]];
 const LOOKS: [Look; 2] = [
-    Look { gi: [0.05, 0.12, 0.42], trim: [0.75, 0.72, 0.62], accent: [0.2, 0.55, 1.0], skin: [0.55, 0.33, 0.22], hair: [0.015, 0.012, 0.012] },
-    Look { gi: [0.48, 0.04, 0.03], trim: [0.85, 0.6, 0.18], accent: [1.0, 0.42, 0.08], skin: [0.68, 0.45, 0.31], hair: [0.32, 0.17, 0.05] },
+    Look { gi: [0.05, 0.12, 0.42], trim: [0.75, 0.72, 0.62], accent: ACCENTS[0], skin: [0.55, 0.33, 0.22], hair: [0.015, 0.012, 0.012], belt: [0.02, 0.02, 0.025], hair_style: 0, robot: false },
+    Look { gi: [0.48, 0.04, 0.03], trim: [0.85, 0.6, 0.18], accent: ACCENTS[1], skin: [0.68, 0.45, 0.31], hair: [0.32, 0.17, 0.05], belt: [0.02, 0.02, 0.025], hair_style: 0, robot: false },
 ];
+
+/// An AI or an automated account, by its git name: Claude, ChatGPT, Copilot, Codex, Gemini, Devin,
+/// dependabot, renovate, github-actions, anything "[bot]" or "…bot", a lone "AI" word…
+pub fn is_bot(name: &str) -> bool {
+    let n = name.to_lowercase();
+    const ANYWHERE: [&str; 20] = [
+        "[bot]", "claude", "chatgpt", "openai", "copilot", "codex", "gemini", "anthropic", "devin", "github-actions", "renovate", "greenkeeper",
+        "snyk", "deepseek", "mistral", "llama", "cursor agent", "sweep ai", "coderabbit", "aider",
+    ];
+    if ANYWHERE.iter().any(|w| n.contains(w)) {
+        return true;
+    }
+    let words: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.iter().any(|w| {
+        matches!(*w, "ai" | "gpt" | "llm" | "bot" | "bots" | "robot" | "agent" | "automation" | "autobot" | "ci")
+            || (w.len() > 3 && w.ends_with("bot"))
+            || (w.starts_with("gpt") && w[3..].chars().all(|c| c.is_ascii_digit() || c == 'o'))
+    })
+}
+
+fn name_hash(name: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in name.trim().to_lowercase().bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    h
+}
+
+/// A contributor's fighter: the same look every time for the same name (their gi, skin, hair and
+/// its style), with the slot's colour on the headband and gloves; a robot for an AI or a bot.
+pub fn look_for(name: &str, slot: usize) -> Look {
+    let h = name_hash(name);
+    let pick = |i: u32| hash(h ^ i.wrapping_mul(0x27D4_EB2F));
+    let lin = |c: V3| [c[0] * c[0], c[1] * c[1], c[2] * c[2]];
+    let robot = is_bot(name);
+    let gi = if robot {
+        // the robot's plating: chrome, gunmetal, white, or a colour
+        let r = pick(1);
+        if r < 0.3 { [0.55, 0.57, 0.6] } else if r < 0.55 { [0.16, 0.17, 0.2] } else if r < 0.75 { [0.72, 0.72, 0.75] } else { lin(hsv(pick(2), 0.55, 0.8)) }
+    } else {
+        let r = pick(1);
+        if r < 0.18 { [0.72, 0.7, 0.66] } else if r < 0.3 { [0.03, 0.03, 0.035] } else { lin(hsv(pick(2), 0.75, 0.7)) }
+    };
+    const SKIN: [V3; 6] = [[0.78, 0.56, 0.42], [0.68, 0.45, 0.31], [0.55, 0.33, 0.22], [0.4, 0.22, 0.13], [0.26, 0.14, 0.08], [0.72, 0.5, 0.36]];
+    const HAIR: [V3; 8] = [[0.015, 0.012, 0.012], [0.06, 0.03, 0.015], [0.18, 0.09, 0.03], [0.55, 0.4, 0.15], [0.35, 0.08, 0.02], [0.4, 0.4, 0.42], [0.05, 0.15, 0.6], [0.6, 0.1, 0.4]];
+    const TRIM: [V3; 3] = [[0.75, 0.72, 0.62], [0.85, 0.6, 0.18], [0.03, 0.03, 0.035]];
+    let hair_i = (pick(4) * 8.0) as usize % 8;
+    // (the unusual colours, blue and pink, less often)
+    let hair_i = if hair_i >= 6 && pick(9) < 0.6 { hair_i - 6 } else { hair_i };
+    Look {
+        gi,
+        trim: TRIM[(pick(5) * 3.0) as usize % 3],
+        accent: ACCENTS[slot.min(1)],
+        skin: SKIN[(pick(3) * 6.0) as usize % 6],
+        hair: HAIR[hair_i],
+        belt: if pick(6) < 0.75 { [0.02, 0.02, 0.025] } else { [0.3, 0.17, 0.06] },
+        hair_style: (pick(7) * 5.0) as u8 % 5,
+        robot,
+    }
+}
+
 /// the players' colours for the HUD and effects (linear)
 pub const COLORS: [V3; 2] = [[0.25, 0.6, 1.0], [1.0, 0.3, 0.2]];
 
@@ -637,8 +707,10 @@ struct Opts {
     mirror: bool,
 }
 
-fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts) {
-    let look = &LOOKS[k];
+fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &Look) {
+    if look.robot {
+        return draw_robot(s, k, x, pose, o, look);
+    }
     let face = if k == 0 { 1.0 } else { -1.0 };
     let dim = if o.mirror { 0.55 } else { 1.0 };
     let (gi, trim, accent, skin, hair) = (shade(look.gi, dim), shade(look.trim, dim), shade(look.accent, dim), shade(look.skin, dim), shade(look.hair, dim));
@@ -669,10 +741,11 @@ fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts) {
     let torso = ry(&rz(&hip, -pose[LEAN]), pose[TWIST]);
     s.lit(SPHERE, sc(&tr(&hip, 0.0, 0.02, 0.0), 0.32, 0.26, 0.44), gi, g, 0.1);
     s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.17, 0.0), 0.29, 0.32, 0.38), gi, g, 0.1);
-    s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.08, 0.0), 0.32, 0.09, 0.42), [0.02, 0.02, 0.025], g, 0.6);
+    let belt = shade(look.belt, dim);
+    s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.08, 0.0), 0.32, 0.09, 0.42), belt, g, 0.6);
     let sway = (o.time * 5.0 + k as f32).sin() * 0.15;
     for z in [-0.05, 0.05] {
-        s.lit(CUBE, sc(&tr(&rz(&tr(&torso, 0.16, 0.06, z), 0.15 + sway), 0.0, -0.11, 0.0), 0.03, 0.22, 0.05), [0.02, 0.02, 0.025], g, 0.5);
+        s.lit(CUBE, sc(&tr(&rz(&tr(&torso, 0.16, 0.06, z), 0.15 + sway), 0.0, -0.11, 0.0), 0.03, 0.22, 0.05), belt, g, 0.5);
     }
     s.lit(SPHERE, sc(&tr(&torso, 0.0, 0.44, 0.0), 0.31, 0.4, 0.52), gi, g, 0.1);
     s.lit(SPHERE, sc(&tr(&torso, 0.08, 0.48, 0.0), 0.2, 0.26, 0.24), skin, g, 0.35); // (the chest)
@@ -684,11 +757,32 @@ fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts) {
     let head = tr(&torso, 0.03, 0.83, 0.0);
     s.lit(SPHERE, sc(&head, 0.22, 0.26, 0.2), skin, g, 0.3);
     s.lit(SPHERE, sc(&tr(&head, 0.04, -0.07, 0.0), 0.16, 0.11, 0.15), skin, g, 0.3);
-    s.lit(SPHERE, sc(&tr(&head, -0.025, 0.065, 0.0), 0.235, 0.19, 0.22), hair, g, 0.5);
-    for i in 0..5 {
-        let a = -0.9 + i as f32 * 0.45;
-        let m = rz(&tr(&head, -0.03 - 0.03 * (i as f32 - 2.0).abs(), 0.13, (i as f32 - 2.0) * 0.035), a * 0.6 + 0.4);
-        s.lit(CUBE, sc(&rx(&tr(&m, 0.0, 0.05, 0.0), (i as f32 - 2.0) * 0.25), 0.05, 0.12, 0.05), hair, g, 0.4);
+    match look.hair_style {
+        0 => {
+            // spiky
+            s.lit(SPHERE, sc(&tr(&head, -0.025, 0.065, 0.0), 0.235, 0.19, 0.22), hair, g, 0.5);
+            for i in 0..5 {
+                let a = -0.9 + i as f32 * 0.45;
+                let m = rz(&tr(&head, -0.03 - 0.03 * (i as f32 - 2.0).abs(), 0.13, (i as f32 - 2.0) * 0.035), a * 0.6 + 0.4);
+                s.lit(CUBE, sc(&rx(&tr(&m, 0.0, 0.05, 0.0), (i as f32 - 2.0) * 0.25), 0.05, 0.12, 0.05), hair, g, 0.4);
+            }
+        }
+        1 => s.lit(SPHERE, sc(&tr(&head, -0.02, 0.06, 0.0), 0.24, 0.18, 0.225), hair, g, 0.5),
+        2 => {
+            // a ponytail, swinging
+            s.lit(SPHERE, sc(&tr(&head, -0.02, 0.06, 0.0), 0.24, 0.19, 0.225), hair, g, 0.5);
+            let m = rz(&tr(&head, -0.12, 0.05, 0.0), 0.5 + (o.time * 6.0).sin() * 0.2);
+            s.lit(SPHERE, sc(&tr(&m, 0.0, -0.15, 0.0), 0.09, 0.32, 0.09), hair, g, 0.5);
+        }
+        3 => {}
+        _ => {
+            // a mohawk
+            s.lit(SPHERE, sc(&tr(&head, -0.02, 0.05, 0.0), 0.23, 0.16, 0.215), shade(hair, 0.5), g, 0.3);
+            for i in 0..5 {
+                let m = rz(&tr(&head, 0.07 - i as f32 * 0.05, 0.13, 0.0), 0.3 - i as f32 * 0.15);
+                s.lit(CUBE, sc(&tr(&m, 0.0, 0.05, 0.0), 0.05, 0.13, 0.035), hair, g, 0.4);
+            }
+        }
     }
     for z in [-0.045f32, 0.045] {
         s.lit(SPHERE, sc(&tr(&head, 0.095, 0.0, z), 0.03, 0.025, 0.03), [0.01, 0.01, 0.01], 0.0, 1.0);
@@ -715,6 +809,75 @@ fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts) {
     }
 }
 
+/// An AI or a bot's fighter: plated limbs on dark joints, a glowing core, a visor and an aerial.
+fn draw_robot(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &Look) {
+    let face = if k == 0 { 1.0 } else { -1.0 };
+    let dim = if o.mirror { 0.55 } else { 1.0 };
+    let (plate, accent) = (shade(look.gi, dim), shade(look.accent, dim));
+    let joint = shade([0.05, 0.05, 0.06], dim);
+    let g = o.glow + o.flash;
+    let pulse = 0.8 + 0.6 * (o.time * 3.0).sin().abs();
+    let bob = (o.time * 4.0).sin() * 0.02 * (1.0 - pose[FALL].abs().min(1.0));
+    let hip_y = 0.98 - pose[CROUCH] * 0.5 + pose[Y] + bob;
+    let mut root = if o.mirror { sc(&I4, 1.0, -1.0, 1.0) } else { I4 };
+    root = tr(&root, x, 0.0, 0.0);
+    root = sc(&root, face, 1.0, 1.0);
+    if pose[FALL] != 0.0 {
+        let f = pose[FALL].abs() / 1.5;
+        root = tr(&root, -0.45 * f, 0.1 * f, 0.0);
+        root = rz(&root, -pose[FALL]);
+    }
+    let hip = tr(&root, 0.0, hip_y, 0.0);
+    let seg = |s: &mut Scene, m: &M4, len: f32, w: f32, c: V3| s.lit(CYL, sc(&tr(m, 0.0, -len / 2.0, 0.0), w, len, w), c, g, 1.4);
+    // legs: plated thighs and shins on ball joints, boxy feet
+    for (z, h, kn) in [(-0.14, pose[HIPL], pose[KNL]), (0.14, pose[HIPR], pose[KNR])] {
+        let m = rz(&tr(&hip, 0.0, 0.0, z), h);
+        s.lit(SPHERE, sc(&m, 0.17, 0.17, 0.17), joint, g, 1.0);
+        seg(s, &m, 0.4, 0.17, plate);
+        let m2 = rz(&tr(&m, 0.0, -0.44, 0.0), kn);
+        s.lit(SPHERE, sc(&m2, 0.15, 0.15, 0.15), joint, g, 1.0);
+        s.lit(CUBE, sc(&tr(&m2, 0.07, 0.0, 0.0), 0.06, 0.12, 0.12), accent, g + 0.2, 0.8); // (the knee guard)
+        seg(s, &m2, 0.38, 0.2, plate);
+        s.lit(CUBE, sc(&tr(&m2, 0.07, -0.46, 0.0), 0.3, 0.09, 0.16), joint, g, 0.8);
+    }
+    // the body: a box chest with its core, ribbed waist
+    let torso = ry(&rz(&hip, -pose[LEAN]), pose[TWIST]);
+    s.lit(CUBE, sc(&tr(&hip, 0.0, 0.02, 0.0), 0.28, 0.16, 0.4), joint, g, 1.0);
+    for i in 0..3 {
+        s.lit(CYL, sc(&tr(&torso, 0.0, 0.1 + i as f32 * 0.07, 0.0), 0.26, 0.05, 0.32), if i % 2 == 0 { joint } else { plate }, g, 1.2);
+    }
+    s.lit(CUBE, sc(&tr(&torso, 0.0, 0.46, 0.0), 0.34, 0.4, 0.52), plate, g, 1.4);
+    s.lit(CUBE, sc(&tr(&torso, 0.0, 0.46, 0.0), 0.3, 0.3, 0.56), joint, g, 0.6);
+    s.lit(SPHERE, sc(&tr(&torso, 0.17, 0.48, 0.0), 0.06, 0.15, 0.15), accent, 1.6 * pulse + g, 0.0);
+    for z in [-0.17f32, 0.17] {
+        s.lit(CUBE, sc(&tr(&torso, 0.172, 0.34, z), 0.01, 0.1, 0.08), joint, g, 0.3); // (vents)
+    }
+    // the head: a box with a visor, ear discs, an aerial that blinks
+    s.lit(CYL, sc(&tr(&torso, 0.01, 0.7, 0.0), 0.1, 0.12, 0.1), joint, g, 1.0);
+    let head = tr(&torso, 0.03, 0.86, 0.0);
+    s.lit(CUBE, sc(&head, 0.24, 0.24, 0.24), plate, g, 1.5);
+    s.lit(CUBE, sc(&tr(&head, 0.122, 0.02, 0.0), 0.02, 0.06, 0.2), accent, 2.2 * pulse + g, 0.0);
+    s.lit(CUBE, sc(&tr(&head, 0.12, -0.07, 0.0), 0.01, 0.02, 0.12), joint, g, 0.5); // (the mouth grille)
+    for z in [-0.13f32, 0.13] {
+        s.lit(CYL, sc(&rx(&tr(&head, 0.0, 0.0, z), PI / 2.0), 0.13, 0.04, 0.13), joint, g, 1.0);
+    }
+    s.lit(CYL, sc(&tr(&head, -0.04, 0.2, 0.0), 0.015, 0.18, 0.015), joint, g, 1.0);
+    let blink = if (o.time * 2.0).fract() < 0.5 { 2.5 } else { 0.3 };
+    s.lit(SPHERE, sc(&tr(&head, -0.04, 0.3, 0.0), 0.05, 0.05, 0.05), accent, blink + g, 0.0);
+    // arms: shoulder pads, plated arms, heavy fists
+    for (z, sh, el) in [(-0.32, pose[SHL], pose[ELL]), (0.32, pose[SHR], pose[ELR])] {
+        s.lit(CUBE, sc(&tr(&torso, 0.0, 0.64, z), 0.26, 0.1, 0.18), plate, g, 1.4);
+        let m = rz(&tr(&torso, 0.0, 0.58, z), sh);
+        s.lit(SPHERE, sc(&m, 0.16, 0.16, 0.16), joint, g, 1.0);
+        seg(s, &m, 0.27, 0.13, plate);
+        let m2 = rz(&tr(&m, 0.0, -0.29, 0.0), el);
+        s.lit(SPHERE, sc(&m2, 0.12, 0.12, 0.12), joint, g, 1.0);
+        seg(s, &m2, 0.24, 0.16, plate);
+        s.lit(CUBE, sc(&tr(&m2, 0.01, -0.32, 0.0), 0.17, 0.16, 0.16), joint, g, 1.0);
+        s.lit(CUBE, sc(&tr(&m2, 0.06, -0.32, 0.0), 0.08, 0.17, 0.17), accent, g + 0.3, 0.8);
+    }
+}
+
 // ------------------------------------------------------------ playing a fight
 
 const GAP: f32 = 1.3;
@@ -732,6 +895,8 @@ pub struct Game {
     dist: f32,
     /// which room they fight in (see ROOMS)
     pub room: usize,
+    /// the two fighters' looks: the fight's, or the players picked before it starts
+    looks: [Look; 2],
     pub scene: Scene,
 }
 
@@ -757,7 +922,7 @@ pub struct Hud<'a> {
 
 impl Game {
     pub fn new() -> Game {
-        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 2.0, time: 0.0, yaw: 0.0, dist: 7.0, room: 0, scene: Scene::default() }
+        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 2.0, time: 0.0, yaw: 0.0, dist: 7.0, room: 0, looks: LOOKS, scene: Scene::default() }
     }
 
     pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
@@ -782,6 +947,7 @@ impl Game {
         if a == b {
             return false;
         }
+        self.looks = [look_for(self.hist.author(a), 0), look_for(self.hist.author(b), 1)];
         let mut f = Fight::new(a, b);
         f.catch_up(&self.hist);
         if self.done {
@@ -792,6 +958,13 @@ impl Game {
         self.clock = 0.0;
         self.playing = true;
         true
+    }
+
+    /// Shows two players (by name) in the arena before their fight starts.
+    pub fn preview(&mut self, a: &str, b: &str) {
+        if self.fight.is_none() {
+            self.looks = [look_for(a, 0), look_for(b, 1)];
+        }
     }
 
     pub fn stop(&mut self) {
@@ -999,8 +1172,8 @@ impl Game {
         sc_.env.ground[3] = time;
         for k in 0..2 {
             let o = Opts { glow: glow[k], flash: flash[k], time: time + k as f32 * 1.7, mirror: false };
-            draw_fighter(sc_, k, x[k], &pose[k], &o);
-            draw_fighter(sc_, k, x[k], &pose[k], &Opts { mirror: true, ..o });
+            draw_fighter(sc_, k, x[k], &pose[k], &o, &self.looks[k]);
+            draw_fighter(sc_, k, x[k], &pose[k], &Opts { mirror: true, ..o }, &self.looks[k]);
         }
         // soft shadows under the fighters
         for k in 0..2 {
@@ -1726,11 +1899,31 @@ mod tests {
     }
 
     #[test]
+    fn ais_and_bots_are_robots() {
+        for n in ["Claude", "claude[bot]", "dependabot[bot]", "github-actions[bot]", "ChatGPT", "GitHub Copilot", "Codex", "renovate-bot", "mergebot", "OpenAI Agent", "My AI", "gpt4o", "CI"] {
+            assert!(is_bot(n), "{n}");
+        }
+        for n in ["sharkdp", "David Peter", "Abbott", "Claudia", "Daisy", "Robert", "Aidan", "bherbruck", "Brett Lawson", "Kai"] {
+            assert!(!is_bot(n), "{n}");
+        }
+        assert!(look_for("Claude", 0).robot);
+        assert!(!look_for("Ann", 1).robot);
+    }
+
+    #[test]
+    fn a_contributor_always_looks_the_same() {
+        assert_eq!(look_for("sharkdp", 0), look_for("sharkdp", 0));
+        assert_eq!(look_for("sharkdp", 0).skin, look_for("sharkdp", 1).skin);
+        let looks: Vec<Look> = ["a", "b", "c", "d", "e", "f"].iter().map(|n| look_for(n, 0)).collect();
+        assert!(looks.windows(2).any(|w| w[0].gi != w[1].gi));
+    }
+
+    #[test]
     fn the_game_plays_and_builds_a_scene() {
         let mut g = Game::new();
         g.add_commit(0.0, "ann", &[("a.rs", 0)]);
-        g.add_commit(9e5, "bob", &[("a.rs", 1)]);
-        assert!(g.start("ann", "bob"));
+        g.add_commit(9e5, "claude[bot]", &[("a.rs", 1)]);
+        assert!(g.start("ann", "claude[bot]"));
         g.set_done(true);
         for _ in 0..200 {
             g.advance(0.05);

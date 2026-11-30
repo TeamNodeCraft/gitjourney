@@ -505,6 +505,10 @@ impl Arena {
     pub fn stop(&mut self) {
         self.game.stop();
     }
+    /// Shows two players in the arena before their fight: each contributor's own fighter.
+    pub fn preview(&mut self, p1: &str, p2: &str) {
+        self.game.preview(p1, p2);
+    }
     pub fn set_playing(&mut self, on: bool) {
         if on && self.game.at_final_end() {
             self.game.seek(0);
@@ -666,6 +670,12 @@ impl Arena {
         frame.present();
         Ok(())
     }
+}
+
+/// Whether a contributor (by git name) is an AI or a bot: it fights as a robot.
+#[wasm_bindgen]
+pub fn is_bot(name: &str) -> bool {
+    gitjourney_core::fighter::is_bot(name)
 }
 
 /// (Kind is in the HUD as its number; this keeps the numbering checked at compile time.)

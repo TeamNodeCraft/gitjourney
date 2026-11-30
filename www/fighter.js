@@ -21,7 +21,7 @@ const ROOM_NAMES = [
 const KIND = ['round', 'charge', 'punch', 'kick', 'sweep', 'special', 'super', 'final'];
 const KO_EXTRA = 1.8;
 
-let arena = null, creating = null, raf = 0, lastT = 0, visible = true;
+let viz = null, arena = null, creating = null, raf = 0, lastT = 0, visible = true;
 let hist = { gen: -1, upTo: 0, done: false, total: 0 };
 let msgs = []; // each commit's message, by its index in the history
 let fighting = false, names = ['Player 1', 'Player 2'];
@@ -32,7 +32,7 @@ async function ensureArena() {
   if (arena) return arena;
   if (!creating) {
     creating = (async () => {
-      const viz = await loadViz();
+      viz = await loadViz();
       sizeCanvas();
       const a = await viz.create_arena(el('gf-canvas'));
       a.set_room(room());
@@ -96,11 +96,11 @@ function refreshRoster() {
       sel.textContent = '';
       for (const [name] of list) sel.append(new Option(name, name));
     }
-    list.forEach(([name, n], i) => { const op = sel.options[i]; if (op) op.textContent = `#${i + 1} ${name} · ${fmt.format(n)}`; });
+    list.forEach(([name, n], i) => { const op = sel.options[i]; if (op) op.textContent = `#${i + 1} ${label(name)} · ${fmt.format(n)}`; });
     if (keep && list.some(([n]) => n === keep)) sel.value = keep;
     else if (list[k]) sel.value = list[k][0];
   }
-  el('gf-fight').disabled = list.length < 2 || el('gf-p1').value === el('gf-p2').value;
+  syncPicks();
   el('gf-status').textContent = hist.done ? `${fmt.format(hist.upTo)} commits.`
     : hist.upTo ? `History loading: ${fmt.format(hist.upTo)} of about ${fmt.format(hist.total || hist.upTo)} commits (the fight replays as it comes in).`
       : 'Loading the history…';
@@ -119,11 +119,22 @@ function begin(a, b) {
   names = [a, b];
   fighting = true;
   shownCaption = -2;
-  el('gf-name1').textContent = a;
-  el('gf-name2').textContent = b;
+  el('gf-name1').textContent = label(a);
+  el('gf-name2').textContent = label(b);
   el('gf-pick').hidden = true;
   el('gf-controls').hidden = false;
   syncPlay();
+}
+
+/** The picked players: the Fight button, and their fighters shown in the arena (and named on the
+ *  HUD) before the fight. */
+function syncPicks() {
+  const a = el('gf-p1').value, b = el('gf-p2').value;
+  el('gf-fight').disabled = !a || !b || a === b;
+  if (fighting || !arena || !a || !b) return;
+  arena.preview(a, b);
+  el('gf-name1').textContent = label(a);
+  el('gf-name2').textContent = label(b);
 }
 
 function backToPicker() {
@@ -135,8 +146,6 @@ function backToPicker() {
   el('gf-announce').textContent = '';
   el('gf-caption').textContent = '';
   el('gf-wait').hidden = true;
-  el('gf-name1').textContent = 'Player 1';
-  el('gf-name2').textContent = 'Player 2';
   if (arena) refreshRoster();
 }
 
@@ -147,6 +156,8 @@ function syncPlay() {
 }
 
 const fmtDay = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+/** A name as shown: AIs and bots with a robot. */
+const label = (name) => (viz?.is_bot(name) ? `🤖 ${name}` : name);
 const short = (p) => (p.length > 38 ? '…' + p.slice(-37) : p);
 
 function showHud(h) {
@@ -262,9 +273,9 @@ export function initFighter() {
   el('gf-fight').addEventListener('click', startFight);
   el('gf-swap').addEventListener('click', () => {
     const a = el('gf-p1').value; el('gf-p1').value = el('gf-p2').value; el('gf-p2').value = a;
-    el('gf-fight').disabled = el('gf-p1').value === el('gf-p2').value;
+    syncPicks();
   });
-  for (const id of ['gf-p1', 'gf-p2']) el(id).addEventListener('change', () => { el('gf-fight').disabled = el('gf-p1').value === el('gf-p2').value; });
+  for (const id of ['gf-p1', 'gf-p2']) el(id).addEventListener('change', syncPicks);
   el('gf-play').addEventListener('click', () => { if (arena && fighting) { arena.set_playing(!arena.playing()); syncPlay(); } });
   el('gf-speed').addEventListener('change', (e) => arena?.set_speed(+e.target.value));
   el('gf-scrub').addEventListener('input', (e) => { arena?.seek(+e.target.value); shownCaption = -2; });
@@ -283,6 +294,8 @@ export function resetFighter() {
   if (!el('fight-panel')) return;
   backToPicker();
   roster = [];
+  el('gf-name1').textContent = 'Player 1';
+  el('gf-name2').textContent = 'Player 2';
   el('gf-intro').hidden = false;
   el('gf-main').hidden = true;
 }
