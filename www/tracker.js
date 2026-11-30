@@ -2,6 +2,7 @@
 // (gitjourney_web.wasm: timeline_build, see core/src/timeline.rs) and draws it on a canvas.
 
 import { initPlayback, resetPlayback, playbackTokenChanged, playLocal } from './playback.js';
+import { onHistory } from './history.js';
 import { initFighter, resetFighter } from './fighter.js';
 import { gitDirFromHandle, gitDirFromFiles, filesFromDrop, readHistory } from './localgit.js';
 import { exportReport, exportCsv, exportImage, exportArcade, shapeOf } from './board-export.js';
@@ -150,7 +151,7 @@ const answersDb = (() => {
     } catch { resolve(null); }
   }));
 })();
-async function cacheGet(key) {
+async function cacheEntry(key) {
   let c = answers.get(key);
   if (!c) {
     const d = await answersDb();
@@ -165,20 +166,26 @@ async function cacheGet(key) {
       if (c) answers.set(key, c);
     }
   }
-  return c && Date.now() - c.t < CACHE_MS ? c.d : undefined;
+  return c;
 }
-async function cacheSet(key, d) {
-  const c = { t: Date.now(), d };
+async function cacheSet(key, d, etag = null) {
+  const c = { t: Date.now(), etag, d };
   answers.set(key, c);
   const db = await answersDb();
   if (!db) return;
   try {
     const st = db.transaction('answers', 'readwrite').objectStore('answers');
     st.put(c, key);
-    // (and out with the stale ones, now and then)
+    // (keep stale entries with an ETag for up to 7 days so conditional 304 checks cost 0 quota!)
     if (Math.random() < 0.05) {
       const q = st.openCursor();
-      q.onsuccess = () => { const cur = q.result; if (!cur) return; if (Date.now() - cur.value.t >= CACHE_MS) cur.delete(); cur.continue(); };
+      q.onsuccess = () => {
+        const cur = q.result;
+        if (!cur) return;
+        const maxAge = cur.value.etag ? 7 * 86400 * 1000 : CACHE_MS;
+        if (Date.now() - cur.value.t >= maxAge) cur.delete();
+        cur.continue();
+      };
     }
   } catch {}
 }
@@ -189,24 +196,30 @@ async function cacheSet(key, d) {
 // `onText`: handed the text piece by piece as it arrives, instead of all of it at the end)
 async function gh(path, { stats = false, onWait, cache = true, accept = null, text = false, maxBytes = 0, onText = null } = {}) {
   const key = 'gh:' + path;
-  const hit = cache ? await cacheGet(key) : undefined;
-  if (hit !== undefined) return { data: hit, cached: true, requests: 0 };
+  const entry = cache ? await cacheEntry(key) : undefined;
+  if (entry && Date.now() - entry.t < CACHE_MS) return { data: entry.d, cached: true, requests: 0 };
   let requests = 0;
   for (let attempt = 0; ; attempt++) {
     const headers = apiHeaders();
     if (accept) headers.Accept = accept;
+    // Conditional request via ETag: GitHub's 304 Not Modified costs ZERO rate-limit quota!
+    if (cache && entry?.etag) headers['If-None-Match'] = entry.etag;
     const ctl = maxBytes || onText ? new AbortController() : null;
     const r = await fetch(API + path, { headers, signal: ctl?.signal });
-    requests++;
     const rem = r.headers.get('x-ratelimit-remaining');
     if (rem !== null) {
       rate = { rem: +rem, limit: +r.headers.get('x-ratelimit-limit'), reset: +r.headers.get('x-ratelimit-reset') };
       showTokenState();
     }
+    if (r.status === 304 && entry) {
+      cacheSet(key, entry.d, r.headers.get('etag') || entry.etag);
+      return { data: entry.d, cached: true, requests: 0 };
+    }
+    requests++;
     if (r.status === 202 && stats) {
-      if (attempt >= 6) throw new Error('GitHub is still computing this repo’s stats. Try again in a minute.');
+      if (attempt >= 4) throw new Error('GitHub is still computing this repo’s stats. Try again in a minute.');
       onWait?.(attempt);
-      await sleep(1500 + attempt * 1000);
+      await sleep([2500, 4500, 7000, 10000][attempt] ?? 10000);
       continue;
     }
     if (r.status === 204) return { data: [], cached: false, requests };
@@ -246,7 +259,7 @@ async function gh(path, { stats = false, onWait, cache = true, accept = null, te
       }
       if (dec) { onText(dec.decode()); data = ''; } else data = await new Blob(parts).text();
     } else data = text ? await r.text() : await r.json();
-    if (cache) cacheSet(key, data);
+    if (cache) cacheSet(key, data, r.headers.get('etag'));
     return { data, cached: false, requests, link: r.headers.get('link') };
   }
 }
@@ -451,9 +464,15 @@ function present(repo, info, contribs, releasesData, timing, local = null) {
   document.body.classList.add('loaded');
   renderBoard();
   draw();
-  // the detail panels load after the main view, each on its own
+  // the detail panels load lazily (languages at once; heavy stats panels only when scrolled into
+  // view, or filled for free from the downloaded history — saving 2–14 GitHub requests on page load!)
   model.extras = {};
-  for (const name of Object.keys(EXTRAS)) fetchExtra(model, name);
+  if (local) {
+    for (const name of Object.keys(EXTRAS)) fetchExtra(model, name);
+  } else {
+    if (!rate || rate.rem >= 15 || token) fetchExtra(model, 'languages');
+    scheduleLazyExtras(model);
+  }
   // line counts per commit: a saved count shows at once; otherwise the two ways to count
   restoreLines(model);
   renderLinesBox();
@@ -1025,6 +1044,75 @@ const EXTRAS = {
   },
 };
 
+let extrasObserver = null;
+/** Observes the calendar and punch-card panels so their GitHub /stats/* calls only fire if the
+ *  visitor actually scrolls to them (and if the history finishes first, they fill for 0 requests!). */
+function scheduleLazyExtras(m) {
+  extrasObserver?.disconnect();
+  const targets = [
+    ['daily', $('#cal')?.closest('section') ?? $('#cal')],
+    ['punch', $('#punch')?.closest('section') ?? $('#punch')],
+  ];
+  for (const [name] of targets) {
+    m.extras[name] = { state: 'idle' };
+    EXTRAS[name].render();
+  }
+  if (!window.IntersectionObserver) {
+    for (const [name] of targets) fetchExtra(m, name);
+    return;
+  }
+  extrasObserver = new IntersectionObserver((entries) => {
+    if (model !== m) { extrasObserver?.disconnect(); return; }
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      const name = e.target.dataset.extraPanel;
+      extrasObserver.unobserve(e.target);
+      if (name && m.extras[name]?.state === 'idle') fetchExtra(m, name);
+    }
+  }, { rootMargin: '120px' });
+  for (const [name, node] of targets) {
+    if (!node) continue;
+    node.dataset.extraPanel = name;
+    extrasObserver.observe(node);
+  }
+}
+
+/** Derives daily calendar and punch-card data locally from downloaded commits (0 GitHub requests!). */
+function fillExtrasFromHistory(cs) {
+  const m = model;
+  if (!m || m.local || !cs?.length) return;
+  const needDaily = m.extras.daily?.state === 'idle' || m.extras.daily?.state === 'error';
+  const needPunch = m.extras.punch?.state === 'idle' || m.extras.punch?.state === 'error';
+  if (!needDaily && !needPunch) return;
+  const start = sundayOf(Date.now() / 1000) - 51 * WEEK_S;
+  const daily = needDaily ? Array.from({ length: 52 }, (_, i) => ({ week: start + i * WEEK_S, days: [0, 0, 0, 0, 0, 0, 0], total: 0 })) : null;
+  const punchCells = needPunch ? new Uint32Array(168) : null;
+  for (const c of cs) {
+    if (!Number.isFinite(c.ts)) continue;
+    if (daily) {
+      const i = Math.floor((c.ts - start) / WEEK_S);
+      if (i >= 0 && i < 52) {
+        const d = Math.floor((c.ts - daily[i].week) / DAY_S);
+        if (d >= 0 && d < 7) { daily[i].days[d]++; daily[i].total++; }
+      }
+    }
+    if (punchCells) {
+      const day = ((Math.floor(c.ts / DAY_S) + 4) % 7 + 7) % 7;
+      punchCells[day * 24 + Math.floor((((c.ts % DAY_S) + DAY_S) % DAY_S) / 3600)]++;
+    }
+  }
+  if (daily) {
+    m.daily = EXTRAS.daily.process(daily);
+    m.extras.daily = { state: m.daily ? 'ok' : 'empty' };
+    EXTRAS.daily.render();
+  }
+  if (punchCells) {
+    m.punch = EXTRAS.punch.process(Array.from(punchCells, (n, k) => [Math.floor(k / 24), k % 24, n]));
+    m.extras.punch = { state: m.punch ? 'ok' : 'empty' };
+    EXTRAS.punch.render();
+  }
+}
+
 async function fetchExtra(m, name) {
   const spec = EXTRAS[name];
   m.extras[name] = { state: 'loading' };
@@ -1054,7 +1142,7 @@ function extraPlaceholder(el, name, empty) {
   const msg = document.createElement('div');
   msg.className = 'muted small';
   msg.style.padding = '8px 0';
-  msg.textContent = st === 'loading' ? 'Loading…' : st === 'error' ? model.extras[name].error : empty;
+  msg.textContent = st === 'loading' ? 'Loading…' : st === 'idle' ? 'Scroll here (or load history) to display.' : st === 'error' ? model.extras[name].error : empty;
   el.append(msg);
   if (st === 'error') {
     const b = document.createElement('button');
@@ -1989,6 +2077,14 @@ initPlayback({
   lineCounts: (sha) => model?.lines?.map.get(sha) ?? null,
 });
 initFighter();
+{
+  let histCommits = [];
+  onHistory((e) => {
+    if (e.reset) histCommits = e.commits.slice();
+    else if (e.commits.length) histCommits.push(...e.commits);
+    if (e.progress?.done && histCommits.length) fillExtrasFromHistory(histCommits);
+  });
+}
 $('#token-remember').addEventListener('change', (e) => { if (token) storeToken(token, e.target.checked); });
 showTokenState();
 $('#board-more').addEventListener('click', () => { board.showAll = !board.showAll; renderBoard(); });

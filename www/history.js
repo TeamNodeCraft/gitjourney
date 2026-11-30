@@ -68,10 +68,12 @@ export async function cachePut(key, value) {
 // ------------------------------------------------------------ GitHub's answers, plainly
 
 const PATCH = 'application/vnd.github.patch';
-const PATCH_MAX = 8e6; // (a patch carries the code, and binary files in full: past this, given up)
+const PATCH_MAX = 32e6; // (streamed with O(1) memory: 32 MB lets 600–1,000 commit patches finish in 1 request)
 
-/** GitHub requests a whole history should take: a map step and a patch per 300 commits, and a few. */
-export const estimate = (commits) => Math.ceil(commits / 300) * 2 + 3;
+/** Adaptive chunk size (pages of 100 commits) matching core/src/history.rs's `step_for`. */
+export const stepFor = (commits) => (commits > 4500 ? 10 : commits > 1800 ? 6 : 3);
+/** GitHub requests a whole history should take: a map step and a patch per adaptive chunk, and a few. */
+export const estimate = (commits) => Math.max(1, Math.ceil(commits / (stepFor(commits) * 100))) * 2 + 2;
 
 function lastPageOf(link) {
   const m = /[?&]page=(\d+)>;\s*rel="last"/.exec(link ?? '');
@@ -145,10 +147,15 @@ function shellFor(s) {
     if (nudge) return;
     nudge = setTimeout(() => { nudge = 0; if (s === cur) s.load?.feed(); }, 200);
   };
+  const listMemo = new Map();
   return {
     async list(sha, page) {
+      const k = `${sha || ''}:${page}`;
+      if (listMemo.has(k)) return listMemo.get(k);
       const r = await gh(`/repos/${repo}/commits?${sha ? `sha=${sha}&` : ''}per_page=100${page > 1 || sha ? `&page=${page}` : ''}`);
-      return { items: (Array.isArray(r.data) ? r.data : []).map(itemOf), last: lastPageOf(r.link) };
+      const res = { items: (Array.isArray(r.data) ? r.data : []).map(itemOf), last: lastPageOf(r.link) };
+      listMemo.set(k, res);
+      return res;
     },
     async compare(base, head) {
       const r = await gh(`/repos/${repo}/compare/${base}...${head}?per_page=1`);

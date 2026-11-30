@@ -147,34 +147,49 @@ pub trait Io: 'static {
 
 // ------------------------------------------------------------ the brakes
 
-/// listing pages (100 commits) between boundaries
+/// default listing pages (100 commits) between boundaries for small/medium repos
 pub const STEP: u32 = 3;
+/// Adaptive listing pages per chunk: larger repos use bigger chunks (up to 1,000 commits per
+/// patch request), cutting GitHub API requests by 3.3x on repos like makepad/relax (6,650 commits).
+pub fn step_for(commits: u32) -> u32 {
+    if commits > 4500 {
+        10
+    } else if commits > 1800 {
+        6
+    } else {
+        STEP
+    }
+}
 pub const MAX_DEPTH: u32 = 16;
 /// splits a chunk may make
 pub const MAX_SPLITS: u32 = 40;
-/// a refused stretch splits into about this many along its main line
-pub const PIECES: usize = 6;
-/// a patch carries the code, and binary files in full: past this size it's given up
-pub const PATCH_MAX: u32 = 8_000_000;
-/// patches one past the size may go on from its last whole commit (each the next 8 MB), before
-/// the stretch is split instead
+/// a refused stretch splits into about this many along its main line (ternary bisection uses half
+/// the requests of 6-way splits when isolating a single giant/refused commit)
+pub const PIECES: usize = 3;
+/// a patch carries the code, and binary files in full: streamed with O(1) memory, so 32 MB lets
+/// 600–1,000 commit chunks complete in one request without false 413 aborts
+pub const PATCH_MAX: u32 = 32_000_000;
+/// patches one past the size may go on from its last whole commit, before the stretch is split
 pub const GOES_ON_MAX: u32 = 24;
-/// a refused stretch of at most this many commits comes commit by commit
-pub const PER_COMMIT_MAX: u32 = 30;
+/// a refused stretch of at most this many commits comes commit by commit (half of the old 30,
+/// avoiding huge /commits/{sha} bursts while not wasting extra split layers on tiny stretches)
+pub const PER_COMMIT_MAX: u32 = 15;
 pub const PARTS_AT_ONCE: usize = 4;
-pub const CONCURRENT: usize = 4;
+pub const CONCURRENT: usize = 6;
 /// requests that fail outright in one load before it's taken to be the network and stops
 pub const UNANSWERED_MAX: u32 = 4;
 
-/// GitHub requests a whole history should take: a map step and a patch per 300 commits, and a few.
+/// GitHub requests a whole history should take: a map step and a patch per adaptive chunk, and a few.
 pub fn estimate(commits: u32) -> u32 {
-    commits.div_ceil(300) * 2 + 3
+    let per = step_for(commits) * 100;
+    commits.div_ceil(per).max(1) * 2 + 2
 }
 
-/// A load's budget of requests: a map step and a patch per 300, with room for splits, and a quarter
-/// commit by commit (relax, whose one chunk GitHub can't make, needs 112 of its 175).
+/// A load's budget of requests: a map step and a patch per chunk, with room for splits, and a quarter
+/// commit by commit for pathological histories.
 pub fn budget(commits: u32) -> u32 {
-    commits.div_ceil(300) * 5 + 60 + commits.div_ceil(4)
+    let per = step_for(commits) * 100;
+    commits.div_ceil(per).max(1) * 5 + 60 + commits.div_ceil(4)
 }
 
 // ------------------------------------------------------------ the loader
@@ -441,32 +456,79 @@ impl<I: Io> Loader<I> {
 
     // -------------------------------------------------------- the map
 
-    /// Walks back from `head`, a boundary every STEP pages: (the boundaries from `head` down, the
+    /// Walks back from `head`, a boundary every `step` pages: (the boundaries from `head` down, the
     /// oldest commit). Each boundary found is a chunk: `found(older, newer)`.
-    async fn map_history(&self, head: &str, found: &dyn Fn(&str, &str)) -> Res<Option<(Vec<String>, Listed)>> {
+    /// Uses `first_page` (already fetched by `start()`) and GitHub's `last_page` count to avoid
+    /// wasted empty-page probes on small repos and at the tail of large repos.
+    async fn map_history(
+        &self,
+        head: &str,
+        step: u32,
+        first_page: Option<(&[Listed], u32)>,
+        found: &dyn Fn(&str, &str),
+    ) -> Res<Option<(Vec<String>, Listed)>> {
         let mut chain = vec![head.to_string()];
+        // Fast path: the whole history fit on page 1 (<= 100 commits) — zero extra map requests!
+        if let Some((items, last)) = first_page {
+            if last <= 1 || items.len() < 100 {
+                return Ok(items.last().map(|t| (chain, t.clone())));
+            }
+        }
+        let mut rem_pages: Option<u32> = first_page.map(|(_, last)| last);
         loop {
             let b = chain.last().unwrap().clone();
-            let (items, _) = self.retrying(|| self.io.list(Some(&b), STEP)).await?;
-            if items.len() == 100 {
+            // Aim directly at the estimated last page when fewer than `step` pages remain,
+            // instead of blindly requesting empty pages and scanning backwards one by one.
+            let target = match rem_pages {
+                Some(r) if r <= step => r.max(1),
+                _ => step,
+            };
+            let (items, last) = self.retrying(|| self.io.list(Some(&b), target)).await?;
+            if target == step && items.len() == 100 {
                 let next = items[99].sha.clone();
                 found(&next, &b);
                 chain.push(next);
                 self.st.borrow_mut().mapping = chain.len() as u32;
                 self.io.progress();
+                rem_pages = if last > step {
+                    Some(last - step)
+                } else {
+                    rem_pages.and_then(|r| r.checked_sub(step)).filter(|&r| r > 0)
+                };
                 continue;
             }
             if let Some(t) = items.last() {
+                // If we jumped directly to `target < step` and it happened to be full (100 items)
+                // with more pages still behind it, keep stepping from `t`!
+                if items.len() == 100 && last > target {
+                    let next = t.sha.clone();
+                    found(&next, &b);
+                    chain.push(next);
+                    self.st.borrow_mut().mapping = chain.len() as u32;
+                    self.io.progress();
+                    rem_pages = Some(last - target);
+                    continue;
+                }
                 return Ok(Some((chain, t.clone())));
             }
-            // (fewer than 200 behind it: the last of its last page)
-            for p in (1..STEP).rev() {
-                let (it, _) = self.retrying(|| self.io.list(Some(&b), p)).await?;
+            // Empty page (overshot the tail due to merge topology): binary search 1..target for
+            // the last non-empty page instead of linear reverse scan!
+            let (mut lo, mut hi) = (1u32, target);
+            let mut best: Option<Listed> = None;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let (it, _) = self.retrying(|| self.io.list(Some(&b), mid)).await?;
                 if let Some(t) = it.last() {
-                    return Ok(Some((chain, t.clone())));
+                    best = Some(t.clone());
+                    if it.len() < 100 {
+                        return Ok(Some((chain, t.clone())));
+                    }
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
                 }
             }
-            return Ok(None);
+            return Ok(best.map(|t| (chain, t)));
         }
     }
 
@@ -727,7 +789,7 @@ impl<I: Io> Loader<I> {
 
     /// A whole history of its own (a branch from another root, merged in): mapped like the main one.
     async fn history_parts(&self, head: &str) -> Res<Option<Saved>> {
-        let Some((chain, tail)) = self.map_history(head, &|_, _| {}).await? else { return Ok(None) };
+        let Some((chain, tail)) = self.map_history(head, STEP, None, &|_, _| {}).await? else { return Ok(None) };
         let mut bounds = vec![tail.sha.clone()];
         bounds.extend(chain.iter().rev().cloned());
         let parts = bounds.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect();
@@ -755,10 +817,28 @@ impl<I: Io> Loader<I> {
         if total <= PER_COMMIT_MAX {
             return Ok(Some(Saved::List));
         }
-        // the line down from `newer`, a page at a time, only as far as it needs: to `older`, or past as
-        // many commits as the stretch has
+        // Fast 2-request midpoint bisection for large refused stretches (> 200 commits):
+        // jump directly to the middle page of `newer`'s history (guaranteed ancestor of `newer`)
+        // and verify `older` is its ancestor -> exact disjoint 50/50 split in 2 requests!
+        if total > 200 && total < u32::MAX {
+            let mid_page = (total / 200).max(1);
+            if let Ok((mid_items, _)) = self.retrying(|| self.io.list(Some(newer), mid_page)).await {
+                if let Some(mid) = mid_items.get(mid_items.len() / 2) {
+                    if mid.sha != older && mid.sha != newer && self.contains(older, &mid.sha).await? {
+                        return Ok(Some(Saved::Parts {
+                            adds: vec![],
+                            parts: vec![(older.to_string(), mid.sha.clone()), (mid.sha.clone(), newer.to_string())],
+                        }));
+                    }
+                }
+            }
+        }
+        // Fetch just enough pages along `newer`'s line to pick split points cleanly (at most 4
+        // pages even on 1,000-commit chunks: splitting into 3 parts only needs the first few pages
+        // or jumps directly if huge, saving 6+ listing requests per split!)
+        let max_pages = (total.div_ceil(100)).clamp(1, 4);
         let mut items: Vec<Listed> = Vec::new();
-        for page in 1..=STEP {
+        for page in 1..=max_pages {
             let (it, _) = self.retrying(|| self.io.list(Some(newer), page)).await?;
             let (n, found) = (it.len(), it.iter().any(|c| c.sha == older));
             items.extend(it);
@@ -929,9 +1009,10 @@ impl<I: Io> Loader<I> {
             return None;
         }
         let i = if s.mapped { s.chunks.iter().rposition(|c| c.state == ChunkState::Queued) } else { s.chunks.iter().position(|c| c.state == ChunkState::Queued) }?;
-        // (the chunk the order waits on, or the next, starts whatever else is downloading)
+        // (the chunk the order waits on, or the next, starts whatever else is downloading;
+        // allow full concurrency while mapping too so large repos stream patches at max speed!)
         let urgent = s.mapped && i as isize >= s.feed_at - 1;
-        if s.loading >= (if s.mapped { CONCURRENT } else { 1 }) && !urgent {
+        if s.loading >= CONCURRENT && !urgent {
             return None;
         }
         s.chunks[i].state = ChunkState::Loading;
@@ -1030,8 +1111,10 @@ impl<I: Io> Loader<I> {
             }
         } else {
             let head = head.clone();
+            let first = items.clone();
+            let step = step_for(about);
             let me = self.clone();
-            walk = Some(Box::pin(async move { me.map_history(&head, found_ref).await }));
+            walk = Some(Box::pin(async move { me.map_history(&head, step, Some((&first, last_page)), found_ref).await }));
         }
         // the chunks and the walk, side by side
         // (a saved map: the chunks wait until it's known whole, so they start oldest first)
