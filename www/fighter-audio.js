@@ -302,7 +302,8 @@ export function audioFrame(h, names, robot, speed, playing) {
     if (t - st.lastSfx < 0.04) return;
     st.lastSfx = t;
     const foe = names[1 - w];
-    if (block) sfx.block(t);
+    if (block && h[31] > 0) sfx.whoosh(t - 0.05, 1.2);
+    else if (block) sfx.block(t);
     else if (kind === 'punch') sfx.punch(t, dmg);
     else if (kind === 'kick') sfx.kick(t, dmg);
     else if (kind === 'sweep') sfx.sweep(t, dmg);

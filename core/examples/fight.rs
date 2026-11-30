@@ -1,9 +1,9 @@
 //! Replays a history through gitFighter's rules and prints each fight's outcome:
 //! `git log --reverse --topo-order --no-merges --no-renames --name-status --format='@@%H%x09%at%x09%an%x09%s'`
 //! piped into `cargo run --example fight -- [p1 p2]` (by default #1 vs #2, then #2 vs #3), or
-//! `-- --fights` to list the fights found in it.
+//! `-- --fights` to list the fights found in it, `-- --robots` for who fights as a robot.
 
-use gitjourney_core::fighter::{find_fights, Fight, History, Kind};
+use gitjourney_core::fighter::{find_fights, is_agent, is_bot, Fight, History, Kind};
 use std::io::Read;
 
 fn main() {
@@ -30,6 +30,15 @@ fn main() {
         }
     }
     flush(cur.take(), &mut h);
+    if std::env::args().nth(1).as_deref() == Some("--robots") {
+        // who fights as a robot (an AI, a bot, a generic account) or an agent
+        for (name, n) in h.roster(100_000) {
+            if is_bot(name) || is_agent(name) {
+                println!("  {} {name} ({n} commits)", if is_bot(name) { "robot" } else { "agent" });
+            }
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--fights") {
         // the fights found in the history: how many, the biggest
         let mut f = find_fights(&h);

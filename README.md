@@ -62,11 +62,16 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   trainers or boots to match; skin; hair colour and style (spiky, short, ponytail, bald, mohawk,
   afro, long, buzz cut, bun); facial hair; glasses; boxing gloves, hand wraps, fingerless gloves or
   bare fists, and a headband, bandana or cap, in their side's colour; an AI or a bot (Claude, ChatGPT, Copilot, Codex, dependabot, renovate, anything
-  "[bot]"…) fights as a humanoid robot (shells in two paints over metal actuators, and one of
+  "[bot]"…, and a generic account rather than a person: "Admin", "root", "Your Name", "ubuntu",
+  "jenkins"…) fights as a humanoid robot (shells in two paints over metal actuators, and one of
   four heads: a helmet with a visor, one big eye, a box with two eyes, a glass dome), marked 🤖; one near the top of the history's leaderboard (top 3, or a tenth of the
   commits) is an elite chrome battle endoskeleton with red eyes, marked 🦾; an "Agent …" wears a
   black suit and sunglasses (🕶️). The bodies are smooth tapered limbs with muscles, hands and
-  faces; skin and metal have their own shading (light under the skin; chrome's reflections). Each of their commits is a move: changing or deleting files the other
+  faces; skin and metal have their own shading (light under the skin; chrome's reflections).
+  They move like fighters: feet planted by inverse kinematics (a two-bone solve per leg; the
+  hips drop where a foot couldn't reach), a walking gait where they move (each foot planted 60%
+  of the cycle, the body rising over it and dipping when both are down), bobbing and weaving and
+  shuffling between blows, and a blocked blow often ducked under (or a sweep jumped over). Each of their commits is a move: changing or deleting files the other
   touched last is an attack (a punch, a kick from 3 files, a blast from 8, a sweep when it is
   mostly deletions), harder for whoever is higher on the leaderboard at that moment; a file its
   owner touched in the last 3 days is blocked. Other commits charge the super meter (10 commits),

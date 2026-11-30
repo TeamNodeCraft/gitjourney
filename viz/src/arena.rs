@@ -660,8 +660,9 @@ impl Arena {
         o.extend([b(h.over), b(h.waiting)]);
         let s = h.st;
         o.extend([s.hp[0] as f64, s.hp[1] as f64, s.score[0] as f64, s.score[1] as f64, s.meter[0] as f64, s.meter[1] as f64, s.rounds[0] as f64, s.rounds[1] as f64, s.round as f64, s.commits[0] as f64, s.commits[1] as f64]);
-        // (then the move's heal (negative: a fumble's cost) and its place in a combo)
-        o.extend([h.mv.map_or(0.0, |m| m.heal as f64), h.mv.map_or(1.0, |m| m.combo as f64)]);
+        // (then the move's heal (negative: a fumble's cost), its place in a combo, and how a blocked
+        // blow was got out of the way of: 1 ducked, 2 jumped)
+        o.extend([h.mv.map_or(0.0, |m| m.heal as f64), h.mv.map_or(1.0, |m| m.combo as f64), h.mv.map_or(0.0, |m| m.evade as f64)]);
         o
     }
     /// Move `i`'s overwritten files (the first few), '\n'-separated.

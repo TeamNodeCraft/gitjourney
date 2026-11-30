@@ -217,6 +217,8 @@ pub struct Move {
     pub files: Vec<u32>,
     /// hit points the mover gained (an undo, a hotfix), or lost to their own fumble (negative)
     pub heal: i32,
+    /// a blocked blow, got out of the way of instead: 1 ducked under, 2 jumped over (a sweep)
+    pub evade: u8,
     /// the hit's place in a combo (1: no combo)
     pub combo: u32,
     /// the state after the move
@@ -225,7 +227,7 @@ pub struct Move {
 
 impl Move {
     fn marker(kind: Kind, ts: f64, st: State) -> Move {
-        Move { kind, w: 0, ts, commit: u32::MAX, n: 0, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: Vec::new(), heal: 0, combo: 1, st }
+        Move { kind, w: 0, ts, commit: u32::MAX, n: 0, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: Vec::new(), heal: 0, evade: 0, combo: 1, st }
     }
     pub fn dur(&self) -> f64 {
         self.kind.dur() + if self.ko { KO_EXTRA } else { 0.0 }
@@ -332,7 +334,7 @@ impl Fight {
             if !quiet {
                 st.score[w] += commit_points;
             }
-            let mut mv = Move { kind: Kind::Charge, w, ts: c.ts, commit: ci as u32, n, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: hit.iter().take(3).copied().collect(), heal: 0, combo: 1, st: *st };
+            let mut mv = Move { kind: Kind::Charge, w, ts: c.ts, commit: ci as u32, n, dmg: 0, block: false, ko: false, perfect: false, round: st.round, winner: -1, by_rounds: false, by_health: false, files: hit.iter().take(3).copied().collect(), heal: 0, evade: 0, combo: 1, st: *st };
             let super_ready = st.meter[w] >= 100;
             // (the move, and its damage before blocks and combos)
             let mut dmg = 0.0;
@@ -377,6 +379,11 @@ impl Fight {
                 if defended && matches!(mv.kind, Kind::Punch | Kind::Kick | Kind::Sweep | Kind::Special) {
                     mv.block = true;
                     dmg *= 0.3;
+                    // (often the defender gets out of the way instead: under a high blow, over a
+                    // sweep; the same move always the same way)
+                    if hash(ci as u32 ^ 0x5BD1_E995) < 0.6 {
+                        mv.evade = if mv.kind == Kind::Sweep { 2 } else { 1 };
+                    }
                 }
                 // (a combo: hits by the same fighter close together, no reply between)
                 mv.combo = match self.chain {
@@ -809,6 +816,8 @@ fn pose_of(name: &str) -> Pose {
         "super" => &[(Y, 0.9), (LEAN, -0.15), (SHR, 2.95), (ELR, 0.15), (SHL, 0.6), (ELL, 1.6), (HIPL, 1.0), (KNL, -1.5), (HIPR, 0.2), (KNR, -0.6), (TWIST, -0.4)],
         "hit" => &[(LEAN, -0.55), (SHL, -0.3), (ELL, 0.6), (SHR, -0.2), (ELR, 0.5), (HIPL, 0.2), (KNL, -0.1), (CROUCH, 0.1)],
         "block" => &[(LEAN, 0.05), (CROUCH, 0.2), (SHL, 1.95), (ELL, 2.5), (SHR, 1.85), (ELR, 2.6)],
+        "duck" => &[(CROUCH, 0.85), (LEAN, 0.5), (TWIST, 0.2), (SHL, 1.75), (ELL, 2.45), (SHR, 1.6), (ELR, 2.55)],
+        "hop" => &[(Y, 0.42), (HIPL, 1.0), (KNL, -1.5), (HIPR, 0.7), (KNR, -1.6), (LEAN, 0.15), (SHL, 1.3), (ELL, 2.0), (SHR, 1.1), (ELR, 2.1)],
         "charge" => &[(CROUCH, 0.3), (LEAN, 0.05), (SHL, 0.3), (ELL, 1.3), (SHR, 0.3), (ELR, 1.3), (HIPL, 0.5), (HIPR, -0.5), (KNL, -0.5), (KNR, -0.5)],
         "ko" => &[(FALL, -1.5), (LEAN, -0.2), (SHL, 2.6), (ELL, 0.2), (SHR, 2.4), (ELR, 0.3), (HIPL, 0.3), (KNL, -0.2), (HIPR, 0.1)],
         "win" => &[(SHR, 3.0), (ELR, 0.1), (SHL, 0.4), (ELL, 1.7), (LEAN, -0.08), (CROUCH, 0.0), (HIPL, 0.15), (HIPR, -0.15), (KNL, 0.0), (KNR, 0.0)],
@@ -898,17 +907,41 @@ const fn default_look(slot: usize) -> Look {
 const LOOKS: [Look; 2] = [default_look(0), default_look(1)];
 
 /// An AI or an automated account, by its git name: Claude, ChatGPT, Copilot, Codex, Gemini, Devin,
-/// dependabot, renovate, github-actions, anything "[bot]" or "…bot", a lone "AI" word…
+/// dependabot, renovate, github-actions, anything "[bot]" or "…bot", a lone "AI" word, and generic
+/// accounts that aren't a person ("Admin", "root", "Your Name", "ubuntu", "jenkins"…).
 pub fn is_bot(name: &str) -> bool {
     let n = name.to_lowercase();
-    const ANYWHERE: [&str; 20] = [
-        "[bot]", "claude", "chatgpt", "openai", "copilot", "codex", "gemini", "anthropic", "devin", "github-actions", "renovate", "greenkeeper",
+    const ANYWHERE: [&str; 17] = [
+        "[bot]", "chatgpt", "openai", "copilot", "codex", "anthropic", "github-actions", "renovate", "greenkeeper",
         "snyk", "deepseek", "mistral", "llama", "cursor agent", "sweep ai", "coderabbit", "aider",
     ];
     if ANYWHERE.iter().any(|w| n.contains(w)) {
         return true;
     }
     let words: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // (AIs with names people have too, Claude, Devin, Gemini: the whole name, or with a word that
+    // says it's the AI: "Claude Code", "Devin AI", "claude-bot")
+    const AI_NAMES: [&str; 3] = ["claude", "devin", "gemini"];
+    if words.len() == 1 && AI_NAMES.contains(&words[0]) {
+        return true;
+    }
+    if words.iter().any(|w| AI_NAMES.contains(w)) && words.iter().any(|w| matches!(*w, "bot" | "ai" | "code" | "agent" | "assistant" | "anthropic" | "cognition" | "google")) {
+        return true;
+    }
+    // (a generic account, not a person: every word of the name is one of these, "Admin", "root",
+    // "Your Name", "Local User", "ubuntu", "jenkins"…)
+    const GENERIC: [&str; 66] = [
+        "admin", "administrator", "admins", "root", "user", "users", "unknown", "system", "sys", "sysadmin", "git", "github", "gitlab", "bitbucket",
+        "build", "builder", "builds", "deploy", "deployer", "deployment", "release", "releases", "jenkins", "travis", "circleci", "buildkite",
+        "server", "dev", "devs", "developer", "default", "test", "tester", "testing", "nobody", "noreply", "no", "reply", "ubuntu", "debian",
+        "ec2", "vagrant", "docker", "localhost", "local", "your", "name", "anonymous", "anon", "owner", "maintainer", "maintainers", "team",
+        "staff", "ops", "devops", "infra", "service", "account", "guest", "project", "repo", "codespace", "codespaces", "machine", "host",
+    ];
+    // (numbers on the end don't count: "user1", "admin 2")
+    let stems: Vec<&str> = words.iter().map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit())).collect();
+    if stems.iter().any(|w| !w.is_empty()) && stems.iter().all(|w| w.is_empty() || GENERIC.contains(w)) {
+        return true;
+    }
     words.iter().any(|w| {
         matches!(*w, "ai" | "gpt" | "llm" | "bot" | "bots" | "robot" | "automation" | "autobot" | "ci")
             || (w.len() > 3 && w.ends_with("bot"))
@@ -1786,7 +1819,9 @@ fn footwork(p: &mut Pose, phase: f32, amount: f32, rig_time: f32) {
     p[SHR] += a * 0.12 * sn;
     p[TWIST] += a * 0.06 * sn;
     p[LEAN] += a * 0.03;
-    p[CROUCH] += a * 0.05;
+    // (the body rises over the planted foot and dips when both feet are down)
+    p[CROUCH] += a * 0.16;
+    p[Y] -= a * 0.055 * (2.0 * (phase - 0.31)).cos();
     if p[FALL] != 0.0 {
         return;
     }
@@ -2039,6 +2074,8 @@ impl Game {
         let mut dmg = [0.0, 0.0, 2.0, 0.0];
         let mut cheer = 0f32;
         let mut aura: Option<usize> = None;
+        // (how free each fighter is to bob, weave and shuffle: not while attacking, hit or out)
+        let mut free = [1f32; 2];
         // (a rebase's afterimages: who, from where to where, how far along; a heal; the projectile's
         // look: 0 energy, 1 a revert's rewind, 2 a force push's shockwave)
         let mut ghosts: Option<(usize, f32, f32, f32)> = None;
@@ -2166,7 +2203,21 @@ impl Game {
                     // (the defender braces as the blow comes)
                     pose[o] = mix(&STANCE, &pose_of("block"), if m.block { bump(t, imp * 0.5, imp, 1.0) } else { 0.0 });
                 }
+                // (the attacker is busy until the move's end; the defender until it comes, and as they
+                // recover)
+                free[w] = ((t - 0.85) / 0.15).clamp(0.0, 1.0);
+                free[o] = if t < imp { (1.0 - t / (imp * 0.6)).clamp(0.0, 1.0) } else { (((t - imp) / (1.0 - imp)) * 2.0 - 1.0).clamp(0.0, 1.0) };
+                if m.evade > 0 {
+                    // ducking under, or jumping over: the blow goes by, nothing is knocked back
+                    let (name, from) = if m.evade == 1 { ("duck", imp - 0.22) } else { ("hop", imp - 0.18) };
+                    let k = bump(t, from, imp - 0.02, (imp + 0.38).min(1.0));
+                    pose[o] = mix(&STANCE, &pose_of(name), k);
+                    x[o] = if w == 0 { GAP } else { -GAP };
+                    sparks = None;
+                    free[o] = 0.0;
+                }
                 if m.ko && s > d {
+                    free = [0.0; 2];
                     let k = ((s - d) / 0.8).min(1.0);
                     pose[o] = mix(&pose_of("hit"), &pose_of("ko"), ease(k));
                     x[o] += face * 0.6 * ease(k);
@@ -2176,6 +2227,7 @@ impl Game {
             } else if matches!(m.kind, Kind::Undo | Kind::Hotfix) {
                 // healing: a green glow, sparkles rising, the number
                 let t = s / m.kind.dur() as f32;
+                free[m.w] = 0.0;
                 pose[m.w] = mix(&STANCE, &pose_of("charge"), bump(t, 0.0, 0.3, 1.0));
                 heal_fx = Some((m.w, t));
                 if m.heal > 0 && t < 0.9 {
@@ -2186,6 +2238,7 @@ impl Game {
                 let t = s / m.kind.dur() as f32;
                 let face = if m.w == 0 { 1.0 } else { -1.0 };
                 let slip = bump(t, 0.1, 0.4, 1.0);
+                free[m.w] = 0.0;
                 pose[m.w] = mix(&STANCE, &pose_of("hit"), slip);
                 pose[m.w][HIPL] += slip * 0.9;
                 pose[m.w][KNL] -= slip * 0.2;
@@ -2195,11 +2248,13 @@ impl Game {
                 }
             } else if m.kind == Kind::Charge {
                 let t = s / Kind::Charge.dur() as f32;
+                free[m.w] = 1.0 - bump(t, 0.0, 0.3, 1.0);
                 pose[m.w] = mix(&STANCE, &pose_of("charge"), bump(t, 0.0, 0.3, 1.0));
                 glow[m.w] = bump(t, 0.0, 0.3, 1.0) * 0.5;
                 aura = Some(m.w);
             } else if m.kind == Kind::Final && m.winner >= 0 {
                 let wi = m.winner as usize;
+                free = [0.0; 2];
                 pose[wi] = mix(&STANCE, &pose_of("win"), ease(s / 0.6));
                 pose[1 - wi] = mix(&STANCE, &pose_of("ko"), ease(s / 0.8));
                 x[1 - wi] += if wi == 0 { 0.4 } else { -0.4 } * ease(s / 0.8);
@@ -2208,7 +2263,27 @@ impl Game {
                 // (walking in from the corners: the walk cycle strides them in)
                 let k = ease(s / 1.5);
                 x = [-2.6 + (2.6 - GAP) * k, 2.6 - (2.6 - GAP) * k];
+                free = [ease((s - 1.0) * 2.0); 2];
             }
+        }
+
+        // combatants between blows: shuffling in and out, swaying, twisting, and every few
+        // seconds a quick duck with the guard coming up (bob and weave); the walk cycle steps
+        // their feet through it
+        for k in 0..2 {
+            let f = free[k];
+            if f <= 0.0 {
+                continue;
+            }
+            let ph = time + k as f32 * 2.3;
+            let face = if k == 0 { 1.0 } else { -1.0 };
+            x[k] += face * f * 0.14 * (ph * 0.9).sin();
+            let dip = (ph * 1.6).sin().max(0.0).powi(4);
+            pose[k][CROUCH] += f * 0.34 * dip;
+            pose[k][LEAN] += f * (0.09 * (ph * 1.6).sin() + 0.2 * dip);
+            pose[k][TWIST] += f * 0.16 * (ph * 1.1).sin();
+            pose[k][SHL] += f * 0.18 * dip;
+            pose[k][SHR] += f * 0.18 * dip;
         }
 
         // the footwork: wherever a fighter moves on their feet, they walk (forwards or back), the
@@ -3136,10 +3211,13 @@ mod tests {
 
     #[test]
     fn ais_and_bots_are_robots() {
-        for n in ["Claude", "claude[bot]", "dependabot[bot]", "github-actions[bot]", "ChatGPT", "GitHub Copilot", "Codex", "renovate-bot", "mergebot", "OpenAI Agent", "My AI", "gpt4o", "CI"] {
+        for n in [
+            "Claude", "claude[bot]", "dependabot[bot]", "github-actions[bot]", "ChatGPT", "GitHub Copilot", "Codex", "renovate-bot", "mergebot", "OpenAI Agent", "My AI", "gpt4o", "CI",
+            "Claude Code", "Devin AI", "Gemini Code Assist", "Admin", "admin", "root", "Your Name", "Local User", "unknown", "ubuntu", "Jenkins", "build-server", "Administrator", "deploy user", "user1",
+        ] {
             assert!(is_bot(n), "{n}");
         }
-        for n in ["sharkdp", "David Peter", "Abbott", "Claudia", "Daisy", "Robert", "Aidan", "bherbruck", "Brett Lawson", "Kai"] {
+        for n in ["sharkdp", "David Peter", "Abbott", "Claudia", "Daisy", "Robert", "Aidan", "bherbruck", "Brett Lawson", "Kai", "Adam", "Rooted Ted", "Admin Smith", "Test McTestface", "Mina", "Ted", "Devin Leamy", "DevinLeamy", "Claude Monet", "Gemini Ortiz"] {
             assert!(!is_bot(n), "{n}");
         }
         assert!(look_for("Claude", 0).robot);
@@ -3233,9 +3311,26 @@ mod tests {
     }
 
     #[test]
+    fn blocked_blows_are_often_ducked_or_jumped() {
+        let mut h = History::default();
+        let files: Vec<String> = (0..40).map(|i| format!("f{i}.rs")).collect();
+        for (i, f) in files.iter().enumerate() {
+            h.add(i as f64, "ann", &[(f.as_str(), 0)]);
+            // (bob answers within the hour: blocked)
+            h.add(i as f64 + 60.0, "bob", &[(f.as_str(), if i % 3 == 0 { 2 } else { 1 })]);
+        }
+        let mut f = Fight::new(0, 1);
+        f.catch_up(&h);
+        let blocked: Vec<&Move> = f.moves.iter().filter(|m| m.block).collect();
+        assert!(blocked.iter().any(|m| m.evade == 1) && blocked.iter().any(|m| m.evade == 0));
+        assert!(blocked.iter().all(|m| m.evade != 2 || m.kind == Kind::Sweep));
+        assert!(f.moves.iter().all(|m| m.evade == 0 || m.block));
+    }
+
+    #[test]
     fn feet_stay_on_the_floor() {
-        // standing, hit, punching: both feet on the floor
-        for name in ["", "hit", "punch", "block", "win", "charge"] {
+        // standing, hit, punching, ducking: both feet on the floor
+        for name in ["", "hit", "punch", "block", "win", "charge", "duck"] {
             let mut p = pose_of(name);
             footwork(&mut p, 0.0, 0.0, 0.3);
             let hip = hip_height(&p, 0.3);
@@ -3380,16 +3475,16 @@ mod tests {
             g.add_commit(i as f64, "claude[bot]", &[("a", 1)]);
         }
         for i in 0..60 {
-            g.add_commit(100.0 + i as f64, &format!("dev{}", i / 2), &[("b", 1)]);
+            g.add_commit(100.0 + i as f64, &format!("Person {}", i / 2), &[("b", 1)]);
         }
         g.add_commit(200.0, "dependabot[bot]", &[("c", 1)]);
         assert!(g.look_of("claude[bot]", 0).elite);
         assert!(!g.look_of("dependabot[bot]", 1).elite && g.look_of("dependabot[bot]", 1).robot);
-        assert!(!g.look_of("dev3", 1).elite);
+        assert!(!g.look_of("Person 3", 1).elite);
         // every build draws, mirrored or not
         g.looks = [g.look_of("claude[bot]", 0), g.look_of("dependabot[bot]", 1)];
         g.build(1.5);
-        g.looks = [g.look_of("dev3", 0), g.look_of("Agent Smith", 1)];
+        g.looks = [g.look_of("Person 3", 0), g.look_of("Agent Smith", 1)];
         g.build(1.5);
         assert!(g.scene.parts.iter().all(|p| p.m.iter().all(|v| v.is_finite())));
     }

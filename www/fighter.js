@@ -284,7 +284,9 @@ function caption(h) {
     revert: `reverted ${foe}’s commit${n ? `, ${them}` : ''}`,
   }[k] ?? (n ? `overwrote ${them}` : 'unleashes a full meter');
   const tag = { punch: 'EDIT', kick: 'REFACTOR', sweep: 'git rm', special: 'BIG DIFF', super: 'SUPER', rebase: 'git rebase', forcepush: 'git push --force', revert: 'git revert' }[k];
-  return `${tag} · ${who} ${what} · −${dmg}${block ? ' (blocked)' : ''}${combo > 1 ? ` · ${combo} HIT COMBO` : ''}  ${said}`;
+  const evade = h[31] ?? 0;
+  const how = !block ? '' : evade === 1 ? ` (${foe} ducked)` : evade === 2 ? ` (${foe} jumped it)` : ' (blocked)';
+  return `${tag} · ${who} ${what} · −${dmg}${how}${combo > 1 ? ` · ${combo} HIT COMBO` : ''}  ${said}`;
 }
 
 function announce(h) {
