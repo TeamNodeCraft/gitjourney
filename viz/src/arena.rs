@@ -1012,6 +1012,18 @@ impl Arena {
         o.extend([h.mv.map_or(0.0, |m| m.heal as f64), h.mv.map_or(1.0, |m| m.combo as f64), h.mv.map_or(0.0, |m| m.evade as f64)]);
         o
     }
+    /// Each fighter's numbers for the end card, as JSON: [{rounds, score, …}, {…}].
+    pub fn final_stats(&self) -> String {
+        let Some(f) = self.game.fight() else { return "[]".into() };
+        let one = |s: &gitjourney_core::fighter::Stats| {
+            format!(
+                r#"{{"rounds":{},"score":{},"commits":{},"moves":{},"attacks":{},"landed":{},"damage":{},"taken":{},"bestHit":{},"bestCombo":{},"blocked":{},"kos":{},"perfects":{},"files":{},"rebases":{},"forcePushes":{},"reverts":{},"supers":{},"healed":{},"fumbles":{}}}"#,
+                s.rounds, s.score, s.commits, s.moves, s.attacks, s.landed, s.damage, s.taken, s.best_hit, s.best_combo, s.blocked, s.kos, s.perfects, s.files, s.rebases, s.force_pushes, s.reverts, s.supers, s.healed, s.fumbles
+            )
+        };
+        let st = f.stats();
+        format!("[{},{}]", one(&st[0]), one(&st[1]))
+    }
     /// Move `i`'s overwritten files (the first few), '\n'-separated.
     pub fn move_files(&self, i: u32) -> String {
         let Some(f) = self.game.fight() else { return String::new() };

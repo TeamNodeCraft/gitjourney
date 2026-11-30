@@ -143,7 +143,7 @@ impl Kind {
             Kind::Kick | Kind::Sweep => 0.95,
             Kind::Special => 1.2,
             Kind::Super => 1.5,
-            Kind::Final => 4.0,
+            Kind::Final => FINAL_S as f64,
             Kind::Rebase => 1.25,
             Kind::ForcePush => 1.8,
             Kind::Revert => 1.15,
@@ -174,6 +174,9 @@ impl Kind {
 }
 
 pub const KO_EXTRA: f64 = 1.8;
+/// the final bell's scene: the loser goes down, the camera moves in on the winner under a
+/// spotlight, confetti, their celebration; the stats come up over it (www/fighter.js)
+pub const FINAL_S: f32 = 11.0;
 const COMBO_S: f64 = 1800.0; // (attacks this close, with no reply between, chain into a combo)
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -481,6 +484,84 @@ impl Fight {
     pub fn state(&self) -> &State {
         &self.st
     }
+
+    /// Each fighter's numbers for the end card, over the moves so far.
+    pub fn stats(&self) -> [Stats; 2] {
+        let mut out = [Stats::default(); 2];
+        let mut taken = [0i32; 2];
+        for m in &self.moves {
+            if m.commit == u32::MAX {
+                continue;
+            }
+            let st = &mut out[m.w];
+            st.moves += 1;
+            match m.kind {
+                Kind::Rebase => st.rebases += 1,
+                Kind::ForcePush => st.force_pushes += 1,
+                Kind::Revert => st.reverts += 1,
+                Kind::Super => st.supers += 1,
+                Kind::Undo | Kind::Hotfix => st.healed += m.heal.max(0) as u32,
+                Kind::Fumble => st.fumbles += 1,
+                _ => {}
+            }
+            if m.kind.attack() {
+                st.attacks += 1;
+                st.files += m.n;
+                if m.block {
+                    out[1 - m.w].blocked += 1;
+                } else {
+                    let st = &mut out[m.w];
+                    st.landed += 1;
+                    st.damage += m.dmg.max(0) as u32;
+                    st.best_hit = st.best_hit.max(m.dmg.max(0) as u32);
+                    st.best_combo = st.best_combo.max(m.combo);
+                    taken[1 - m.w] += m.dmg.max(0);
+                }
+                if m.ko {
+                    out[m.w].kos += 1;
+                    if m.perfect {
+                        out[m.w].perfects += 1;
+                    }
+                }
+            }
+        }
+        for k in 0..2 {
+            out[k].rounds = self.st.rounds[k];
+            out[k].score = self.st.score[k];
+            out[k].commits = self.st.commits[k];
+            out[k].taken = taken[k].max(0) as u32;
+        }
+        out
+    }
+}
+
+/// A fighter's fight in numbers (the end card's).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub rounds: u32,
+    pub score: i64,
+    pub commits: u32,
+    /// their moves (each a commit), blows thrown and landed, damage dealt and taken, the
+    /// hardest hit and the longest combo
+    pub moves: u32,
+    pub attacks: u32,
+    pub landed: u32,
+    pub damage: u32,
+    pub taken: u32,
+    pub best_hit: u32,
+    pub best_combo: u32,
+    /// blows of the other's they blocked (or ducked, or jumped)
+    pub blocked: u32,
+    pub kos: u32,
+    pub perfects: u32,
+    /// files of the other's they overwrote
+    pub files: u32,
+    pub rebases: u32,
+    pub force_pushes: u32,
+    pub reverts: u32,
+    pub supers: u32,
+    pub healed: u32,
+    pub fumbles: u32,
 }
 
 // ------------------------------------------------------------ the fights in a history
@@ -841,6 +922,69 @@ fn pose_of(name: &str) -> Pose {
     p
 }
 
+/// A knockdown, as physics. The blow tips the body back over its heels: a rod pivoting on them
+/// under gravity (θ'' = 3g/2L · sin θ), the knees buckling as it goes; it lands on its back,
+/// bounces (losing most of its speed) and settles. The feet slide back under friction. The arms,
+/// the legs and the head lag behind the body's swing and flop when it lands: damped springs
+/// driven by its angular acceleration. `t` is seconds since the blow, `power` how hard it was
+/// (0..1), `from` the pose it starts in. Integrated from the blow each time, so the same moment
+/// always looks the same (scrubbing, replays). Returns the pose and how far the feet slid.
+fn knockdown(t: f32, power: f32, from: &Pose) -> (Pose, f32) {
+    const DT: f32 = 1.0 / 240.0;
+    const LIE: f32 = 1.5;
+    let g = 3.0 * 9.8 / (2.0 * 1.85);
+    let (mut th, mut w) = (0.0f32, 1.1 + 1.4 * power);
+    // (each spring: its offset and speed; stiffness, damping, how hard the swing drives it)
+    let mut springs = [(0.0f32, 0.0f32, 55.0f32, 4.5f32, 0.22f32), (0.0, 0.0, 38.0, 5.0, 0.12), (0.0, 0.0, 90.0, 9.0, 0.08)];
+    let mut down = false;
+    for _ in 0..((t.max(0.0) / DT) as usize).min(4000) {
+        let mut acc = if down && w == 0.0 { 0.0 } else { g * th.sin().max(0.02) };
+        w += acc * DT;
+        th += w * DT;
+        if th >= LIE && w > 0.0 {
+            // (the floor: a thud, a small bounce; the limbs carry on and flop)
+            th = LIE;
+            let hit = w;
+            w = if hit > 0.6 { -hit * 0.22 } else { 0.0 };
+            down = true;
+            springs[0].1 += hit * 1.6;
+            springs[1].1 += hit * 2.4;
+            springs[2].1 -= hit * 1.2;
+            acc = -hit / DT * 0.02;
+        }
+        for sp in springs.iter_mut() {
+            let a = -sp.2 * sp.0 - sp.3 * sp.1 - sp.4 * acc;
+            sp.1 += a * DT;
+            sp.0 += sp.1 * DT;
+        }
+    }
+    let u = (th / LIE).clamp(0.0, 1.0);
+    let mut lying = pose_of("ko");
+    lying[LEAN] = 0.05;
+    let mut p = mix(from, &lying, ease(u));
+    p[FALL] = -th;
+    // (the knees give way first, then straighten out along the floor)
+    let buckle = bump(u, 0.0, 0.35, 1.0);
+    p[KNL] -= 0.7 * buckle;
+    p[KNR] -= 0.55 * buckle;
+    p[HIPL] += 0.35 * buckle;
+    p[HIPR] += 0.25 * buckle;
+    p[SHL] += springs[0].0;
+    p[SHR] += springs[0].0 * 0.85;
+    p[ELL] += springs[0].0 * 0.5;
+    p[ELR] += springs[0].0 * 0.4;
+    p[HIPL] += springs[1].0;
+    p[HIPR] += springs[1].0 * 0.8;
+    p[KNL] -= springs[1].0.max(0.0) * 0.6;
+    p[KNR] -= springs[1].0.max(0.0) * 0.5;
+    p[LEAN] += springs[2].0;
+    // (the feet slide back as it goes, slowed by friction)
+    let v0 = 0.5 + 1.1 * power;
+    let decel = 3.2;
+    let ts = t.clamp(0.0, v0 / decel);
+    (p, v0 * ts - 0.5 * decel * ts * ts)
+}
+
 fn mix(a: &Pose, b: &Pose, t: f32) -> Pose {
     let mut o = *a;
     for i in 0..o.len() {
@@ -1110,8 +1254,9 @@ fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
     let hip_y = 0.98 - pose[CROUCH] * 0.5 + pose[Y] + bob;
     let mut root = sc(&I4, height, height, height);
     if pose[FALL] != 0.0 {
-        let f = pose[FALL].abs() / 1.5;
-        root = tr(&root, -0.45 * f, 0.1 * f, 0.0);
+        // (a fall pivots on the heels; lying, the body rests on its back, not through the floor)
+        let f = (pose[FALL].abs() / 1.5).min(1.2);
+        root = tr(&root, 0.0, 0.11 * f * f, 0.0);
         root = rz(&root, -pose[FALL]);
     }
     let hip = tr(&root, 0.0, hip_y, 0.0);
@@ -2065,6 +2210,9 @@ impl Game {
     pub fn build(&mut self, asp: f32) {
         let time = self.time as f32;
         let mv = self.fight.as_ref().map(|f| f.moves[self.cur].clone());
+        let prev_mv = self.fight.as_ref().and_then(|f| self.cur.checked_sub(1).map(|i| f.moves[i].clone()));
+        // (the final scene's camera and light: the winner, and how far in it is)
+        let mut focus: Option<(usize, f32)> = None;
         let s = self.clock as f32;
         let mut x = [-GAP, GAP];
         let mut pose = [STANCE, STANCE];
@@ -2171,11 +2319,19 @@ impl Game {
                 if t >= imp {
                     let after = (t - imp) / (1.0 - imp);
                     let kb = if m.block { 0.25 } else { (0.5 + m.dmg as f32 / 30.0) * if m.kind == Kind::ForcePush { 2.2 } else { 1.0 } };
-                    x[o] += face * kb * ease((after * 2.5).min(1.0)) * if m.ko { 1.0 } else { 1.0 - ease((after * 1.4 - 0.4).max(0.0)) };
+                    if !m.ko {
+                        x[o] += face * kb * ease((after * 2.5).min(1.0)) * (1.0 - ease((after * 1.4 - 0.4).max(0.0)));
+                    }
                     pose[o] = if m.block {
                         mix(&STANCE, &pose_of("block"), bump(t, imp - 0.1, imp + 0.05, 1.0))
+                    } else if m.ko {
+                        // (knocked out: the fall is physics from here, the clock unslowed)
+                        let since = self.clock as f32 - imp * d;
+                        let (p, slide) = knockdown(since, (m.dmg as f32 / 40.0).clamp(0.0, 1.0), &mix(&STANCE, &pose_of("hit"), 0.8));
+                        x[o] += face * (0.25 + slide);
+                        p
                     } else {
-                        mix(&STANCE, &pose_of("hit"), if m.ko { 1.0 } else { bump(t, imp - 0.01, imp + 0.05, (imp + 0.4).min(1.0)) })
+                        mix(&STANCE, &pose_of("hit"), bump(t, imp - 0.01, imp + 0.05, (imp + 0.4).min(1.0)))
                     };
                     flash[o] = if m.block { 0.0 } else { (1.0 - after * 5.0).max(0.0) * 1.5 };
                     shake = (1.0 - after * 4.0).max(0.0) * if m.block { 0.02 } else { 0.05 + m.dmg as f32 / 350.0 };
@@ -2217,11 +2373,11 @@ impl Game {
                     sparks = None;
                     free[o] = 0.0;
                 }
+                if m.ko && t >= imp {
+                    free[o] = 0.0;
+                }
                 if m.ko && s > d {
                     free = [0.0; 2];
-                    let k = ((s - d) / 0.8).min(1.0);
-                    pose[o] = mix(&pose_of("hit"), &pose_of("ko"), ease(k));
-                    x[o] += face * 0.6 * ease(k);
                     pose[w] = mix(&STANCE, &pose_of("win"), ease(((s - d) / 0.6).min(1.0)));
                     cheer = 1.0;
                 }
@@ -2254,11 +2410,49 @@ impl Game {
                 glow[m.w] = bump(t, 0.0, 0.3, 1.0) * 0.5;
                 aura = Some(m.w);
             } else if m.kind == Kind::Final && m.winner >= 0 {
-                let wi = m.winner as usize;
+                // the final scene: the loser goes down (or stays down, if the last blow put them
+                // there); the winner gets up if they were down, raises a fist, then celebrates:
+                // pumping it, hopping, turning to the crowd; the camera comes round to them
+                let (wi, lo) = (m.winner as usize, 1 - m.winner as usize);
                 free = [0.0; 2];
-                pose[wi] = mix(&STANCE, &pose_of("win"), ease(s / 0.6));
-                pose[1 - wi] = mix(&STANCE, &pose_of("ko"), ease(s / 0.8));
-                x[1 - wi] += if wi == 0 { 0.4 } else { -0.4 } * ease(s / 0.8);
+                let back = |k: usize| if k == 0 { -1.0 } else { 1.0 };
+                let floored = |k: usize| prev_mv.as_ref().filter(|p| p.ko && 1 - p.w == k).map(|p| (p.dmg as f32 / 40.0).clamp(0.0, 1.0));
+                let staggered = mix(&STANCE, &pose_of("hit"), 0.6);
+                let (p, slide) = match floored(lo) {
+                    Some(power) => knockdown(6.0 + s, power, &mix(&STANCE, &pose_of("hit"), 0.8)),
+                    None => knockdown(s, 0.1, &staggered),
+                };
+                pose[lo] = p;
+                x[lo] += back(lo) * (0.25 * floored(lo).map_or(0.0, |_| 1.0) + slide);
+                let mut up_at = 0.0;
+                if let Some(power) = floored(wi) {
+                    let (lying, slide) = knockdown(6.0, power, &mix(&STANCE, &pose_of("hit"), 0.8));
+                    let k = ease((s / 1.4).min(1.0));
+                    pose[wi] = mix(&lying, &STANCE, k);
+                    pose[wi][FALL] = lying[FALL] * (1.0 - k);
+                    x[wi] += back(wi) * (0.25 + slide) * (1.0 - k);
+                    up_at = 1.5;
+                }
+                let c = s - up_at;
+                if c > 0.0 {
+                    let mut win = pose_of("win");
+                    if c > 1.4 {
+                        // (pumping the fist, a hop every so often, turned to the crowd)
+                        let q = c - 1.4;
+                        let pump = (q * 6.5).sin();
+                        win[SHR] += 0.22 * pump;
+                        win[ELR] += 0.35 * pump.max(0.0);
+                        win[SHL] += 0.6 * ease((q / 0.8).min(1.0)) + 0.15 * (q * 6.5 + 1.2).sin();
+                        let hop = (q / 1.7).fract();
+                        win[Y] += 0.16 * (hop / 0.3 * PI).sin().max(0.0) * if hop < 0.3 { 1.0 } else { 0.0 };
+                        win[CROUCH] += 0.12 * bump(hop, 0.8, 0.95, 1.0);
+                        win[TWIST] += back(wi) * 0.35 * ease((q / 1.2).min(1.0));
+                    }
+                    pose[wi] = mix(&pose[wi], &win, ease((c / 0.6).min(1.0)));
+                }
+                if s > 1.4 {
+                    focus = Some((wi, ease(((s - 1.4) / 2.4).min(1.0))));
+                }
                 cheer = 1.0;
             } else if m.kind == Kind::Round && s < 1.5 {
                 // (walking in from the corners: the walk cycle strides them in)
@@ -2316,12 +2510,28 @@ impl Game {
         // the camera: low, following the fighters, shaking on hits
         let mid = (x[0] + x[1]) / 2.0;
         let span = (x[1] - x[0]).abs();
-        let want = (4.6 + span * 1.05).max(5.8) - punch * 1.6;
+        let mut want = (4.6 + span * 1.05).max(5.8) - punch * 1.6;
+        if let Some((_, k)) = focus {
+            want += (4.4 - want) * k;
+        }
         self.dist += (want - self.dist) * if punch > 0.0 { 0.35 } else { 0.08 };
         let sway = (time * 0.23).sin() * 0.06;
-        let at_ = [mid * 0.8 + (time * 90.0).sin() * shake, 1.12 + (time * 77.0).cos() * shake, 0.0];
-        let yaw = self.yaw + sway;
-        let eye = [at_[0] + yaw.sin() * self.dist, at_[1] + 0.42, at_[2] + yaw.cos() * self.dist];
+        let mut at_ = [mid * 0.8 + (time * 90.0).sin() * shake, 1.12 + (time * 77.0).cos() * shake, 0.0];
+        let mut yaw = self.yaw + sway;
+        let mut lift = 0.42;
+        if let Some((wi, k)) = focus {
+            // (the final scene: round to the winner's front, low, looking up at them, drifting)
+            let front = if wi == 0 { 0.8 } else { -0.8 };
+            let drift = (s - 3.8).max(0.0) * 0.035 * if wi == 0 { -1.0 } else { 1.0 };
+            at_[0] += (x[wi] - at_[0]) * k;
+            at_[1] += (1.2 - at_[1]) * k;
+            yaw += (front + drift - yaw) * k;
+            lift += (-0.12 - lift) * k;
+            // (the winner on the left third of the picture: the stats come up on the right)
+            at_[0] += yaw.cos() * 0.95 * k;
+            at_[2] -= yaw.sin() * 0.95 * k;
+        }
+        let eye = [at_[0] + yaw.sin() * self.dist, at_[1] + lift, at_[2] + yaw.cos() * self.dist];
         let (view, right, up) = look_at(eye, at_);
         let fov = if asp < 1.0 { 0.9 } else { 0.62 };
         let sc_ = &mut self.scene;
@@ -2357,6 +2567,50 @@ impl Game {
         }
         room(sc_, self.room, time, cheer);
         sc_.env.key_dir[3] = light;
+        if let Some((wi, k)) = focus {
+            // the winner under a spotlight, the room dimmed round them, confetti coming down
+            let dim = 1.0 - 0.5 * k;
+            for c in [&mut sc_.env.key, &mut sc_.env.sky, &mut sc_.env.ground] {
+                for v in c.iter_mut().take(3) {
+                    *v *= dim;
+                }
+            }
+            for l in sc_.env.light_cols.iter_mut() {
+                l[3] *= 1.0 - 0.4 * k;
+            }
+            sc_.env.lights[7] = [x[wi], 3.6, 0.9, 7.0];
+            sc_.env.light_cols[7] = [2.2 * k, 2.0 * k, 1.7 * k, 1.0];
+            let pool = sc(&rx(&at(x[wi], 0.012, 0.0), -PI / 2.0), 2.4, 2.4, 1.0);
+            sc_.put(ADD, QUAD, pool, [1.0, 0.92, 0.75, 0.35 * k], [0.0, DISC, 0.0, 0.0]);
+            let fall_t = s - 1.4;
+            for i in 0..140 {
+                // (each piece's own random numbers: a well-mixed hash of the piece and the number)
+                let h = |n: u32| {
+                    let mut v = (i as u32).wrapping_mul(0x9E37_79B9) ^ n.wrapping_mul(0x85EB_CA6B);
+                    v ^= v >> 16;
+                    v = v.wrapping_mul(0x7FEB_352D);
+                    v ^= v >> 15;
+                    v = v.wrapping_mul(0x846C_A68B);
+                    v ^= v >> 16;
+                    (v % 10000) as f32 / 10000.0
+                };
+                let start = h(1) * 3.0;
+                let tt = fall_t - start;
+                if tt < 0.0 {
+                    continue;
+                }
+                let y = 4.2 - tt * (0.55 + 0.3 * h(2));
+                if y < 0.0 {
+                    continue;
+                }
+                let px = x[wi] + (h(3) - 0.5) * 5.0 + (tt * (1.5 + h(4)) + h(5) * 6.0).sin() * 0.25;
+                let pz = (h(6) - 0.5) * 3.0 + 0.3;
+                let spin = tt * (3.0 + 4.0 * h(7));
+                let m = sc(&rx(&ry(&at(px, y, pz), spin * 0.7), spin), 0.05, 0.004, 0.032);
+                let col = hsv(h(8), 0.75, 1.0);
+                sc_.lit(CUBE, m, col, 0.35, 0.6);
+            }
+        }
         sc_.env.ground[3] = time;
         for k in 0..2 {
             let o = Opts { glow: glow[k], flash: flash[k], time: time + k as f32 * 1.7, mirror: false };
@@ -3528,6 +3782,51 @@ mod tests {
     }
 
     #[test]
+    fn a_knockdown_falls_lands_and_settles() {
+        let start = mix(&STANCE, &pose_of("hit"), 0.8);
+        let at = |t: f32| knockdown(t, 0.6, &start);
+        // (upright at the blow, tipping over, on the floor within a second and a half)
+        assert!(at(0.0).0[FALL].abs() < 0.01);
+        let falls: Vec<f32> = (0..20).map(|i| -at(i as f32 * 0.05).0[FALL]).collect();
+        assert!(falls.windows(2).take(10).all(|w| w[1] >= w[0]), "{falls:?}");
+        let down = (0..60).map(|i| i as f32 * 0.025).find(|&t| -at(t).0[FALL] >= 1.499).expect("lands");
+        assert!(down > 0.4 && down < 1.5, "down at {down}");
+        // (a bounce: it comes up off the floor a little after landing, then rests)
+        let after: Vec<f32> = (1..30).map(|i| -at(down + i as f32 * 0.01).0[FALL]).collect();
+        assert!(after.iter().any(|&f| f < 1.49));
+        let (rest, slide) = at(4.0);
+        assert!((rest[FALL] + 1.5).abs() < 1e-3);
+        assert!((at(4.5).0[SHL] - rest[SHL]).abs() < 0.01, "the limbs settle");
+        assert!(slide > 0.2 && slide < 1.0);
+        // (the same moment always looks the same)
+        assert_eq!(at(1.234).0, at(1.234).0);
+    }
+
+    #[test]
+    fn the_end_card_counts_each_fighters_fight() {
+        let day = 86400.0;
+        let mut commits: Vec<(f64, &str, &[(&str, u8)])> = Vec::new();
+        for i in 0..30 {
+            let who = if i % 2 == 0 { "ann" } else { "bob" };
+            let files: &[(&str, u8)] = if i % 3 == 0 { &[("a.rs", 1), ("b.rs", 1), ("c.rs", 1)] } else { &[("a.rs", 1)] };
+            commits.push((i as f64 * 2.0 * day, who, files));
+        }
+        let h = hist(&commits);
+        let mut f = Fight::new(0, 1);
+        f.catch_up(&h);
+        f.finish();
+        let st = f.stats();
+        for k in 0..2 {
+            assert!(st[k].moves > 0);
+            assert!(st[k].landed + st[1 - k].blocked <= st[k].attacks);
+            assert_eq!(st[k].rounds, f.state().rounds[k]);
+        }
+        let dealt: u32 = st.iter().map(|s| s.damage).sum();
+        let taken: u32 = st.iter().map(|s| s.taken).sum();
+        assert_eq!(dealt, taken);
+    }
+
+    #[test]
     fn the_body_is_shaded_darker_where_it_closes_in() {
         // (ambient occlusion baked per vertex: the crown open to the sky, the folds closed in)
         let mut look = look_for("Mia Chen", 0);
@@ -3777,7 +4076,8 @@ mod tests {
         g.add_commit(9e5, "claude[bot]", &[("a.rs", 1)]);
         assert!(g.start("ann", "claude[bot]"));
         g.set_done(true);
-        for _ in 0..200 {
+        // (long enough for the whole fight and the final scene)
+        for _ in 0..400 {
             g.advance(0.05);
             g.build(16.0 / 9.0);
             assert!(g.scene.parts.iter().all(|p| p.m.iter().all(|v| v.is_finite())));

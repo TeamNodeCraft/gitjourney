@@ -21,6 +21,8 @@ const ROOM_NAMES = [
 ];
 const KIND = ['round', 'charge', 'punch', 'kick', 'sweep', 'special', 'super', 'final', 'rebase', 'forcepush', 'revert', 'undo', 'hotfix', 'fumble'];
 const KO_EXTRA = 1.8;
+/** When in the final scene (seconds) the end card comes up, and how its rows follow. */
+const CARD_AT = 3.8, ROW_EVERY = 0.16, COUNT_S = 0.7;
 
 let viz = null, arena = null, creating = null, raf = 0, lastT = 0, visible = true;
 let hist = { gen: -1, upTo: 0, done: false, total: 0 };
@@ -213,6 +215,8 @@ function backToPicker() {
   el('gf-pick').hidden = false;
   el('gf-controls').hidden = true;
   el('gf-announce').textContent = '';
+  el('gf-card').hidden = true;
+  card = null;
   el('gf-caption').textContent = '';
   el('gf-wait').hidden = true;
   current = null;
@@ -296,7 +300,7 @@ function announce(h) {
   let text = '', cls = '';
   if (k === 'round') { text = s < 1.1 ? `ROUND ${round}` : s < 1.9 ? 'FIGHT!' : ''; cls = s < 1.1 ? '' : 'go'; }
   else if (ko && s > dur - KO_EXTRA) { text = perfect ? 'PERFECT K.O.' : 'K.O.'; cls = 'ko'; }
-  else if (k === 'final') { text = winner < 0 ? 'DRAW GAME' : `${names[winner]} WINS`; cls = 'win'; }
+  else if (k === 'final') { text = winner < 0 ? 'DRAW GAME' : `${names[winner]} WINS`; cls = s > CARD_AT - 0.4 ? 'win top' : 'win'; }
   else if (k === 'super' && s < 0.6) { text = 'SUPER!'; cls = 'super'; }
   else if (k === 'forcepush' && s < 1.0) { text = 'FORCE PUSH!'; cls = 'ko'; }
   else if (k === 'rebase' && s < 0.7) { text = 'REBASE!'; cls = 'super'; }
@@ -308,6 +312,93 @@ function announce(h) {
   const a = el('gf-announce');
   if (a.textContent !== text) a.textContent = text;
   if (a.className !== cls) a.className = cls;
+}
+
+/** The end card: each fighter's fight in numbers, the better of each in gold. Rows come in one
+ *  after another and count up, on the fight's clock (paused, it waits; scrubbed back, it goes). */
+const CARD_ROWS = [
+  ['Rounds', (s) => s.rounds],
+  ['Knockouts', (s) => s.kos, (s) => (s.perfects ? ` (${s.perfects} perfect)` : '')],
+  ['Damage dealt', (s) => s.damage],
+  ['Damage taken', (s) => s.taken, null, true],
+  ['Blows landed', (s) => s.landed, (s) => (s.attacks ? ` / ${s.attacks} · ${Math.round((100 * s.landed) / s.attacks)}%` : '')],
+  ['Hardest hit', (s) => s.bestHit],
+  ['Best combo', (s) => s.bestCombo, (s) => (s.bestCombo > 1 ? ' hits' : '')],
+  ['Blocked', (s) => s.blocked],
+  ['Files overwritten', (s) => s.files],
+  ['Force pushes', (s) => s.forcePushes, null, false, true],
+  ['Rebases', (s) => s.rebases, null, false, true],
+  ['Reverts', (s) => s.reverts, null, false, true],
+  ['Supers', (s) => s.supers, null, false, true],
+  ['Healed', (s) => s.healed, null, false, true],
+  ['Fumbles', (s) => s.fumbles, null, true, true],
+  ['Score', (s) => s.score],
+  ['Commits', (s) => s.commits],
+];
+let card = null; // { index, stats, rows, winner }
+function endCard(h) {
+  const [i, , s, , kind, , , , , , , , winner] = h;
+  const box = el('gf-card');
+  if (KIND[kind] !== 'final' || s < CARD_AT) {
+    if (!box.hidden) { box.hidden = true; box.replaceChildren(); card = null; }
+    return;
+  }
+  if (!card || card.index !== i) {
+    let stats;
+    try { stats = JSON.parse(arena.final_stats()); } catch { stats = []; }
+    if (stats.length !== 2) return;
+    // (rows with nothing on either side are left out: no rebases, no row)
+    const rows = CARD_ROWS.filter(([, get, , , minor]) => !minor || get(stats[0]) || get(stats[1]));
+    box.replaceChildren();
+    const head = document.createElement('h4');
+    head.textContent = 'FIGHT STATS';
+    box.append(head);
+    const names2 = [label(names[0]), label(names[1])];
+    const top = document.createElement('div');
+    top.className = 'gf-row head on';
+    for (const [j, t] of [[0, names2[0]], [-1, 'vs'], [1, names2[1]]]) {
+      const c = document.createElement('span');
+      c.textContent = t;
+      if (j >= 0 && winner >= 0) c.className = j === winner ? 'won' : 'lost';
+      top.append(c);
+    }
+    box.append(top);
+    const made = rows.map(([name, get, extra, lowWins, minor]) => {
+      const row = document.createElement('div');
+      row.className = `gf-row${minor ? ' minor' : ''}`;
+      const v = [get(stats[0]), get(stats[1])];
+      const best = v[0] === v[1] ? -1 : (v[0] > v[1]) !== !!lowWins ? 0 : 1;
+      const cells = [0, 1].map((k) => {
+        const c = document.createElement('span');
+        const b = document.createElement('b');
+        if (k === best) b.className = 'best';
+        const x = document.createElement('small');
+        x.textContent = extra ? extra(stats[k]) : '';
+        c.append(b, x);
+        return { c, b, x };
+      });
+      const mid = document.createElement('span');
+      mid.textContent = name;
+      row.append(cells[0].c, mid, cells[1].c);
+      box.append(row);
+      return { row, cells, v };
+    });
+    const foot = document.createElement('div');
+    foot.className = 'gf-foot';
+    foot.textContent = caption(h);
+    box.append(foot);
+    card = { index: i, rows: made, foot };
+    box.hidden = false;
+  }
+  const t = s - CARD_AT;
+  card.rows.forEach(({ row, cells, v }, j) => {
+    const at = 0.25 + j * ROW_EVERY;
+    row.classList.toggle('on', t >= at);
+    const k = Math.min(1, Math.max(0, (t - at) / COUNT_S));
+    const e = 1 - (1 - k) ** 3;
+    cells.forEach(({ b }, n) => { const shown = fmt.format(Math.round(v[n] * e)); if (b.textContent !== shown) b.textContent = shown; });
+  });
+  card.foot.classList.toggle('on', t >= 0.25 + card.rows.length * ROW_EVERY + 0.3);
 }
 
 function frame(now) {
@@ -334,6 +425,7 @@ function frame(now) {
     el('gf-round').textContent = `ROUND ${h[18 + 8] ?? round}`;
     if (shownCaption !== i) { shownCaption = i; el('gf-caption').textContent = caption(h); }
     announce(h);
+    endCard(h);
     el('gf-wait').hidden = !waiting;
     if (over && !arena.playing()) syncPlay();
   }

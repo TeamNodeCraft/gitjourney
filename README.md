@@ -121,7 +121,17 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   its subject; reverting your own is an **undo** that heals), **hotfix** (hotfix, urgent, critical,
   security: heals), **oops** ("fix typo", "oops", "fixup!", "forgot…": a stumble that costs a
   little), and **combos** (attacks with no reply between, within 30 minutes: each hit harder). Points come from commits and hits; a K.O. wins
-  a round, and the history's end decides on rounds, then points. Rust throughout:
+  a round, and the history's end decides on rounds, then points. A knockdown is physics: the
+  body tips back over its heels under gravity, the knees giving way, lands on its back, bounces
+  and settles, the feet sliding back under friction, the arms, legs and head lagging behind and
+  flopping on impact (damped springs); integrated from the blow each time, so scrubbing to any
+  moment shows the same fall. The final bell is a scene of its own: the loser goes down (or stays
+  down), a winner who was down gets up; the room dims and a spotlight comes up on them, the
+  camera swings round low to their front, confetti comes down, they raise a fist, pump it, hop;
+  then the fight's stats come up beside them, row by row, counting up, the better of each in
+  gold (rounds, knockouts, damage dealt and taken, blows landed and the hit rate, the hardest
+  hit, the best combo, blocks, files overwritten, force pushes, rebases, reverts, supers, healing,
+  fumbles, score, commits). Rust throughout:
   `core/src/fighter.rs` holds the rules (plain functions of the history, tested; the same
   history gives the same fight, so the scrubber jumps anywhere), the fight's playback and each
   frame's scene (the fighters' poses, the rooms, the effects), and `viz/src/arena.rs` draws it
