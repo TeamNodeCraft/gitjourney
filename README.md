@@ -66,8 +66,15 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   "jenkins"…) fights as a humanoid robot (shells in two paints over metal actuators, and one of
   four heads: a helmet with a visor, one big eye, a box with two eyes, a glass dome), marked 🤖; one near the top of the history's leaderboard (top 3, or a tenth of the
   commits) is an elite chrome battle endoskeleton with red eyes, marked 🦾; an "Agent …" wears a
-  black suit and sunglasses (🕶️). The bodies are smooth tapered limbs with muscles, hands and
-  faces; skin and metal have their own shading (light under the skin; chrome's reflections).
+  black suit and sunglasses (🕶️). A human's body is one skinned mesh, made for their look
+  (`core/src/fighter_body.rs`): in sections (the torso, each arm, each leg, the head), each a set
+  of shapes on the skeleton's bones (tapered limbs, muscles, the skull, jaw, nose, lips, ears,
+  hair, beards) blended by their signed distances and meshed (surface nets, the head finer); the
+  sections overlap at the shoulders and hips rather than webbing. Clothing is the surface's colour;
+  every vertex is weighted to its nearest bones and the GPU deforms it from the same skeleton the
+  poses and the IK drive. Hard things stay rigid on their bones: shoes (on an ankle joint that
+  keeps them flat on the floor), gloves, belts, glasses, headwear; robots altogether. Skin and
+  metal have their own shading (light under the skin; chrome's reflections).
   They move like fighters: feet planted by inverse kinematics (a two-bone solve per leg; the
   hips drop where a foot couldn't reach), a walking gait where they move (each foot planted 60%
   of the cycle, the body rising over it and dipping when both are down), bobbing and weaving and

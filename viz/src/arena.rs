@@ -10,7 +10,7 @@
 //! with `add_commit`, starts a fight, and calls `frame(dt)` from requestAnimationFrame; the HUD
 //! (bars, names, announcer) is HTML over the canvas, from `hud()`.
 
-use gitjourney_core::fighter::{Game, Kind, Part, MESHES, ROOMS};
+use gitjourney_core::fighter::{Game, Kind, Part, SkinVert, BONE_SLOTS, MESHES, ROOMS};
 use wasm_bindgen::prelude::*;
 
 const SHADER: &str = r#"
@@ -67,6 +67,53 @@ fn vs(i: VI) -> VO {
     o.color = i.color;
     o.p = i.p;
     o.l = pos;
+    return o;
+}
+
+// the skinned bodies: each vertex follows up to four bones (their pose × their bind pose⁻¹)
+@group(1) @binding(0) var<uniform> bones: array<mat4x4<f32>, 32>;
+
+struct SI {
+    @location(0) pos: vec3<f32>,
+    @location(1) nor: vec3<f32>,
+    @location(2) col: vec4<f32>,
+    @location(3) bi: vec4<f32>,
+    @location(4) bw: vec4<f32>,
+    @location(5) m0: vec4<f32>,
+    @location(6) m1: vec4<f32>,
+    @location(7) m2: vec4<f32>,
+    @location(8) m3: vec4<f32>,
+    @location(9) color: vec4<f32>,
+    @location(10) p: vec4<f32>,
+};
+
+@vertex
+fn vs_skin(i: SI) -> VO {
+    let base = i32(i.p.w + 0.5);
+    let sk = bones[base + i32(i.bi.x + 0.5)] * i.bw.x + bones[base + i32(i.bi.y + 0.5)] * i.bw.y
+        + bones[base + i32(i.bi.z + 0.5)] * i.bw.z + bones[base + i32(i.bi.w + 0.5)] * i.bw.w;
+    let lp = sk * vec4<f32>(i.pos, 1.0);
+    let ln = (sk * vec4<f32>(i.nor, 0.0)).xyz;
+    let m = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
+    let w = m * lp;
+    let c0 = i.m0.xyz; let c1 = i.m1.xyz; let c2 = i.m2.xyz;
+    let cof = mat3x3<f32>(cross(c1, c2), cross(c2, c0), cross(c0, c1));
+    let det = dot(c0, cross(c1, c2));
+    var o: VO;
+    o.pos = u.vp * w;
+    o.w = w.xyz;
+    o.n = cof * ln * select(-1.0, 1.0, det >= 0.0);
+    o.color = vec4<f32>(i.col.rgb * i.color.rgb, 1.0);
+    // (the vertex's material: cloth, skin, hair, shiny cloth, wool)
+    let code = i.col.a;
+    var mode = 0.0;
+    var spec = 0.06;
+    if (code > 0.5 && code < 1.5) { mode = 6.0; spec = 0.4; }
+    else if (code > 1.5 && code < 2.5) { spec = 0.5; }
+    else if (code > 2.5 && code < 3.5) { spec = 0.45; }
+    else if (code > 3.5) { spec = 0.08; }
+    o.p = vec4<f32>(i.p.x, mode, spec, 0.0);
+    o.l = lp.xyz;
     return o;
 }
 
@@ -410,6 +457,13 @@ pub struct Arena {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipelines: [wgpu::RenderPipeline; 3],
+    /// the skinned bodies: their pipeline, the bones' buffer and bind group, each fighter's body
+    /// on the GPU (its look's key, vertices, triangles), and their draws' instances
+    skin_pipeline: wgpu::RenderPipeline,
+    bones: wgpu::Buffer,
+    bones_group: wgpu::BindGroup,
+    skin_gpu: [Option<(u64, wgpu::Buffer, wgpu::Buffer, u32)>; 2],
+    skin_instances: wgpu::Buffer,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     vertices: wgpu::Buffer,
@@ -526,12 +580,47 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
         alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
     };
     let pipelines = [pipeline(None, true, "opaque"), pipeline(Some(wgpu::BlendState::ALPHA_BLENDING), false, "blended"), pipeline(Some(additive), false, "glows")];
+    // the skinned bodies' pipeline: bones in a second bind group
+    let bones = device.create_buffer(&wgpu::BufferDescriptor { label: Some("bones"), size: (2 * BONE_SLOTS * 64) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let bones_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("bones"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        }],
+    });
+    let bones_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("bones"), layout: &bones_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: bones.as_entire_binding() }] });
+    let skin_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("skin"), bind_group_layouts: &[&layout, &bones_layout], push_constant_ranges: &[] });
+    let skin_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
+    let skin_part_attrs = wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4];
+    let skin_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("skin"),
+        layout: Some(&skin_layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_skin"),
+            compilation_options: Default::default(),
+            buffers: &[
+                wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<SkinVert>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &skin_attrs },
+                wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Part>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &skin_part_attrs },
+            ],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState { format: depth_format, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::LessEqual, stencil: Default::default(), bias: Default::default() }),
+        multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+        fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+        multiview: None,
+        cache: None,
+    });
+    let skin_instances = instance_buffer(&device, 8);
     let (verts, mesh_ranges) = meshes();
     let vertices = device.create_buffer(&wgpu::BufferDescriptor { label: Some("meshes"), size: (verts.len() * 24) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     queue.write_buffer(&vertices, 0, bytes_of(&verts));
     let capacity = 4096;
     let instances = instance_buffer(&device, capacity);
-    Ok(Arena { game: Game::new(), surface, device, queue, config, pipelines, uniforms, bind_group, vertices, mesh_ranges, instances, capacity, samples, targets: None, backend, dpr: 1.0, problem })
+    Ok(Arena { game: Game::new(), surface, device, queue, config, pipelines, skin_pipeline, bones, bones_group, skin_gpu: [None, None], skin_instances, uniforms, bind_group, vertices, mesh_ranges, instances, capacity, samples, targets: None, backend, dpr: 1.0, problem })
 }
 
 #[wasm_bindgen]
@@ -695,6 +784,28 @@ impl Arena {
         if !scene.parts.is_empty() {
             self.queue.write_buffer(&self.instances, 0, bytes_of(&scene.parts));
         }
+        // the skinned bodies: each fighter's uploaded when their look changes; the bones and the
+        // draws every frame
+        for k in 0..2 {
+            match &scene.skin_meshes[k] {
+                None => self.skin_gpu[k] = None,
+                Some(mesh) if self.skin_gpu[k].as_ref().map(|g| g.0) != Some(mesh.key) => {
+                    let vb = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("body"), size: (mesh.verts.len() * std::mem::size_of::<SkinVert>()).max(4) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                    self.queue.write_buffer(&vb, 0, bytes_of(&mesh.verts));
+                    let ib = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("body triangles"), size: ((mesh.indices.len() * 4 + 3) & !3).max(4) as u64, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                    self.queue.write_buffer(&ib, 0, bytes_of(&mesh.indices));
+                    self.skin_gpu[k] = Some((mesh.key, vb, ib, mesh.indices.len() as u32));
+                }
+                _ => {}
+            }
+        }
+        if scene.bones.len() >= 2 * BONE_SLOTS {
+            self.queue.write_buffer(&self.bones, 0, bytes_of(&scene.bones[..2 * BONE_SLOTS]));
+        }
+        let skin_parts: Vec<Part> = scene.skins.iter().take(8).map(|s| s.1).collect();
+        if !skin_parts.is_empty() {
+            self.queue.write_buffer(&self.skin_instances, 0, bytes_of(&skin_parts));
+        }
         let size = (self.config.width, self.config.height);
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
             let tex = |format: wgpu::TextureFormat, label: &str| {
@@ -768,6 +879,21 @@ impl Arena {
                     }
                     let (v0, vn) = self.mesh_ranges[mesh];
                     pass.draw(v0..v0 + vn, first..first + count);
+                }
+                if k == 0 && !skin_parts.is_empty() {
+                    // (the skinned bodies, among the opaque things)
+                    pass.set_pipeline(&self.skin_pipeline);
+                    pass.set_bind_group(1, &self.bones_group, &[]);
+                    pass.set_vertex_buffer(1, self.skin_instances.slice(..));
+                    for (j, (slot, _)) in scene.skins.iter().take(8).enumerate() {
+                        if let Some((_, vb, ib, n)) = &self.skin_gpu[*slot] {
+                            pass.set_vertex_buffer(0, vb.slice(..));
+                            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..*n, 0, j as u32..j as u32 + 1);
+                        }
+                    }
+                    pass.set_vertex_buffer(0, self.vertices.slice(..));
+                    pass.set_vertex_buffer(1, self.instances.slice(..));
                 }
             }
         }

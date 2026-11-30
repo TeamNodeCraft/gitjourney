@@ -757,6 +757,12 @@ pub struct Scene {
     /// the damage number: clip x, y, its age (0..1; above 1 none) and the damage
     pub dmg: [f32; 4],
     buckets: [[Vec<Part>; MESHES]; 3],
+    /// the human fighters' skinned bodies (made for their looks), the bones that deform them
+    /// (BONE_SLOTS a fighter), and their draws: (whose body, its placing, colour and glow; p.w is
+    /// the first of its bones)
+    pub skin_meshes: [Option<std::rc::Rc<SkinMesh>>; 2],
+    pub bones: Vec<M4>,
+    pub skins: Vec<(usize, Part)>,
     right: V3,
     up: V3,
 }
@@ -1065,27 +1071,34 @@ struct Opts {
     mirror: bool,
 }
 
-/// A fighter's skeleton in the pose: the frames the body parts hang from. Each limb frame sits at
-/// its joint with local -y running down the bone and +x forward.
+/// A fighter's skeleton in the pose: the frames the body parts hang from (in the world). Each limb
+/// frame sits at its joint with local -y running down the bone and +x forward; a foot's frame sits
+/// at the ankle, flat to the floor while the foot is down. `local` are the same bones before the
+/// fighter's place in the world (`place`: where they stand, which way they face, the reflection):
+/// what the skinned body is deformed by.
 struct Rig {
     hip: M4,
     torso: M4,
     head: M4,
     /// thigh (at the hip joint) and shin (at the knee), left then right
     legs: [(M4, M4); 2],
+    /// the feet, at the ankles
+    feet: [M4; 2],
     /// upper arm (at the shoulder) and forearm (at the elbow), left then right
     arms: [(M4, M4); 2],
     /// which side each limb is on (-1 left, 1 right: the z of its joint)
     side: [f32; 2],
+    local: [M4; BONES],
+    place: M4,
 }
 
-fn rig(k: usize, x: f32, pose: &Pose, o: &Opts, height: f32) -> Rig {
-    let face = if k == 0 { 1.0 } else { -1.0 };
-    let bob = (o.time * 4.0).sin() * 0.025 * (1.0 - pose[FALL].abs().min(1.0));
+/// The skeleton's bones for a pose, relative to where the fighter stands: hip, torso, head, then
+/// each leg's thigh, shin and foot, then each arm's upper arm and forearm (see the B_ constants).
+/// A foot lies flat while it's near the floor, and follows the shin when the leg is raised.
+fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
+    let bob = (rig_time * 4.0).sin() * 0.025 * (1.0 - pose[FALL].abs().min(1.0));
     let hip_y = 0.98 - pose[CROUCH] * 0.5 + pose[Y] + bob;
-    let mut root = if o.mirror { sc(&I4, 1.0, -1.0, 1.0) } else { I4 };
-    root = tr(&root, x, 0.0, 0.0);
-    root = sc(&root, face * height, height, height); // (local +x is forward; their height)
+    let mut root = sc(&I4, height, height, height);
     if pose[FALL] != 0.0 {
         let f = pose[FALL].abs() / 1.5;
         root = tr(&root, -0.45 * f, 0.1 * f, 0.0);
@@ -1093,23 +1106,45 @@ fn rig(k: usize, x: f32, pose: &Pose, o: &Opts, height: f32) -> Rig {
     }
     let hip = tr(&root, 0.0, hip_y, 0.0);
     let torso = ry(&rz(&hip, -pose[LEAN]), pose[TWIST]);
-    let leg = |z: f32, h: f32, kn: f32| {
-        let m = rz(&tr(&hip, 0.0, 0.0, z), h);
-        let m2 = rz(&tr(&m, 0.0, -0.44, 0.0), kn);
-        (m, m2)
-    };
-    let arm = |z: f32, sh: f32, el: f32| {
-        let m = rz(&tr(&torso, 0.0, 0.58, z), sh);
-        let m2 = rz(&tr(&m, 0.0, -0.29, 0.0), el);
-        (m, m2)
-    };
+    let mut b = [I4; BONES];
+    b[B_HIP] = hip;
+    b[B_TORSO] = torso;
+    b[B_HEAD] = tr(&torso, 0.03, 0.84, 0.0);
+    for (i, (z, hi, ki)) in [(-0.12f32, HIPL, KNL), (0.12, HIPR, KNR)].into_iter().enumerate() {
+        let (h, kn) = (pose[hi], pose[ki]);
+        let thigh = rz(&tr(&hip, 0.0, 0.0, z), h);
+        let shin = rz(&tr(&thigh, 0.0, -THIGH, 0.0), kn);
+        let above = hip_y + ankle_at(h, kn).1 - ANKLE_UP;
+        let flat = 1.0 - ((above - 0.08) / 0.2).clamp(0.0, 1.0);
+        b[B_THIGH[i]] = thigh;
+        b[B_SHIN[i]] = shin;
+        b[B_FOOT[i]] = rz(&tr(&shin, 0.0, -SHIN, 0.0), -(h + kn) * flat);
+    }
+    for (i, (z, si, ei)) in [(-0.29f32, SHL, ELL), (0.29, SHR, ELR)].into_iter().enumerate() {
+        let upper = rz(&tr(&torso, 0.0, 0.58, z), pose[si]);
+        b[B_UPPER[i]] = upper;
+        b[B_FORE[i]] = rz(&tr(&upper, 0.0, -0.29, 0.0), pose[ei]);
+    }
+    b
+}
+
+fn rig(k: usize, x: f32, pose: &Pose, o: &Opts, height: f32) -> Rig {
+    let face = if k == 0 { 1.0 } else { -1.0 };
+    let mut place = if o.mirror { sc(&I4, 1.0, -1.0, 1.0) } else { I4 };
+    place = tr(&place, x, 0.0, 0.0);
+    place = sc(&place, face, 1.0, 1.0); // (local +x is forward)
+    let local = rig_bones(pose, o.time, height);
+    let w = |i: usize| mul(&place, &local[i]);
     Rig {
-        hip,
-        torso,
-        head: tr(&torso, 0.03, 0.84, 0.0),
-        legs: [leg(-0.12, pose[HIPL], pose[KNL]), leg(0.12, pose[HIPR], pose[KNR])],
-        arms: [arm(-0.29, pose[SHL], pose[ELL]), arm(0.29, pose[SHR], pose[ELR])],
+        hip: w(B_HIP),
+        torso: w(B_TORSO),
+        head: w(B_HEAD),
+        legs: [(w(B_THIGH[0]), w(B_SHIN[0])), (w(B_THIGH[1]), w(B_SHIN[1]))],
+        feet: [w(B_FOOT[0]), w(B_FOOT[1])],
+        arms: [(w(B_UPPER[0]), w(B_FORE[0])), (w(B_UPPER[1]), w(B_FORE[1]))],
         side: [-1.0, 1.0],
+        local,
+        place,
     }
 }
 
@@ -1179,13 +1214,31 @@ impl Pen<'_> {
     }
 }
 
+/// The foot frame of the leg whose shin frame is `shin`.
+fn foot_of(r: &Rig, shin: &M4) -> M4 {
+    if *shin == r.legs[0].1 { r.feet[0] } else { r.feet[1] }
+}
+
 fn world(m: &M4, p: V3) -> V3 {
     [m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13], m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]]
 }
 
 fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &Look) {
     let r = rig(k, x, pose, o, if look.elite { 1.05 } else { look.height });
-    let mut pen = Pen { s, glow: o.glow + o.flash, dim: if o.mirror { 0.55 } else { 1.0 } };
+    let dim = if o.mirror { 0.55 } else { 1.0 };
+    if !look.elite && !look.robot {
+        // the skinned body: its bones (pose × bind pose⁻¹), and a draw of it where they stand
+        if let Some(mesh) = s.skin_meshes[k].clone() {
+            if s.bones.len() < 2 * BONE_SLOTS {
+                s.bones.resize(2 * BONE_SLOTS, I4);
+            }
+            for i in 0..BONES {
+                s.bones[k * BONE_SLOTS + i] = mul(&r.local[i], &mesh.bind_inv[i]);
+            }
+            s.skins.push((k, Part { m: r.place, color: [dim, dim, dim, 1.0], p: [o.glow + o.flash, 0.0, 0.0, (k * BONE_SLOTS) as f32] }));
+        }
+    }
+    let mut pen = Pen { s, glow: o.glow + o.flash, dim };
     if look.elite {
         draw_endo(&mut pen, &r, o, look);
     } else if look.robot {
@@ -1195,23 +1248,18 @@ fn draw_fighter(s: &mut Scene, k: usize, x: f32, pose: &Pose, o: &Opts, look: &L
     }
 }
 
-/// A fighter: anatomy from smooth tapered limbs, skin with its own soft shading, a face, hands;
-/// dressed in their outfit (or, for an agent, a black suit), with their hair, facial hair, glasses
-/// and headwear.
+/// A human fighter's hard parts, over their skinned body (see fighter_body.rs): shoes and boots on
+/// the feet, gloves or wraps or fists, the belt and lapels and the other details of their outfit
+/// (a suit's shirt and tie), eyes and brows, glasses or sunglasses, hair spikes, headwear.
 fn draw_human(p: &mut Pen, r: &Rig, o: &Opts, look: &Look, k: usize) {
     let suit = look.agent;
     let b = look.bulk;
-    // 99: the suit
     let outfit = if suit { 99 } else { look.outfit };
     let skin = mat(look.skin, SKIN, 0.4);
-    let lip = mat([look.skin[0] * 0.8 + 0.06, look.skin[1] * 0.55, look.skin[2] * 0.55], SKIN, 0.6);
-    let (top, bottom) = match outfit {
-        99 => (mat([0.014, 0.014, 0.017], LIT, 0.08), mat([0.014, 0.014, 0.017], LIT, 0.08)),
-        0 | 1 => (mat(look.gi, LIT, 0.06), mat(look.gi, LIT, 0.06)),
-        2 => (mat(look.top, LIT, 0.1), mat(look.bottom, LIT, 0.08)),
-        3 => (mat(look.top, LIT, 0.05), mat(look.bottom, LIT, 0.12)),
-        4 => (skin, mat(look.bottom, LIT, 0.7)),
-        _ => (mat(look.gi, LIT, 0.4), mat(look.gi, LIT, 0.4)),
+    let top = match outfit {
+        99 => mat([0.014, 0.014, 0.017], LIT, 0.08),
+        0 | 1 | 5 => mat(look.gi, LIT, 0.06),
+        _ => mat(look.top, LIT, 0.05),
     };
     let trim = if suit { mat([0.8, 0.8, 0.78], LIT, 0.2) } else { mat(look.trim, LIT, 0.1) };
     let hair = mat(if suit { [0.02, 0.016, 0.014] } else { look.hair }, LIT, 0.55);
@@ -1219,7 +1267,6 @@ fn draw_human(p: &mut Pen, r: &Rig, o: &Opts, look: &Look, k: usize) {
     let black = mat([0.006, 0.006, 0.007], METAL, 1.0);
     let accent = Mat { glow: 0.2, ..mat(look.accent, LIT, 0.6) };
     let white = mat([0.8, 0.8, 0.78], LIT, 0.3);
-    // (how loose the trousers are)
     let wf = match outfit {
         99 => 0.82,
         3 => 0.86,
@@ -1227,89 +1274,58 @@ fn draw_human(p: &mut Pen, r: &Rig, o: &Opts, look: &Look, k: usize) {
         _ => 1.0,
     } * b;
 
-    // legs
+    // the feet: shoes, trainers or boots on the ankle joint (flat on the floor while planted)
     for (i, &(m, m2)) in r.legs.iter().enumerate() {
         let z = r.side[i];
-        if outfit == 4 {
-            // trunks to mid-thigh, bare legs, high boxing boots
-            p.seg(&m, 0.0, -0.44, 0.23 * b, 0.15 * b, 1.0, skin);
-            p.el(&m, [0.02, -0.18, 0.0], [0.2 * b, 0.28, 0.2 * b], skin);
-            p.seg(&m, 0.0, -0.2, 0.27 * b, 0.25 * b, 1.0, bottom);
-            p.seg(&m2, 0.0, -0.4, 0.14 * b, 0.1 * b, 1.0, skin);
-            p.el(&m2, [-0.025, -0.12, 0.0], [0.14 * b, 0.22, 0.13 * b], skin);
-            p.seg(&m2, -0.26, -0.44, 0.13, 0.12, 1.0, mat([0.03, 0.03, 0.035], LIT, 0.5));
-            p.el(&m2, [0.07, -0.47, 0.0], [0.28, 0.1, 0.13], mat([0.03, 0.03, 0.035], LIT, 0.5));
-            continue;
-        }
-        p.seg(&m, 0.0, -0.44, 0.25 * wf, 0.17 * wf, 1.0, bottom);
-        p.el(&m, [0.02, -0.17, 0.0], [0.24 * wf, 0.3, 0.23 * wf], bottom); // (the thigh under the cloth)
+        let f = r.feet[i];
         match outfit {
-            0 | 1 | 2 => p.seg(&m2, 0.0, -0.36, 0.18 * b, 0.2 * b, 1.0, bottom), // (loose, to the ankle)
-            _ => p.seg(&m2, 0.0, -0.4, 0.16 * wf, 0.13 * wf, 1.0, bottom),
+            99 => {
+                p.el(&f, [0.07, -0.025, 0.0], [0.29, 0.1, 0.12], black);
+                p.bx(&f, [0.07, -0.062, 0.0], [0.28, 0.016, 0.11], mat([0.02, 0.015, 0.01], LIT, 0.2));
+            }
+            0 | 1 => {}
+            4 => {
+                let boot = mat([0.03, 0.03, 0.035], LIT, 0.5);
+                p.seg(&m2, -0.26, -0.44, 0.13, 0.12, 1.0, boot);
+                p.el(&f, [0.07, -0.025, 0.0], [0.28, 0.1, 0.13], boot);
+            }
+            _ => {
+                let upper = if outfit == 3 { white } else { mat(shade(look.top, 0.7), LIT, 0.3) };
+                p.el(&f, [0.07, -0.02, 0.0], [0.3, 0.11, 0.135], upper);
+                p.bx(&f, [0.07, -0.0575, 0.0], [0.3, 0.025, 0.13], white);
+                p.bx(&f, [0.06, -0.025, 0.0], [0.12, 0.02, 0.14], accent);
+            }
         }
         if outfit == 2 {
             p.bx(&m, [0.0, -0.24, z * 0.12 * wf], [0.12, 0.13, 0.03], mat(shade(look.bottom, 0.8), LIT, 0.05)); // (a cargo pocket)
         }
         if outfit == 5 {
             for mm in [&m, &m2] {
-                p.bx(mm, [0.0, -0.2, z * 0.105 * wf], [0.03, 0.4, 0.012], trim); // (the stripes)
-            }
-        }
-        match outfit {
-            99 => {
-                p.el(&m2, [0.07, -0.47, 0.0], [0.29, 0.1, 0.12], black);
-                p.bx(&m2, [0.07, -0.515, 0.0], [0.28, 0.02, 0.11], mat([0.02, 0.015, 0.01], LIT, 0.2));
-            }
-            0 | 1 => {
-                // barefoot
-                p.seg(&m2, -0.36, -0.44, 0.075, 0.07, 1.0, skin);
-                p.el(&m2, [0.07, -0.475, 0.0], [0.25, 0.075, 0.11], skin);
-                p.el(&m2, [-0.025, -0.47, 0.0], [0.09, 0.08, 0.085], skin);
-                p.el(&m2, [0.185, -0.488, 0.0], [0.06, 0.045, 0.1], skin);
-            }
-            _ => {
-                // trainers: the upper, a white sole, a stripe in the player's colour
-                let upper = if outfit == 3 { white } else { mat(shade(look.top, 0.7), LIT, 0.3) };
-                p.el(&m2, [0.07, -0.465, 0.0], [0.3, 0.12, 0.135], upper);
-                p.bx(&m2, [0.07, -0.515, 0.0], [0.3, 0.035, 0.13], white);
-                p.bx(&m2, [0.06, -0.47, 0.0], [0.12, 0.02, 0.14], accent);
+                p.bx(mm, [0.0, -0.2, z * 0.1 * wf], [0.03, 0.4, 0.012], trim); // (the stripes)
             }
         }
     }
-    // the body
-    let (h, t) = (&r.hip, &r.torso);
-    p.el(h, [0.0, 0.02, 0.0], [0.29 * b, 0.24, 0.4 * b], bottom);
-    // (a V: the waist narrower than the chest)
-    p.put_t(CYL, t, [-0.005, 0.36, 0.0], [0.27 * b, 0.56, 0.44 * b], 0.28, top);
-    p.el(t, [-0.01, 0.47, 0.0], [0.29 * b, 0.32, 0.47 * b], top);
-    p.el(t, [-0.02, 0.62, 0.0], [0.19 * b, 0.12, 0.42 * b], top);
-    if b > 1.12 {
-        p.el(t, [0.05, 0.2, 0.0], [0.24 * b, 0.27, 0.36 * b], top); // (a belly)
-    }
+    // the outfit's details
+    let t = &r.torso;
     match outfit {
         99 => {
             // shirt, thin tie, lapels, a pocket square in the side's colour, a buckle
-            p.el(t, [0.09, 0.5, 0.0], [0.18, 0.26, 0.17], trim);
+            p.el(t, [0.1, 0.5, 0.0], [0.18, 0.26, 0.17], trim);
             let tie = mat([0.008, 0.008, 0.01], LIT, 0.8);
-            p.bx(&rz(&tr(t, 0.178, 0.46, 0.0), -0.12), [0.0; 3], [0.02, 0.3, 0.045], tie);
-            p.el(t, [0.17, 0.6, 0.0], [0.04, 0.04, 0.05], tie);
+            p.bx(&rz(&tr(t, 0.188, 0.46, 0.0), -0.12), [0.0; 3], [0.02, 0.3, 0.045], tie);
+            p.el(t, [0.18, 0.6, 0.0], [0.04, 0.04, 0.05], tie);
             for z in [-0.1f32, 0.1] {
-                p.bx(&rx(&tr(t, 0.155, 0.5, z), z.signum() * 0.25), [0.0; 3], [0.03, 0.3, 0.06], top);
+                p.bx(&rx(&tr(t, 0.162, 0.5, z), z.signum() * 0.25), [0.0; 3], [0.03, 0.3, 0.06], top);
             }
-            p.bx(t, [0.155, 0.56, -0.18], [0.02, 0.04, 0.07], accent);
+            p.bx(t, [0.16, 0.56, -0.18], [0.02, 0.04, 0.07], accent);
             p.el(t, [0.03, 0.66, 0.0], [0.17, 0.08, 0.17], trim);
             p.bx(t, [0.13, 0.08, 0.0], [0.02, 0.035, 0.05], mat([0.7, 0.7, 0.72], METAL, 1.0));
         }
         0 | 1 => {
-            // the gi: crossed lapels, the chest showing (more of it without sleeves); belt and knot
+            // the gi's lapels; belt and knot
             let open = if outfit == 0 { 1.0 } else { 0.6 };
             for z in [-0.085f32, 0.085] {
-                p.el(t, [0.085 * b, 0.5, z * b], [0.12 * open, 0.14 * open, 0.15 * open], skin);
-                p.bx(&rx(&tr(t, 0.135 * b, 0.42, z * 0.9 * open), -z.signum() * 0.42), [0.0; 3], [0.03, 0.42, 0.05], trim);
-            }
-            p.el(t, [0.1 * b, 0.43, 0.0], [0.09 * open, 0.22 * open, 0.1 * open], skin);
-            if outfit == 0 {
-                p.el(t, [0.105 * b, 0.31, 0.0], [0.07, 0.12, 0.08], skin);
+                p.bx(&rx(&tr(t, 0.142 * b, 0.42, z * 0.9 * open), -z.signum() * 0.42), [0.0; 3], [0.03, 0.42, 0.05], trim);
             }
             p.el(t, [0.0, 0.08, 0.0], [0.29 * b, 0.08, 0.37 * b], belt);
             let sway = (o.time * 5.0 + k as f32).sin() * 0.15;
@@ -1318,192 +1334,100 @@ fn draw_human(p: &mut Pen, r: &Rig, o: &Opts, look: &Look, k: usize) {
             }
             p.el(t, [0.155 * b, 0.08, 0.0], [0.05, 0.06, 0.07], belt);
         }
-        2 => {
-            // a tank top: the neckline; a belt for the cargo trousers
-            p.el(t, [0.1 * b, 0.58, 0.0], [0.1, 0.12, 0.16], skin);
-            p.el(t, [0.0, 0.06, 0.0], [0.28 * b, 0.05, 0.4 * b], mat([0.05, 0.03, 0.02], LIT, 0.4));
-        }
+        2 => p.el(t, [0.0, 0.06, 0.0], [0.28 * b, 0.05, 0.4 * b], mat([0.05, 0.03, 0.02], LIT, 0.4)),
         3 => {
             // a hoodie: the hood behind the neck, the front pocket, drawstrings
             p.el(t, [-0.1, 0.66, 0.0], [0.2, 0.15, 0.36], top);
-            p.bx(t, [0.13 * b, 0.22, 0.0], [0.03, 0.14, 0.26], mat(shade(look.top, 0.85), LIT, 0.05));
+            p.bx(t, [0.135 * b, 0.22, 0.0], [0.03, 0.14, 0.26], mat(shade(look.top, 0.85), LIT, 0.05));
             for z in [-0.04f32, 0.04] {
-                p.cy(t, [0.15 * b, 0.53, z], [0.012, 0.16, 0.012], white);
+                p.cy(t, [0.155 * b, 0.53, z], [0.012, 0.16, 0.012], white);
             }
         }
-        4 => {
-            // bare-chested: pecs, abs, a waistband
-            for z in [-0.085f32, 0.085] {
-                p.el(t, [0.09 * b, 0.5, z * b], [0.13, 0.13, 0.16], skin);
-                for row in 0..3 {
-                    p.el(t, [0.11 * b, 0.36 - row as f32 * 0.07, z * 0.5], [0.05, 0.06, 0.07], skin);
-                }
-            }
-            p.cy(t, [0.0, 0.04, 0.0], [0.31 * b, 0.07, 0.42 * b], trim);
-        }
+        4 => p.cy(t, [0.0, 0.04, 0.0], [0.31 * b, 0.07, 0.42 * b], trim),
         _ => {
-            // a tracksuit top: zip, collar
-            p.bx(t, [0.14 * b, 0.36, 0.0], [0.02, 0.5, 0.025], trim);
+            p.bx(t, [0.145 * b, 0.36, 0.0], [0.02, 0.5, 0.025], trim);
             p.cy(t, [0.02, 0.66, 0.0], [0.2, 0.07, 0.22], top);
         }
     }
-    p.el(t, [0.01, 0.7, 0.0], [0.12 * b.sqrt(), 0.16, 0.12 * b.sqrt()], skin);
-    // the head: skull, jaw, chin, cheekbones, nose, lips, ears, eyes and brows
+    // the face: eyes and brows, or sunglasses and an earpiece; glasses
     let hd = &r.head;
-    p.el(hd, [-0.01, 0.03, 0.0], [0.2, 0.22, 0.18], skin);
-    p.el(hd, [0.035, -0.055, 0.0], [0.15, 0.13, 0.145], skin);
-    p.el(hd, [0.083, -0.1, 0.0], [0.05, 0.05, 0.07], skin);
-    for z in [-0.05f32, 0.05] {
-        p.el(hd, [0.075, -0.005, z], [0.05, 0.04, 0.05], skin);
-        p.el(hd, [-0.005, -0.01, z * 1.84], [0.045, 0.065, 0.02], skin);
-    }
-    p.el(&rz(&tr(hd, 0.098, -0.02, 0.0), -0.25), [0.0; 3], [0.035, 0.065, 0.03], skin);
-    p.el(hd, [0.093, -0.066, 0.0], [0.022, 0.018, 0.052], lip);
-    // facial hair
-    let fh = mat(look.hair, LIT, 0.2);
-    match if suit { 0 } else { look.facial } {
-        1 => p.el(hd, [0.025, -0.082, 0.0], [0.157, 0.105, 0.152], mat([look.skin[0] * 0.55 + look.hair[0] * 0.3, look.skin[1] * 0.5 + look.hair[1] * 0.3, look.skin[2] * 0.5 + look.hair[2] * 0.3], SKIN, 0.2)),
-        2 => {
-            p.el(hd, [0.03, -0.085, 0.0], [0.165, 0.13, 0.16], fh);
-            p.el(hd, [0.08, -0.12, 0.0], [0.07, 0.08, 0.09], fh);
-            p.el(hd, [0.108, -0.052, 0.0], [0.02, 0.018, 0.065], fh);
-            p.el(hd, [0.112, -0.068, 0.0], [0.012, 0.012, 0.04], lip);
-        }
-        3 => p.el(hd, [0.107, -0.052, 0.0], [0.02, 0.018, 0.068], fh),
-        4 => {
-            p.el(hd, [0.107, -0.052, 0.0], [0.02, 0.016, 0.06], fh);
-            p.el(hd, [0.092, -0.105, 0.0], [0.045, 0.06, 0.05], fh);
-        }
-        _ => {}
-    }
     if suit {
-        // sunglasses and an earpiece
         let shade_ = mat([0.004, 0.004, 0.005], METAL, 1.0);
         for z in [-0.04f32, 0.04] {
-            p.bx(hd, [0.098, 0.012, z], [0.02, 0.04, 0.062], shade_);
+            p.bx(hd, [0.1, 0.012, z], [0.02, 0.04, 0.062], shade_);
             p.bx(hd, [0.025, 0.02, z * 2.3], [0.15, 0.012, 0.01], shade_);
         }
-        p.bx(hd, [0.103, 0.02, 0.0], [0.015, 0.012, 0.03], shade_);
+        p.bx(hd, [0.105, 0.02, 0.0], [0.015, 0.012, 0.03], shade_);
         p.el(hd, [-0.005, -0.02, 0.1], [0.03, 0.03, 0.02], mat([0.6, 0.6, 0.6], LIT, 0.8));
         p.cy(hd, [-0.025, -0.14, 0.095], [0.008, 0.22, 0.008], mat([0.5, 0.5, 0.5], LIT, 0.5));
     } else {
         for z in [-0.038f32, 0.038] {
             p.el(hd, [0.083, 0.01, z], [0.022, 0.018, 0.026], mat([0.85, 0.84, 0.8], LIT, 1.0));
             p.el(hd, [0.094, 0.01, z], [0.006, 0.013, 0.013], mat([0.03, 0.02, 0.015], LIT, 1.5));
-            p.bx(&rx(&tr(hd, 0.094, 0.042, z), -z.signum() * 0.15), [0.0; 3], [0.015, 0.012, 0.045], hair);
+            p.bx(&rx(&tr(hd, 0.097, 0.044, z), -z.signum() * 0.15), [0.0; 3], [0.015, 0.012, 0.045], hair);
         }
         if look.glasses {
-            // thin frames: each lens's rim, the bridge, the arms back to the ears
             let frame = mat([0.03, 0.03, 0.035], METAL, 1.2);
             for z in [-0.04f32, 0.04] {
-                p.bx(hd, [0.104, 0.03, z], [0.006, 0.006, 0.05], frame);
-                p.bx(hd, [0.104, -0.008, z], [0.006, 0.006, 0.05], frame);
+                p.bx(hd, [0.106, 0.03, z], [0.006, 0.006, 0.05], frame);
+                p.bx(hd, [0.106, -0.008, z], [0.006, 0.006, 0.05], frame);
                 for dz in [-0.025f32, 0.025] {
-                    p.bx(hd, [0.104, 0.011, z + dz], [0.006, 0.04, 0.006], frame);
+                    p.bx(hd, [0.106, 0.011, z + dz], [0.006, 0.04, 0.006], frame);
                 }
                 p.bx(hd, [0.03, 0.02, z * 2.3], [0.15, 0.008, 0.008], frame);
             }
-            p.bx(hd, [0.106, 0.018, 0.0], [0.006, 0.006, 0.03], frame);
+            p.bx(hd, [0.108, 0.018, 0.0], [0.006, 0.006, 0.03], frame);
         }
     }
-    // hair
+    // hair that sticks out: spikes, a mohawk's fin, a ponytail
     let style = if suit { 1 } else { look.hair_style };
     match style {
         0 => {
-            p.el(hd, [-0.03, 0.08, 0.0], [0.21, 0.16, 0.195], hair);
             for i in 0..6 {
                 let f = i as f32;
                 let m = rz(&tr(hd, 0.04 - f * 0.035, 0.13, (f - 2.5) * 0.03), 0.6 - f * 0.25);
                 p.bx(&rx(&m, (f - 2.5) * 0.2), [0.0, 0.05, 0.0], [0.045, 0.12, 0.045], hair);
             }
         }
-        1 => {
-            p.el(hd, [-0.025, 0.075, 0.0], [0.215, 0.17, 0.198], hair);
-            p.el(hd, [-0.065, 0.0, 0.0], [0.13, 0.17, 0.185], hair);
-        }
         2 => {
-            p.el(hd, [-0.025, 0.075, 0.0], [0.215, 0.17, 0.198], hair);
-            p.el(hd, [-0.065, 0.0, 0.0], [0.13, 0.18, 0.19], hair);
             let m = rz(&tr(hd, -0.11, 0.06, 0.0), 0.5 + (o.time * 6.0).sin() * 0.2);
             p.el(&m, [0.0, -0.15, 0.0], [0.08, 0.3, 0.08], hair);
         }
-        3 => p.el(hd, [-0.06, -0.01, 0.0], [0.12, 0.1, 0.186], mat(shade(look.hair, 0.7), LIT, 0.1)),
         4 => {
-            p.el(hd, [-0.03, 0.06, 0.0], [0.2, 0.15, 0.185], mat(shade(look.hair, 0.4), LIT, 0.2));
             for i in 0..5 {
                 let m = rz(&tr(hd, 0.06 - i as f32 * 0.05, 0.13, 0.0), 0.3 - i as f32 * 0.15);
                 p.bx(&m, [0.0, 0.05, 0.0], [0.05, 0.13, 0.035], hair);
             }
         }
-        5 => p.el(hd, [-0.035, 0.08, 0.0], [0.3, 0.28, 0.3], mat(look.hair, LIT, 0.15)),
-        6 => {
-            p.el(hd, [-0.025, 0.075, 0.0], [0.215, 0.17, 0.2], hair);
-            let sway = (o.time * 3.0).sin() * 0.05;
-            p.el(&rz(&tr(hd, -0.08, -0.05, 0.0), 0.15 + sway), [0.0; 3], [0.12, 0.32, 0.21], hair);
-            for z in [-0.088f32, 0.088] {
-                p.el(hd, [-0.02, -0.05, z], [0.1, 0.24, 0.035], hair);
-            }
-        }
-        7 => p.el(hd, [-0.02, 0.05, 0.0], [0.205, 0.185, 0.188], mat(shade(look.hair, 0.8), LIT, 0.05)),
-        _ => {
-            p.el(hd, [-0.025, 0.075, 0.0], [0.215, 0.17, 0.198], hair);
-            p.el(hd, [-0.07, 0.16, 0.0], [0.1, 0.09, 0.1], hair);
-        }
+        _ => {}
     }
     // headwear: the headband and its tails, a bandana, a cap turned backwards
     match if suit { 1 } else { look.headwear } {
         0 => {
             let wide = if style == 5 { 1.38 } else { 1.0 };
-            p.el(hd, [-0.01, 0.06, 0.0], [0.218 * wide, 0.045, 0.203 * wide], accent);
+            p.el(hd, [-0.01, 0.06, 0.0], [0.222 * wide, 0.045, 0.206 * wide], accent);
             for (i, z) in [-0.03f32, 0.03].into_iter().enumerate() {
                 let wave = (o.time * 9.0 + i as f32 * 1.3).sin() * 0.25;
-                let m = rz(&tr(hd, -0.115 * wide, 0.055, z), -1.1 + wave + i as f32 * 0.25);
+                let m = rz(&tr(hd, -0.117 * wide, 0.055, z), -1.1 + wave + i as f32 * 0.25);
                 p.bx(&m, [0.0, -0.17, 0.0], [0.02, 0.34, 0.05], accent);
             }
         }
         2 => {
-            p.el(hd, [-0.02, 0.085, 0.0], [0.228, 0.17, 0.212], accent);
+            p.el(hd, [-0.02, 0.085, 0.0], [0.23, 0.172, 0.214], accent);
             for z in [-0.02f32, 0.02] {
-                p.bx(&rz(&tr(hd, -0.12, 0.06, z), -0.6), [0.0, -0.05, 0.0], [0.02, 0.1, 0.035], accent);
+                p.bx(&rz(&tr(hd, -0.122, 0.06, z), -0.6), [0.0, -0.05, 0.0], [0.02, 0.1, 0.035], accent);
             }
         }
         3 => {
-            p.el(hd, [-0.015, 0.1, 0.0], [0.225, 0.15, 0.212], accent);
+            p.el(hd, [-0.015, 0.1, 0.0], [0.228, 0.152, 0.215], accent);
             p.bx(&rz(&tr(hd, -0.14, 0.07, 0.0), 0.15), [0.0; 3], [0.11, 0.012, 0.16], accent);
-            p.el(hd, [-0.015, 0.175, 0.0], [0.025, 0.015, 0.025], accent);
+            p.el(hd, [-0.015, 0.176, 0.0], [0.025, 0.015, 0.025], accent);
         }
         _ => {}
     }
-    // arms: shoulders, biceps and triceps (bare, or in sleeves), forearms, hands
-    let sleeves = match outfit {
-        99 | 3 | 5 => 2, // (to the wrist)
-        1 => 1,          // (to the elbow)
-        _ => 0,
-    };
-    for (i, &(a, e)) in r.arms.iter().enumerate() {
+    // the hands
+    for (i, &(_, e)) in r.arms.iter().enumerate() {
         let z = r.side[i];
-        // (the shoulder: a deltoid rounding into the arm)
-        p.el(t, [0.0, 0.575, z * 0.3 * b], [0.19 * b, 0.19, 0.18 * b], if sleeves > 0 { top } else { skin });
-        if sleeves == 0 {
-            p.seg(&a, 0.0, -0.29, 0.125 * b, 0.09 * b, 1.0, skin);
-            p.el(&a, [0.03, -0.14, 0.0], [0.085 * b, 0.19, 0.1 * b], skin); // (biceps)
-            p.el(&a, [-0.03, -0.11, 0.0], [0.09 * b, 0.2, 0.1 * b], skin); // (triceps)
-        } else {
-            p.seg(&a, 0.0, -0.29, 0.15 * b, 0.13 * b, 1.0, top);
-        }
-        if sleeves == 2 {
-            p.seg(&e, 0.0, -0.25, 0.125 * b, 0.105 * b, 1.0, top);
-            if outfit == 5 {
-                p.bx(&a, [0.0, -0.15, z * 0.07 * b], [0.025, 0.28, 0.012], trim);
-            }
-        } else {
-            if sleeves == 1 {
-                p.seg(&e, 0.0, -0.06, 0.15 * b, 0.145 * b, 1.0, top);
-            }
-            p.seg(&e, 0.0, -0.25, 0.1 * b, 0.07 * b, 1.0, skin);
-            p.el(&e, [0.01, -0.07, 0.0], [0.11 * b, 0.14, 0.105 * b], skin); // (the forearm's muscle)
-        }
-        // hands
         let fist = |p: &mut Pen, m: Mat| {
             p.el(&e, [0.0, -0.315, 0.0], [0.1, 0.11, 0.09], m);
             for f in 0..4 {
@@ -1513,19 +1437,16 @@ fn draw_human(p: &mut Pen, r: &Rig, o: &Opts, look: &Look, k: usize) {
         };
         match if suit { 2 } else { look.hands } {
             0 => {
-                // boxing gloves: a padded fist, knuckles, a cuff
                 p.el(&e, [0.012, -0.33, 0.0], [0.15, 0.15, 0.13], accent);
                 p.el(&e, [0.06, -0.35, 0.0], [0.06, 0.1, 0.115], accent);
                 p.cy(&e, [0.0, -0.27, 0.0], [0.11, 0.05, 0.11], mat(shade(look.accent, 0.4), LIT, 0.3));
             }
             1 => {
-                // hand wraps in the player's colour over the fist and wrist
                 fist(p, skin);
                 p.seg(&e, -0.24, -0.29, 0.085, 0.09, 1.0, accent);
                 p.bx(&e, [0.01, -0.32, 0.0], [0.105, 0.04, 0.095], accent);
             }
             3 => {
-                // fingerless MMA gloves: a pad on the knuckles, a strap at the wrist
                 fist(p, skin);
                 p.el(&e, [0.045, -0.33, 0.0], [0.07, 0.11, 0.12], accent);
                 p.el(&e, [-0.01, -0.315, 0.0], [0.08, 0.1, 0.1], accent);
@@ -1568,8 +1489,9 @@ fn draw_robot(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
         p.bx(&m2, [0.075 * b, -0.2, 0.0], [0.03, 0.22, 0.08 * b], panel);
         p.bx(&m2, [0.092 * b, -0.19, 0.0], [0.01, 0.16, 0.02], led);
         p.axle(&m2, [0.0, -0.43, 0.0], 0.09, 0.14, act);
-        p.bx(&m2, [0.07, -0.47, 0.0], [0.28, 0.07, 0.14 * b], shell);
-        p.bx(&m2, [0.07, -0.51, 0.0], [0.29, 0.02, 0.15 * b], rubber);
+        let f = foot_of(r, &m2);
+        p.bx(&f, [0.07, -0.035, 0.0], [0.28, 0.06, 0.14 * b], shell);
+        p.bx(&f, [0.07, -0.06, 0.0], [0.29, 0.02, 0.15 * b], rubber);
     }
     // pelvis, spine and bellows, chest, battery
     let (h, t) = (&r.hip, &r.torso);
@@ -1687,11 +1609,12 @@ fn draw_endo(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
         p.cy(&m2, [-0.06, -0.15, 0.0], [0.08, 0.22, 0.08], dark);
         p.cy(&m2, [-0.06, -0.3, 0.0], [0.04, 0.14, 0.04], chrome);
         p.el(&m2, [0.0, -0.43, 0.0], [0.08, 0.08, 0.08], chrome);
-        p.bx(&m2, [0.05, -0.47, 0.0], [0.2, 0.035, 0.11], chrome);
+        let f = foot_of(r, &m2);
+        p.bx(&f, [0.05, -0.045, 0.0], [0.2, 0.035, 0.11], chrome);
         for dz in [-0.035f32, 0.0, 0.035] {
-            p.bx(&m2, [0.18, -0.48, dz], [0.08, 0.025, 0.025], chrome);
+            p.bx(&f, [0.18, -0.055, dz], [0.08, 0.025, 0.025], chrome);
         }
-        p.bx(&m2, [-0.06, -0.48, 0.0], [0.05, 0.03, 0.04], chrome);
+        p.bx(&f, [-0.06, -0.055, 0.0], [0.05, 0.03, 0.04], chrome);
     }
     // pelvis, the spine, abdominal pistons
     let (h, t) = (&r.hip, &r.torso);
@@ -1887,6 +1810,8 @@ pub struct Game {
     episodes_at: usize,
     /// the two fighters' looks: the fight's, or the players picked before it starts
     looks: [Look; 2],
+    /// bodies made lately, for the looks shown (pointing along the list of fights shows many)
+    bodies: Vec<std::rc::Rc<SkinMesh>>,
     pub scene: Scene,
 }
 
@@ -1912,7 +1837,7 @@ pub struct Hud<'a> {
 
 impl Game {
     pub fn new() -> Game {
-        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0)], last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: LOOKS, scene: Scene::default() }
+        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0)], last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: LOOKS, bodies: Vec::new(), scene: Scene::default() }
     }
 
     pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
@@ -2331,6 +2256,29 @@ impl Game {
         sc_.time = time;
         sc_.flash = light;
 
+        // (each human fighter's body, made when their look changes)
+        sc_.skins.clear();
+        for k in 0..2 {
+            let look = &self.looks[k];
+            if look.robot || look.elite {
+                sc_.skin_meshes[k] = None;
+            } else if sc_.skin_meshes[k].as_ref().map(|m| m.key) != Some(look_key(look)) {
+                // (from the cache of bodies made lately, else made now)
+                let key = look_key(look);
+                let mesh = match self.bodies.iter().find(|m| m.key == key) {
+                    Some(m) => m.clone(),
+                    None => {
+                        let m = std::rc::Rc::new(human_mesh(look));
+                        if self.bodies.len() >= 12 {
+                            self.bodies.remove(0);
+                        }
+                        self.bodies.push(m.clone());
+                        m
+                    }
+                };
+                sc_.skin_meshes[k] = Some(mesh);
+            }
+        }
         room(sc_, self.room, time, cheer);
         sc_.env.key_dir[3] = light;
         sc_.env.ground[3] = time;
@@ -3127,6 +3075,8 @@ fn rooftop(s: &mut Scene, t: f32, _cheer: f32) {
     }
 }
 
+include!("fighter_body.rs");
+
 // ------------------------------------------------------------ tests
 
 #[cfg(test)]
@@ -3325,6 +3275,67 @@ mod tests {
         assert!(blocked.iter().any(|m| m.evade == 1) && blocked.iter().any(|m| m.evade == 0));
         assert!(blocked.iter().all(|m| m.evade != 2 || m.kind == Kind::Sweep));
         assert!(f.moves.iter().all(|m| m.evade == 0 || m.block));
+    }
+
+    #[test]
+    fn bodies_are_sound_skinned_meshes() {
+        for name in ["Mia Chen", "sharkdp", "Agent Smith", "Bob", "x"] {
+            let look = look_for(name, 0);
+            let m = human_mesh(&look);
+            assert!(m.verts.len() > 3000, "{name}: {} verts", m.verts.len());
+            assert!(m.indices.len() % 3 == 0 && m.indices.len() > m.verts.len() * 3);
+            assert!(m.indices.iter().all(|&i| (i as usize) < m.verts.len()));
+            for v in &m.verts {
+                let w: f32 = v.weights.iter().sum();
+                assert!((w - 1.0).abs() < 1e-3, "weights {:?}", v.weights);
+                assert!(v.bones.iter().all(|&b| (b as usize) < BONES));
+                assert!((len3(v.nor) - 1.0).abs() < 1e-3);
+                // (in the bind pose, a person stands between the floor and two metres up)
+                assert!(v.pos[1] > -0.05 && v.pos[1] < 2.0, "{:?}", v.pos);
+            }
+            // (the head is finer than the rest: plenty of its vertices)
+            let head = m.verts.iter().filter(|v| v.bones[0] as usize == B_HEAD && v.weights[0] > 0.9).count();
+            assert!(head > 1500, "{name}: head {head}");
+        }
+    }
+
+    #[test]
+    fn feet_lie_flat_unless_raised() {
+        let flat = |p: &Pose| {
+            let b = rig_bones(p, 0.0, 1.0);
+            // (the foot's forward axis, in the fighter's space: level means its y is 0)
+            [b[B_FOOT[0]][1], b[B_FOOT[1]][1]]
+        };
+        let mut p = STANCE;
+        footwork(&mut p, 0.0, 0.0, 0.0);
+        assert!(flat(&p).iter().all(|y| y.abs() < 1e-3), "{:?}", flat(&p));
+        let mut p = STANCE;
+        footwork(&mut p, 1.3, 1.0, 0.0);
+        let f = flat(&p);
+        assert!(f.iter().any(|y| y.abs() < 1e-3));
+        // (a kick: the kicking foot points along the leg)
+        let mut p = pose_of("kick");
+        footwork(&mut p, 0.0, 0.0, 0.0);
+        assert!(flat(&p)[1].abs() > 0.5);
+    }
+
+    #[test]
+    fn the_body_follows_its_bones() {
+        // a vertex on the shin, skinned by a bent knee, moves with the shin
+        let look = look_for("Mia Chen", 0);
+        let m = human_mesh(&look);
+        let shin = B_SHIN[0];
+        let v = m.verts.iter().find(|v| v.bones[0] as usize == shin && v.weights[0] > 0.99).unwrap();
+        let mut pose = [0.0; 13];
+        pose[KNL] = -1.2;
+        let posed = rig_bones(&pose, 0.0, 1.0);
+        let skin = mul(&posed[shin], &m.bind_inv[shin]);
+        let moved = world(&skin, v.pos);
+        // (the same point of the shin, found through the bone's own frame)
+        let local = world(&m.bind_inv[shin], v.pos);
+        let expect = world(&posed[shin], local);
+        assert!(len3(sub(moved, expect)) < 1e-4);
+        assert!(len3(sub(moved, v.pos)) > 0.05);
     }
 
     #[test]
