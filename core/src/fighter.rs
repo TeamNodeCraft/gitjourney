@@ -110,6 +110,117 @@ impl History {
         v.truncate(limit);
         v
     }
+    /// Derives a contributor's martial-arts fighting style from their actual git history:
+    /// commit size, additions vs deletions, rebases, rapid-fire bursts, and fix/hotfix messages.
+    pub fn style_of(&self, author: u32) -> FightStyle {
+        let mut commits = 0u32;
+        let mut total_files = 0u32;
+        let mut adds = 0u32;
+        let mut dels = 0u32;
+        let mut rebases = 0u32;
+        let mut fixes = 0u32;
+        let mut bursts = 0u32;
+        let mut prev_ts = f64::NAN;
+        for c in &self.commits {
+            if c.author != author {
+                continue;
+            }
+            commits += 1;
+            total_files += c.changes.len() as u32;
+            for &(_, act) in &c.changes {
+                if act == 0 {
+                    adds += 1;
+                } else if act == 2 {
+                    dels += 1;
+                }
+            }
+            if c.rebased {
+                rebases += 1;
+            }
+            let low = c.msg.to_lowercase();
+            if low.contains("fix") || low.contains("bug") || low.contains("patch") || low.contains("hotfix") {
+                fixes += 1;
+            }
+            if !prev_ts.is_nan() && c.ts > prev_ts && (c.ts - prev_ts) <= 900.0 {
+                bursts += 1;
+            }
+            prev_ts = c.ts;
+        }
+        let h = name_hash(self.author(author));
+        if commits < 2 {
+            return FightStyle::from_u8((h % 6) as u8);
+        }
+        let avg_files = total_files as f32 / commits as f32;
+        let del_ratio = dels as f32 / total_files.max(1) as f32;
+        let add_ratio = adds as f32 / total_files.max(1) as f32;
+        let rebase_ratio = rebases as f32 / commits as f32;
+        let fix_ratio = fixes as f32 / commits as f32;
+        let burst_ratio = bursts as f32 / (commits - 1).max(1) as f32;
+        let jitter = |k: u32| hash(h ^ k.wrapping_mul(0x9E37_79B9)) * 0.04;
+        let scores = [
+            // Boxer: rapid-fire commit bursts, small surgical fixes
+            burst_ratio * 1.45 + fix_ratio * 0.85 + (1.0 / (1.0 + avg_files * 0.35)) * 0.6 + jitter(0),
+            // Taekwondo: branch rebasers & agile feature builders (high additions)
+            rebase_ratio * 2.2 + add_ratio * 1.15 + (1.0 - del_ratio) * 0.25 + jitter(1),
+            // Brawler: heavy multi-file refactorers & high-volume powerhouses
+            ((avg_files - 2.0).max(0.0) / 8.0).min(1.5) * 1.35 + (commits as f32 / 80.0).min(0.6) + jitter(2),
+            // Judo: code deleters & cleanup specialists who sweep bloat away
+            del_ratio * 2.6 + if avg_files >= 3.0 { 0.35 } else { 0.0 } + jitter(3),
+            // Capoeira: dynamic add+delete acrobats & rebasers
+            add_ratio.min(del_ratio) * 3.2 + rebase_ratio * 1.1 + burst_ratio * 0.65 + jitter(4),
+            // MuayThai: steady all-rounders & bug-squashing veterans
+            fix_ratio * 1.1 + (1.0 - (avg_files - 3.5).abs() / 6.0).clamp(0.0, 1.0) * 0.85 + 0.32 + jitter(5),
+        ];
+        let mut best = 0usize;
+        for i in 1..scores.len() {
+            if scores[i] > scores[best] {
+                best = i;
+            }
+        }
+        FightStyle::from_u8(best as u8)
+    }
+}
+
+/// Each contributor's martial-arts fighting style, derived from their git history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum FightStyle {
+    /// Rapid-fire bursts & surgical fixes: tight peek-a-boo guard, 1-2-3 flurries, launching uppercuts.
+    #[default]
+    Boxer = 0,
+    /// Agile feature builders & rebasers: bladed stance, jumping 360° air spin kicks & axe kicks.
+    Taekwondo = 1,
+    /// Heavy multi-file refactorers: wide rooted stance, shoulder grabs & wall throws, haymakers.
+    Brawler = 2,
+    /// Code deleters & clean-up specialists: upright clinch, leg trips & hip throws into walls.
+    Judo = 3,
+    /// Dynamic add+delete acrobats: flowing ginga, 360° helicopter air kicks & spinning low sweeps.
+    Capoeira = 4,
+    /// Steady all-rounders & bug-squashers: tall Thai guard, flying knees, spinning elbows & leg trips.
+    MuayThai = 5,
+}
+
+impl FightStyle {
+    pub fn from_u8(v: u8) -> Self {
+        match v % 6 {
+            0 => FightStyle::Boxer,
+            1 => FightStyle::Taekwondo,
+            2 => FightStyle::Brawler,
+            3 => FightStyle::Judo,
+            4 => FightStyle::Capoeira,
+            _ => FightStyle::MuayThai,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            FightStyle::Boxer => "Boxer",
+            FightStyle::Taekwondo => "Taekwondo",
+            FightStyle::Brawler => "Brawler",
+            FightStyle::Judo => "Judo",
+            FightStyle::Capoeira => "Capoeira",
+            FightStyle::MuayThai => "Muay Thai",
+        }
+    }
 }
 
 // ------------------------------------------------------------ the rules
@@ -1323,12 +1434,127 @@ type Pose = [f32; 22];
 
 const STANCE: Pose = [0.12, 0.0, 0.08, 0.0, 0.95, 1.75, 0.55, 2.1, 0.4, -0.45, -0.3, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 
+/// Each fighting style's distinct guard stance.
+fn stance_of(style: FightStyle) -> Pose {
+    let mut p = STANCE;
+    let set: &[(usize, f32)] = match style {
+        FightStyle::Boxer => &[(LEAN, 0.2), (CROUCH, 0.14), (SHL, 1.35), (ELL, 2.35), (SHR, 1.15), (ELR, 2.45), (TWIST, 0.12)],
+        FightStyle::Taekwondo => &[(LEAN, 0.04), (CROUCH, 0.04), (TWIST, 0.42), (HIPL, 0.48), (KNL, -0.35), (HIPR, -0.42), (KNR, -0.25), (SHL, 0.85), (ELL, 1.5), (SHR, 0.45), (ELR, 1.7)],
+        FightStyle::Brawler => &[(LEAN, 0.22), (CROUCH, 0.2), (HIPL, 0.55), (KNL, -0.65), (HIPR, -0.45), (KNR, -0.45), (SHL, 0.95), (ELL, 1.85), (SHR, 0.8), (ELR, 1.95), (ABL, 0.22), (ABR, 0.22)],
+        FightStyle::Judo => &[(LEAN, 0.08), (CROUCH, 0.08), (SHL, 1.1), (ELL, 1.25), (SHR, 1.0), (ELR, 1.35), (ABL, 0.14), (ABR, 0.14), (HIPL, 0.35), (HIPR, -0.25)],
+        FightStyle::Capoeira => &[(LEAN, 0.16), (CROUCH, 0.24), (TWIST, 0.28), (SHL, 0.75), (ELL, 1.65), (SHR, 0.35), (ELR, 1.45), (HIPL, 0.52), (KNL, -0.62), (HIPR, -0.48), (KNR, -0.42)],
+        FightStyle::MuayThai => &[(LEAN, 0.06), (CROUCH, 0.05), (SHL, 1.25), (ELL, 2.05), (SHR, 1.05), (ELR, 2.15), (ABL, 0.22), (ABR, 0.18), (HIPL, 0.32), (KNL, -0.35)],
+    };
+    for &(i, v) in set {
+        p[i] = v;
+    }
+    p
+}
+
+/// Advanced combat technique chosen from a fighter's git-history style and the commit move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Technique {
+    Standard,
+    AirSpinKick,
+    HelicopterKick,
+    Trip,
+    WallThrow,
+    FlyingKnee,
+    SpinElbow,
+    BoxerFlurry,
+    UppercutLaunch,
+    HaymakerSmash,
+}
+
+/// Picks a deterministic combat technique for `(style, mv)`.
+fn pick_technique(style: FightStyle, m: &Move) -> Technique {
+    let r = hash(m.commit.wrapping_mul(2654435761) ^ (m.n << 8) ^ m.combo);
+    // Any sweep is a real leg trip (with style-specific flair)
+    if m.kind == Kind::Sweep {
+        return Technique::Trip;
+    }
+    // ForcePush and Revert keep their iconic energy-orb / rewind-ring animations
+    if matches!(m.kind, Kind::ForcePush | Kind::Revert) {
+        return Technique::Standard;
+    }
+    match style {
+        FightStyle::Taekwondo => match m.kind {
+            Kind::Kick => Technique::AirSpinKick,
+            Kind::Special => if r < 0.65 { Technique::AirSpinKick } else { Technique::HelicopterKick },
+            Kind::Super => Technique::HelicopterKick,
+            Kind::Rebase => Technique::AirSpinKick,
+            Kind::Punch => if m.combo >= 2 || r < 0.35 { Technique::FlyingKnee } else { Technique::Standard },
+            _ => Technique::Standard,
+        },
+        FightStyle::Brawler => match m.kind {
+            Kind::Punch => if m.combo >= 2 { Technique::UppercutLaunch } else { Technique::HaymakerSmash },
+            Kind::Kick => if !m.block && r < 0.6 { Technique::WallThrow } else { Technique::HaymakerSmash },
+            Kind::Special | Kind::Super => if !m.block { Technique::WallThrow } else { Technique::HaymakerSmash },
+            Kind::Rebase => Technique::SpinElbow,
+            _ => Technique::Standard,
+        },
+        FightStyle::Judo => match m.kind {
+            Kind::Kick => Technique::Trip,
+            Kind::Special | Kind::Super => if !m.block { Technique::WallThrow } else { Technique::Trip },
+            Kind::Rebase => if !m.block { Technique::WallThrow } else { Technique::Trip },
+            Kind::Punch => if r < 0.4 { Technique::Trip } else { Technique::Standard },
+            _ => Technique::Standard,
+        },
+        FightStyle::Boxer => match m.kind {
+            Kind::Punch => Technique::BoxerFlurry,
+            Kind::Kick => Technique::UppercutLaunch,
+            Kind::Special => if r < 0.55 { Technique::BoxerFlurry } else { Technique::UppercutLaunch },
+            Kind::Super => Technique::UppercutLaunch,
+            Kind::Rebase => Technique::SpinElbow,
+            _ => Technique::Standard,
+        },
+        FightStyle::Capoeira => match m.kind {
+            Kind::Kick => Technique::AirSpinKick,
+            Kind::Special | Kind::Super | Kind::Rebase => Technique::HelicopterKick,
+            Kind::Punch => if r < 0.45 { Technique::AirSpinKick } else { Technique::SpinElbow },
+            _ => Technique::Standard,
+        },
+        FightStyle::MuayThai => match m.kind {
+            Kind::Kick => Technique::FlyingKnee,
+            Kind::Punch => if r < 0.55 { Technique::SpinElbow } else { Technique::Standard },
+            Kind::Special => if r < 0.6 { Technique::FlyingKnee } else { Technique::WallThrow },
+            Kind::Super => if !m.block { Technique::WallThrow } else { Technique::FlyingKnee },
+            Kind::Rebase => Technique::SpinElbow,
+            _ => Technique::Standard,
+        },
+    }
+}
+
+/// The back wall (or wrestling ring ropes) z-coordinate in each room for wall-slam throws.
+fn room_wall_z(room: usize) -> f32 {
+    match room {
+        0 => -3.55, // Server room: front of the blinking server racks
+        1 => -3.75, // Basement: brick wall / shelves
+        2 => -3.35, // Coffee shop: counter / café wall
+        3 => -3.45, // Bedroom: desk / back wall
+        4 => -3.35, // Gaming PC: desk / tower wall
+        5 => -4.15, // Rooftop: white parapet wall
+        _ => -3.05, // Wrestling ring: back ropes
+    }
+}
+
 fn pose_of(name: &str) -> Pose {
     let mut p = STANCE;
     let set: &[(usize, f32)] = match name {
         "punch" => &[(LEAN, 0.32), (SHR, 1.6), (ELR, 0.05), (SHL, 0.6), (ELL, 1.9), (TWIST, -0.35), (HIPL, 0.55), (KNL, -0.5)],
         "kick" => &[(LEAN, -0.3), (HIPR, 1.6), (KNR, -0.05), (HIPL, -0.1), (KNL, -0.1), (SHL, 0.4), (ELL, 1.4), (SHR, 0.2), (ELR, 1.2), (TWIST, 0.3)],
         "sweep" => &[(CROUCH, 0.55), (LEAN, 0.35), (HIPR, 1.45), (KNR, -0.05), (HIPL, 1.3), (KNL, -2.3), (SHL, 1.2), (ELL, 1.2), (SHR, 0.2), (ELR, 0.4)],
+        "spin_kick" => &[(LEAN, -0.38), (HIPR, 1.82), (KNR, -0.04), (HIPL, 0.92), (KNL, -1.65), (SHL, 0.7), (ELL, 1.9), (SHR, 0.4), (ELR, 1.8), (ABL, 0.35), (ABR, 0.25), (TWIST, 0.45)],
+        "heli_kick" => &[(LEAN, -0.56), (HIPR, 1.92), (KNR, -0.02), (HIPL, -0.75), (KNL, -0.25), (SHL, 0.25), (ELL, 0.9), (SHR, 0.25), (ELR, 0.9), (ABL, 1.35), (ABR, 1.35), (TWIST, 0.55)],
+        "flying_knee" => &[(LEAN, 0.22), (HIPR, 1.92), (KNR, -2.1), (HIPL, -0.45), (KNL, -0.65), (SHL, 1.35), (ELL, 1.65), (SHR, 1.15), (ELR, 1.75), (TWIST, -0.25)],
+        "spin_elbow" => &[(LEAN, 0.26), (SHR, 1.55), (ELR, 2.35), (ABR, 1.15), (SHL, 0.55), (ELL, 1.95), (TWIST, -0.7), (HIPL, 0.52), (KNL, -0.55)],
+        "uppercut" => &[(LEAN, -0.18), (SHR, 2.55), (ELR, 0.48), (SHL, 0.45), (ELL, 2.0), (TWIST, -0.48), (HIPL, 0.45), (KNL, -0.22), (HIPR, -0.25), (KNR, -0.15)],
+        "haymaker" => &[(LEAN, 0.42), (SHR, 1.75), (ELR, 0.35), (ABR, 0.85), (SHL, 0.35), (ELL, 1.95), (TWIST, -0.72), (HIPL, 0.65), (KNL, -0.68), (CROUCH, 0.16)],
+        "grab" => &[(LEAN, 0.35), (CROUCH, 0.22), (SHL, 1.48), (ELL, 0.95), (SHR, 1.48), (ELR, 0.95), (ABL, 0.32), (ABR, 0.32), (HIPL, 0.55), (KNL, -0.65)],
+        "throw" => &[(LEAN, -0.28), (CROUCH, 0.08), (SHL, 2.25), (ELL, 0.25), (SHR, 2.35), (ELR, 0.25), (ABL, 0.45), (ABR, 0.45), (TWIST, -0.65), (HIPL, 0.62), (KNL, -0.52)],
+        "rasteira" => &[(CROUCH, 0.72), (LEAN, 0.65), (HIPR, 1.58), (KNR, -0.04), (HIPL, 1.4), (KNL, -2.35), (SHL, 1.45), (ELL, 0.18), (SHR, 0.4), (ELR, 0.8), (ABL, 0.35)],
+        "wall_splat" => &[(LEAN, -0.22), (SHL, 0.9), (ELL, 0.45), (SHR, 0.9), (ELR, 0.45), (ABL, 1.55), (ABR, 1.55), (HIPL, 0.45), (KNL, -0.55), (HIPR, 0.35), (KNR, -0.45)],
+        "juggled" => &[(LEAN, -0.68), (SHL, 1.85), (ELL, 0.45), (SHR, 1.75), (ELR, 0.55), (ABL, 0.85), (ABR, 0.85), (HIPL, 0.85), (KNL, -1.2), (HIPR, 0.55), (KNR, -0.9)],
         "special" => &[(LEAN, 0.28), (SHL, 1.55), (ELL, 0.1), (SHR, 1.55), (ELR, 0.1), (HIPL, 0.6), (KNL, -0.7), (HIPR, -0.5), (KNR, -0.1), (CROUCH, 0.2)],
         "windup" => &[(LEAN, -0.1), (SHL, -0.4), (ELL, 1.9), (SHR, -0.5), (ELR, 1.9), (CROUCH, 0.3), (TWIST, 0.5), (HIPL, 0.5), (KNL, -0.7)],
         "super" => &[(Y, 0.9), (LEAN, -0.15), (SHR, 2.95), (ELR, 0.15), (SHL, 0.6), (ELL, 1.6), (HIPL, 1.0), (KNL, -1.5), (HIPR, 0.2), (KNR, -0.6), (TWIST, -0.4)],
@@ -1883,6 +2109,8 @@ pub struct Look {
     pub victory: u8,
     pub tempo: f32,
     pub lefty: bool,
+    /// their martial-arts fighting style (derived from their git history in `Game::look_of`)
+    pub style: FightStyle,
 }
 
 /// A fighter's body on MakeHuman's sliders, before their own age, muscle, weight and height: the
@@ -1901,7 +2129,7 @@ const fn default_look(slot: usize) -> Look {
     Look {
         gi, trim, accent: ACCENTS[slot], skin, hair, belt: [0.02, 0.02, 0.025], top: gi, bottom: gi,
         hair_style: 0, outfit: 0, hands: 0, headwear: 0, facial: 0, glasses: false, height: 1.0, bulk: 1.0, robot_head: 0,
-        robot: false, agent: false, elite: false, body: FIGHTER_BODY, moves: 0, sway: 1.0, victory: 0, tempo: 1.0, lefty: false,
+        robot: false, agent: false, elite: false, body: FIGHTER_BODY, moves: 0, sway: 1.0, victory: 0, tempo: 1.0, lefty: false, style: FightStyle::Boxer,
     }
 }
 const LOOKS: [Look; 2] = [default_look(0), default_look(1)];
@@ -2066,6 +2294,7 @@ pub fn look_for(name: &str, slot: usize) -> Look {
         victory: choose(23, VICTORIES as usize) as u8,
         tempo: 0.85 + pick(24) * 0.35,
         lefty: pick(25) < 0.5,
+        style: FightStyle::from_u8(choose(30, 6) as u8),
     }
 }
 
@@ -2203,11 +2432,11 @@ fn ground_resolve(b: &mut [M4; BONES], pose: &Pose, height: f32) {
     for &(bone, loc, rad) in &core_contacts {
         min_y = min_y.min(world(&b[bone], loc)[1] - rad);
     }
-    // Always lift out of floor penetration; when lying past 0.45 rad, also settle down onto y = 0
-    // so the defeated body rests flush on the ground rather than hovering.
+    // Always lift out of floor penetration; when lying past 0.45 rad (and not airborne from a
+    // throw or launch), also settle down onto y = 0 so the defeated/tripped body rests flush.
     let dy = if min_y < 0.0 {
         -min_y
-    } else if pose[FALL].abs() > 0.45 {
+    } else if pose[FALL].abs() > 0.45 && pose[Y] < 0.08 {
         -min_y
     } else {
         0.0
@@ -3547,17 +3776,21 @@ impl Game {
         self.lanes
     }
 
-    /// A contributor's fighter here: their own look, and for an AI or a bot near the top of this
-    /// history's leaderboard (top 3, or a tenth of the commits), the elite endoskeleton.
+    /// A contributor's fighter here: their own look, their git-history fighting style, and for an
+    /// AI or a bot near the top of this history's leaderboard (top 3, or a tenth of the commits),
+    /// the elite endoskeleton.
     pub fn look_of(&self, name: &str, slot: usize) -> Look {
         let mut l = look_for(name, slot);
         if let Some(b) = self.body_shapes.get(&name.trim().to_lowercase()) {
             l.body = *b;
         }
-        if let (true, Some(i)) = (l.robot, self.hist.author_index(name)) {
-            let mine = self.hist.counts[i as usize];
-            let rank = 1 + self.hist.counts.iter().filter(|&&n| n > mine).count();
-            l.elite = rank <= 3 || mine as f64 >= self.hist.len() as f64 * 0.1;
+        if let Some(i) = self.hist.author_index(name) {
+            l.style = self.hist.style_of(i);
+            if l.robot {
+                let mine = self.hist.counts[i as usize];
+                let rank = 1 + self.hist.counts.iter().filter(|&&n| n > mine).count();
+                l.elite = rank <= 3 || mine as f64 >= self.hist.len() as f64 * 0.1;
+            }
         }
         l
     }
@@ -3692,13 +3925,18 @@ impl Game {
         let mut focus: Option<(usize, f32)> = None;
         let s = self.clock as f32;
         let mut x = [-GAP, GAP];
-        // (and how far off the line between them, each: stepping across it)
+        // (and how far off the line between them, each: stepping across it or thrown into a wall)
         let mut z = [0.0f32; 2];
-        let mut pose = [STANCE, STANCE];
+        let mut spin_yaw = [0.0f32; 2];
+        let base_stance = [stance_of(self.looks[lanes[0]].style), stance_of(self.looks[lanes[1]].style)];
+        let mut pose = base_stance;
         let (mut glow, mut flash, mut palm) = ([0f32; 2], [0f32; 2], [0f32; 2]);
         let (mut shake, mut light) = (0f32, 0f32);
         let mut proj: Option<(f32, f32, usize, f32)> = None;
         let mut sparks: Option<(f32, f32, f32, bool, f32)> = None;
+        // (wall-slam impact FX: x, y, z, age, attacker; and spinning aerial kick arc trail: x, y, z, progress, attacker)
+        let mut wall_hit: Option<(f32, f32, f32, f32, usize)> = None;
+        let mut spin_arc: Option<(f32, f32, f32, f32, usize)> = None;
         let mut dmg = [0.0, 0.0, 2.0, 0.0];
         let mut cheer = 0f32;
         let mut aura: Option<usize> = None;
@@ -3723,47 +3961,164 @@ impl Game {
                 let face = if w == 0 { 1.0 } else { -1.0 };
                 let d = m.kind.dur() as f32;
                 let imp = imp as f32;
-                // (a hit stops time for a moment, as in the arcades)
-                // (a force push holds the moment longer)
-                let hold = if m.kind == Kind::ForcePush { 0.28 } else { 0.09 };
+                let style_w = self.looks[lanes[w]].style;
+                let tech = pick_technique(style_w, m);
+                // (a hit stops time for a moment, as in the arcades; wall slams & force pushes hold longer)
+                let hold = if m.kind == Kind::ForcePush && tech == Technique::Standard {
+                    0.28
+                } else if tech == Technique::WallThrow {
+                    0.16
+                } else {
+                    0.09
+                };
                 let s = s - (s - imp * d).clamp(0.0, hold) * 0.8;
                 let t = (s / d).min(1.0);
-                let reach = match m.kind {
-                    Kind::Kick => 1.35,
-                    Kind::Sweep => 1.4,
-                    _ => 1.05,
+                let ranged = tech == Technique::Standard
+                    && (matches!(m.kind, Kind::Special | Kind::Revert | Kind::ForcePush) || (m.kind == Kind::Super && m.n == 0));
+                let reach = match tech {
+                    Technique::WallThrow => 0.62,
+                    Technique::Trip => 1.25,
+                    Technique::AirSpinKick | Technique::HelicopterKick => 1.32,
+                    Technique::FlyingKnee => 0.92,
+                    Technique::SpinElbow | Technique::BoxerFlurry | Technique::UppercutLaunch => 0.98,
+                    Technique::HaymakerSmash => 1.02,
+                    Technique::Standard => match m.kind {
+                        Kind::Kick => 1.35,
+                        Kind::Sweep => 1.4,
+                        _ => 1.05,
+                    },
                 };
-                let ranged = matches!(m.kind, Kind::Special | Kind::Revert | Kind::ForcePush) || (m.kind == Kind::Super && m.n == 0);
                 if !ranged {
-                    // (stepping in to strike, then stepping back out)
-                    x[w] = -face * GAP + face * (2.0 * GAP - reach).max(0.0) * bump(t, 0.0, imp * 0.8, 1.0);
+                    // (stepping/leaping in to strike, then stepping back out)
+                    let in_k = if tech == Technique::WallThrow {
+                        bump(t, 0.0, imp * 0.42, 0.96)
+                    } else {
+                        bump(t, 0.0, imp * 0.8, 1.0)
+                    };
+                    x[w] = -face * GAP + face * (2.0 * GAP - reach).max(0.0) * in_k;
                 }
-                let name = match m.kind {
-                    Kind::Punch | Kind::Rebase => "punch",
-                    Kind::Kick => "kick",
-                    Kind::Sweep => "sweep",
-                    Kind::Special | Kind::Revert | Kind::ForcePush => "special",
-                    _ => "super",
-                };
-                let strike = pose_of(name);
-                pose[w] = if m.kind == Kind::Super {
-                    let wind = mix(&STANCE, &pose_of("windup"), bump(t, 0.0, 0.25, imp * 0.8));
-                    mix(&wind, &strike, bump(t, imp * 0.6, imp, 0.95))
-                } else if matches!(m.kind, Kind::Special | Kind::Revert | Kind::ForcePush) {
-                    let wind = mix(&STANCE, &pose_of("windup"), bump(t, 0.0, imp * 0.35, imp * 0.6));
-                    mix(&wind, &strike, bump(t, imp * 0.45, imp * 0.65, 1.0))
-                } else {
-                    mix(&STANCE, &strike, bump(t, imp * 0.55, imp, (imp + 0.35).min(1.0)))
-                };
-                let aim = match m.kind {
-                    Kind::Punch | Kind::Rebase => Some((Aim::Punch, bump(t, imp * 0.55, imp, (imp + 0.35).min(1.0)))),
-                    Kind::Kick => Some((Aim::Kick, bump(t, imp * 0.55, imp, (imp + 0.35).min(1.0)))),
-                    Kind::Special | Kind::Revert | Kind::ForcePush => Some((Aim::Both, bump(t, imp * 0.45, imp * 0.65, 1.0))),
+                let sw = &base_stance[w];
+                let so = &base_stance[o];
+                // Attacker choreography by technique
+                match tech {
+                    Technique::AirSpinKick => {
+                        let air = bump(t, 0.08, imp * 0.92, (imp + 0.36).min(0.98));
+                        let kick_k = bump(t, imp * 0.55, imp, (imp + 0.3).min(0.98));
+                        let spin_k = ease(((t - 0.1) / (imp + 0.22 - 0.1)).clamp(0.0, 1.0));
+                        pose[w] = mix(sw, &pose_of("spin_kick"), kick_k);
+                        pose[w][Y] += 0.78 * air;
+                        spin_yaw[w] = -face * std::f32::consts::TAU * spin_k;
+                        if air > 0.25 {
+                            spin_arc = Some((x[w] + face * 0.35, 1.25 + pose[w][Y] * 0.85, z[w], spin_k, w));
+                        }
+                    }
+                    Technique::HelicopterKick => {
+                        let air = bump(t, 0.06, imp * 0.9, (imp + 0.38).min(0.98));
+                        let kick_k = bump(t, imp * 0.45, imp, (imp + 0.34).min(0.98));
+                        let spin_k = ease(((t - 0.08) / (imp + 0.28 - 0.08)).clamp(0.0, 1.0));
+                        pose[w] = mix(sw, &pose_of("heli_kick"), kick_k);
+                        pose[w][Y] += 0.95 * air;
+                        spin_yaw[w] = -face * std::f32::consts::TAU * 1.5 * spin_k;
+                        if air > 0.2 {
+                            spin_arc = Some((x[w] + face * 0.3, 1.35 + pose[w][Y] * 0.8, z[w], spin_k, w));
+                        }
+                    }
+                    Technique::Trip => {
+                        let is_capo = style_w == FightStyle::Capoeira;
+                        let strike = pose_of(if is_capo { "rasteira" } else { "sweep" });
+                        let k = bump(t, imp * 0.45, imp, (imp + 0.34).min(1.0));
+                        pose[w] = mix(sw, &strike, k);
+                        if is_capo {
+                            let spin_k = ease(((t - imp * 0.35) / 0.52).clamp(0.0, 1.0));
+                            spin_yaw[w] = -face * std::f32::consts::TAU * spin_k;
+                        }
+                    }
+                    Technique::WallThrow => {
+                        // Phase 1: clinch & grab (0..imp*0.62); Phase 2: heave & hurl toward back wall!
+                        let grab_k = bump(t, 0.14, imp * 0.48, imp * 0.72);
+                        let heave_k = bump(t, imp * 0.56, imp * 0.82, 0.96);
+                        let p = mix(sw, &pose_of("grab"), grab_k);
+                        pose[w] = mix(&p, &pose_of("throw"), heave_k);
+                        palm[w] = (grab_k + heave_k).clamp(0.0, 1.0);
+                        // Turn shoulders slightly toward the back wall as they hurl the opponent
+                        spin_yaw[w] = face * 0.65 * heave_k;
+                    }
+                    Technique::FlyingKnee => {
+                        let air = bump(t, 0.1, imp * 0.88, (imp + 0.34).min(0.98));
+                        let knee_k = bump(t, imp * 0.5, imp, (imp + 0.32).min(0.98));
+                        pose[w] = mix(sw, &pose_of("flying_knee"), knee_k);
+                        pose[w][Y] += 0.64 * air;
+                    }
+                    Technique::SpinElbow => {
+                        let k = bump(t, imp * 0.48, imp, (imp + 0.32).min(1.0));
+                        let spin_k = ease(((t - imp * 0.32) / 0.48).clamp(0.0, 1.0));
+                        pose[w] = mix(sw, &pose_of("spin_elbow"), k);
+                        spin_yaw[w] = face * std::f32::consts::TAU * spin_k;
+                    }
+                    Technique::BoxerFlurry => {
+                        // Rapid 1-2-3 jab-cross-hook flurry!
+                        let b1 = bump(t, imp * 0.25, imp * 0.48, imp * 0.68);
+                        let b2 = bump(t, imp * 0.52, imp * 0.76, imp * 0.95);
+                        let b3 = bump(t, imp * 0.78, imp, (imp + 0.28).min(1.0));
+                        let mut p = *sw;
+                        let r_p = pose_of("punch");
+                        let mut l_p = r_p;
+                        l_p.swap(SHL, SHR);
+                        l_p.swap(ELL, ELR);
+                        l_p[TWIST] = -r_p[TWIST];
+                        p = mix(&p, &l_p, b1);
+                        p = mix(&p, &r_p, b2);
+                        p = mix(&p, &l_p, b3);
+                        pose[w] = p;
+                    }
+                    Technique::UppercutLaunch => {
+                        let dip = bump(t, 0.08, imp * 0.52, imp * 0.78);
+                        let up = bump(t, imp * 0.68, imp, (imp + 0.34).min(1.0));
+                        let mut p = *sw;
+                        p[CROUCH] += 0.38 * dip;
+                        p[SHR] -= 0.75 * dip;
+                        p[TWIST] += 0.45 * dip;
+                        pose[w] = mix(&p, &pose_of("uppercut"), up);
+                        pose[w][Y] += 0.24 * up;
+                    }
+                    Technique::HaymakerSmash => {
+                        let wind = mix(sw, &pose_of("windup"), bump(t, 0.04, imp * 0.45, imp * 0.75));
+                        pose[w] = mix(&wind, &pose_of("haymaker"), bump(t, imp * 0.62, imp, (imp + 0.34).min(1.0)));
+                    }
+                    Technique::Standard => {
+                        let name = match m.kind {
+                            Kind::Punch | Kind::Rebase => "punch",
+                            Kind::Kick => "kick",
+                            Kind::Sweep => "sweep",
+                            Kind::Special | Kind::Revert | Kind::ForcePush => "special",
+                            _ => "super",
+                        };
+                        let strike = pose_of(name);
+                        pose[w] = if m.kind == Kind::Super {
+                            let wind = mix(sw, &pose_of("windup"), bump(t, 0.0, 0.25, imp * 0.8));
+                            mix(&wind, &strike, bump(t, imp * 0.6, imp, 0.95))
+                        } else if matches!(m.kind, Kind::Special | Kind::Revert | Kind::ForcePush) {
+                            let wind = mix(sw, &pose_of("windup"), bump(t, 0.0, imp * 0.35, imp * 0.6));
+                            mix(&wind, &strike, bump(t, imp * 0.45, imp * 0.65, 1.0))
+                        } else {
+                            mix(sw, &strike, bump(t, imp * 0.55, imp, (imp + 0.35).min(1.0)))
+                        };
+                    }
+                }
+                let aim = match tech {
+                    Technique::Standard => match m.kind {
+                        Kind::Punch | Kind::Rebase => Some((Aim::Punch, bump(t, imp * 0.55, imp, (imp + 0.35).min(1.0)))),
+                        Kind::Kick => Some((Aim::Kick, bump(t, imp * 0.55, imp, (imp + 0.35).min(1.0)))),
+                        Kind::Special | Kind::Revert | Kind::ForcePush => Some((Aim::Both, bump(t, imp * 0.45, imp * 0.65, 1.0))),
+                        _ => None,
+                    },
+                    Technique::HaymakerSmash => Some((Aim::Punch, bump(t, imp * 0.62, imp, (imp + 0.34).min(1.0)))),
+                    // Spins, trips, wall throws, flying knees & uppercuts use their own full-body arcs
                     _ => None,
                 };
                 aims[w] = aim.map(|(a, k)| (a, k, m.commit.wrapping_mul(31).wrapping_add(m.n)));
                 // Open hands & thrust palms forward toward the opponent for Force Push / energy blasts!
-                if matches!(m.kind, Kind::ForcePush | Kind::Special | Kind::Super | Kind::Revert) {
+                if tech == Technique::Standard && matches!(m.kind, Kind::ForcePush | Kind::Special | Kind::Super | Kind::Revert) {
                     palm[w] = bump(t, 0.06, imp * 0.45, 0.96);
                 }
                 if m.kind == Kind::Super {
@@ -3781,7 +4136,7 @@ impl Game {
                         ghosts = Some((w, -face * GAP, x[w], dash));
                     }
                 }
-                if m.kind == Kind::ForcePush {
+                if m.kind == Kind::ForcePush && tech == Technique::Standard {
                     // the orb forms between the palms, then flies; it bursts on them
                     let hands = [x[w] + face * 0.62, 1.4 + pose[w][Y]];
                     let launch = imp * 0.5;
@@ -3809,61 +4164,167 @@ impl Game {
                         proj_kind = k;
                     }
                 }
+                // Wall Throw pre-impact flight: victim is grabbed, lifted, and hurled straight into the back wall!
+                if tech == Technique::WallThrow && !m.block && m.evade == 0 {
+                    let wall_z = room_wall_z(self.room);
+                    let launch_at = imp * 0.58;
+                    if t >= imp * 0.28 && t < launch_at {
+                        let g = ease((t - imp * 0.28) / (launch_at - imp * 0.28));
+                        pose[o] = mix(so, &pose_of("juggled"), g * 0.55);
+                        pose[o][Y] += 0.35 * g;
+                        x[o] += -face * 0.22 * g;
+                        free[o] = 0.0;
+                    } else if t >= launch_at && t < imp {
+                        let fly = ease((t - launch_at) / (imp - launch_at));
+                        z[o] = wall_z * fly;
+                        x[o] += face * 0.95 * fly;
+                        pose[o] = mix(&pose_of("juggled"), &pose_of("wall_splat"), fly);
+                        pose[o][Y] = 0.35 + (fly * PI).sin() * 0.72 + fly * 0.35;
+                        pose[o][FALL] = -0.55 * fly;
+                        spin_yaw[o] = -face * 0.45 * fly;
+                        free[o] = 0.0;
+                    }
+                }
                 if t >= imp {
                     let after = (t - imp) / (1.0 - imp);
-                    let kb = if m.block { 0.25 } else { (0.5 + m.dmg as f32 / 30.0) * if m.kind == Kind::ForcePush { 2.2 } else { 1.0 } };
-                    if !m.ko {
-                        x[o] += face * kb * ease((after * 2.5).min(1.0)) * (1.0 - ease((after * 1.4 - 0.4).max(0.0)));
-                    }
-                    pose[o] = if m.block {
-                        mix(&STANCE, &pose_of("block"), bump(t, imp - 0.1, imp + 0.05, 1.0))
-                    } else if m.ko {
-                        // (knocked out: the fall is physics from here, the clock unslowed)
-                        let since = self.clock as f32 - imp * d;
-                        let (p, slide) = knockdown(since, (m.dmg as f32 / 40.0).clamp(0.0, 1.0), &mix(&STANCE, &pose_of("hit"), 0.8));
-                        x[o] += face * (0.25 + slide);
-                        p
-                    } else {
-                        mix(&STANCE, &pose_of("hit"), bump(t, imp - 0.01, imp + 0.05, (imp + 0.4).min(1.0)))
-                    };
-                    flash[o] = if m.block { 0.0 } else { (1.0 - after * 5.0).max(0.0) * 1.5 };
-                    shake = (1.0 - after * 4.0).max(0.0) * if m.block { 0.02 } else { 0.05 + m.dmg as f32 / 350.0 };
-                    light = if m.block { 0.0 } else { (1.0 - after * 6.0).max(0.0) * (0.3 + m.dmg as f32 / 60.0) };
-                    cheer = (1.0 - after).max(0.0) * if m.block { 0.3 } else { 1.0 };
-                    if m.kind == Kind::ForcePush {
-                        // (the screen shakes hard, the light whites out, the camera punches in)
-                        let sa = after * d;
-                        shake = (1.0 - sa / 0.9).max(0.0).powi(2) * 0.3;
-                        light = (1.0 - sa / 0.5).max(0.0) * 1.6;
-                        punch = (1.0 - sa / 0.6).max(0.0);
-                    }
                     let sa = after * d;
-                    if sa < 0.4 {
-                        let y = match m.kind {
-                            Kind::Sweep => 0.35,
-                            Kind::Kick => 1.2,
-                            _ => 1.45,
+                    if tech == Technique::WallThrow && !m.block && m.evade == 0 {
+                        // Victim slams into the back wall, splats, peels down to the floor, and recovers (or KOs)!
+                        let wall_z = room_wall_z(self.room);
+                        let splat_end = 0.28;
+                        if m.ko {
+                            let since = self.clock as f32 - imp * d;
+                            if since < 0.26 {
+                                z[o] = wall_z;
+                                x[o] += face * 0.95;
+                                pose[o] = pose_of("wall_splat");
+                                pose[o][Y] = 0.7 * (1.0 - since / 0.26 * 0.35);
+                                pose[o][FALL] = -0.55;
+                            } else {
+                                let (p, slide) = knockdown(since - 0.26, (m.dmg as f32 / 35.0).clamp(0.3, 1.0), &pose_of("wall_splat"));
+                                z[o] = (wall_z + (since - 0.26).min(0.6) * 1.1).min(wall_z + 0.75);
+                                x[o] += face * (0.95 + slide * 0.4);
+                                pose[o] = p;
+                            }
+                        } else if after < splat_end {
+                            let k = after / splat_end;
+                            z[o] = wall_z;
+                            x[o] += face * 0.95;
+                            pose[o] = pose_of("wall_splat");
+                            pose[o][Y] = 0.7 * (1.0 - ease(k) * 0.85);
+                            pose[o][FALL] = -0.55 - 0.55 * ease(k);
+                        } else {
+                            // Peel off wall onto floor, bounce, and scramble back into the lane
+                            let rec = (after - splat_end) / (1.0 - splat_end);
+                            let on_floor = bump(rec, 0.0, 0.28, 0.78);
+                            let back = ease(((rec - 0.22) / 0.78).clamp(0.0, 1.0));
+                            z[o] = wall_z * (1.0 - back);
+                            x[o] += face * 0.95 * (1.0 - back);
+                            pose[o] = mix(so, &pose_of("ko"), on_floor * 0.88);
+                            pose[o][FALL] = -1.35 * on_floor;
+                        }
+                        if sa < 0.65 {
+                            wall_hit = Some((x[o], 1.15, wall_z, sa / 0.65, w));
+                        }
+                        shake = (1.0 - after * 3.0).max(0.0) * 0.22;
+                        light = (1.0 - after * 5.0).max(0.0) * 1.1;
+                        punch = (1.0 - after * 2.5).max(0.0) * 0.45;
+                        flash[o] = (1.0 - after * 4.0).max(0.0) * 1.5;
+                        cheer = (1.0 - after).max(0.0);
+                    } else {
+                        let kb = if m.block {
+                            0.25
+                        } else {
+                            let base_kb = 0.5 + m.dmg as f32 / 30.0;
+                            base_kb * match tech {
+                                Technique::HelicopterKick | Technique::HaymakerSmash => 1.55,
+                                Technique::AirSpinKick | Technique::FlyingKnee => 1.3,
+                                Technique::Standard if m.kind == Kind::ForcePush => 2.2,
+                                _ => 1.0,
+                            }
                         };
-                        sparks = Some((x[o] - face * 0.2, y, sa / 0.4, m.block, m.dmg as f32 + (m.ts as f32 % 97.0)));
+                        if !m.ko {
+                            x[o] += face * kb * ease((after * 2.5).min(1.0)) * (1.0 - ease((after * 1.4 - 0.4).max(0.0)));
+                        }
+                        pose[o] = if m.block {
+                            mix(so, &pose_of("block"), bump(t, imp - 0.1, imp + 0.05, 1.0))
+                        } else if m.ko {
+                            // (knocked out: the fall is physics from here, the clock unslowed)
+                            let since = self.clock as f32 - imp * d;
+                            let (p, slide) = knockdown(since, (m.dmg as f32 / 40.0).clamp(0.0, 1.0), &mix(so, &pose_of("hit"), 0.8));
+                            x[o] += face * (0.25 + slide);
+                            p
+                        } else if tech == Technique::Trip {
+                            // Tripped clean off their feet: legs fly up, body slaps the floor (ground_resolve), then kip-up!
+                            let trip_k = bump(after, 0.0, 0.34, 0.95);
+                            let pop = (after / 0.25 * PI).sin().max(0.0) * if after < 0.25 { 1.0 } else { 0.0 };
+                            let mut p = mix(so, &pose_of("ko"), ease(trip_k));
+                            p[FALL] = -1.46 * ease(trip_k);
+                            p[Y] = 0.28 * pop;
+                            p[HIPL] += 0.55 * pop;
+                            p[HIPR] += 0.45 * pop;
+                            p
+                        } else if tech == Technique::UppercutLaunch {
+                            // Launched upward into a high juggle arc before dropping back down!
+                            let air = (after / 0.72 * PI).sin().max(0.0) * if after < 0.72 { 1.0 } else { 0.0 };
+                            let mut p = mix(so, &pose_of("juggled"), air);
+                            p[Y] = 0.88 * air;
+                            p[FALL] = -0.52 * air;
+                            p
+                        } else {
+                            mix(so, &pose_of("hit"), bump(t, imp - 0.01, imp + 0.05, (imp + 0.4).min(1.0)))
+                        };
+                        flash[o] = if m.block { 0.0 } else { (1.0 - after * 5.0).max(0.0) * 1.5 };
+                        shake = (1.0 - after * 4.0).max(0.0) * if m.block { 0.02 } else { 0.05 + m.dmg as f32 / 350.0 };
+                        light = if m.block { 0.0 } else { (1.0 - after * 6.0).max(0.0) * (0.3 + m.dmg as f32 / 60.0) };
+                        cheer = (1.0 - after).max(0.0) * if m.block { 0.3 } else { 1.0 };
+                        if m.kind == Kind::ForcePush && tech == Technique::Standard {
+                            // (the screen shakes hard, the light whites out, the camera punches in)
+                            shake = (1.0 - sa / 0.9).max(0.0).powi(2) * 0.3;
+                            light = (1.0 - sa / 0.5).max(0.0) * 1.6;
+                            punch = (1.0 - sa / 0.6).max(0.0);
+                        }
+                        if sa < 0.4 {
+                            let y = match tech {
+                                Technique::Trip => 0.32,
+                                Technique::AirSpinKick | Technique::HelicopterKick => 1.55,
+                                Technique::FlyingKnee => 1.25,
+                                Technique::UppercutLaunch => 1.65,
+                                _ => match m.kind {
+                                    Kind::Sweep => 0.35,
+                                    Kind::Kick => 1.2,
+                                    _ => 1.45,
+                                },
+                            };
+                            sparks = Some((x[o] - face * 0.2, y, sa / 0.4, m.block, m.dmg as f32 + (m.ts as f32 % 97.0)));
+                        }
                     }
                     if sa < 0.9 && !m.block {
                         dmg = [x[o], o as f32, sa / 0.9, m.dmg as f32];
                     }
-                } else if !ranged && t > imp * 0.5 {
+                } else if !ranged && t > imp * 0.5 && tech != Technique::WallThrow {
                     // (the defender braces as the blow comes)
-                    pose[o] = mix(&STANCE, &pose_of("block"), if m.block { bump(t, imp * 0.5, imp, 1.0) } else { 0.0 });
+                    pose[o] = mix(so, &pose_of("block"), if m.block { bump(t, imp * 0.5, imp, 1.0) } else { 0.0 });
                 }
                 // (the attacker is busy until the move's end; the defender until it comes, and as they
                 // recover)
                 free[w] = ((t - 0.85) / 0.15).clamp(0.0, 1.0);
-                free[o] = if t < imp { (1.0 - t / (imp * 0.6)).clamp(0.0, 1.0) } else { (((t - imp) / (1.0 - imp)) * 2.0 - 1.0).clamp(0.0, 1.0) };
+                free[o] = if tech == Technique::WallThrow && !m.block && m.evade == 0 {
+                    0.0
+                } else if t < imp {
+                    (1.0 - t / (imp * 0.6)).clamp(0.0, 1.0)
+                } else {
+                    (((t - imp) / (1.0 - imp)) * 2.0 - 1.0).clamp(0.0, 1.0)
+                };
                 if m.evade > 0 {
                     // ducking under, or jumping over: the blow goes by, nothing is knocked back
                     let (name, from) = if m.evade == 1 { ("duck", imp - 0.22) } else { ("hop", imp - 0.18) };
                     let k = bump(t, from, imp - 0.02, (imp + 0.38).min(1.0));
-                    pose[o] = mix(&STANCE, &pose_of(name), k);
+                    pose[o] = mix(so, &pose_of(name), k);
                     x[o] = if w == 0 { GAP } else { -GAP };
+                    z[o] = 0.0;
                     sparks = None;
+                    wall_hit = None;
                     free[o] = 0.0;
                 }
                 if m.ko && t >= imp {
@@ -3871,8 +4332,8 @@ impl Game {
                 }
                 if m.ko && s > d {
                     free = [0.0; 2];
-                    let lk = &self.looks[w];
-                    pose[w] = arms_up(&STANCE, &victory(lk.victory, 0.0, lk.tempo, lk.lefty, 0.0), (s - d) / 1.1);
+                    let lk = &self.looks[lanes[w]];
+                    pose[w] = arms_up(sw, &victory(lk.victory, 0.0, lk.tempo, lk.lefty, 0.0), (s - d) / 1.1);
                     cheer = 1.0;
                 }
             } else if matches!(m.kind, Kind::Undo | Kind::Hotfix) {
@@ -3969,9 +4430,10 @@ impl Game {
         let mut shown = [false; MAX_FIGHTERS];
         if !arena {
             for k in 0..2 {
-                // (facing each other, wherever they've stepped)
+                // (facing each other, wherever they've stepped, plus any full-body spin from spin kicks/elbows/throws)
                 let o = 1 - k;
                 spots[k] = Spot::facing(x[k], z[k], x[o] - x[k], z[o] - z[k]);
+                spots[k].yaw += spin_yaw[k];
                 rpose[k] = pose[k];
                 rglow[k] = glow[k];
                 rflash[k] = flash[k];
@@ -4016,6 +4478,7 @@ impl Game {
                         // (off the line their own way, facing the other wherever they've stepped)
                         let o = 1 - s;
                         spots[k] = Spot::facing(sx, a[1] + z[s], x[o] - x[s], z[o] - z[s]);
+                        spots[k].yaw += spin_yaw[s];
                         rpose[k] = pose[s];
                         rglow[k] = glow[s];
                         rflash[k] = flash[s];
@@ -4548,6 +5011,43 @@ impl Game {
             sc_.glow([px, py, 0.0], 1.3, c, 0.55);
             sc_.glow([px, py, 0.0], 0.42, [1.0, 1.0, 1.0], 0.95);
             sc_.lit(SPHERE, rx(&ry(&sc(&at(px, py, 0.0), 0.22, 0.22, 0.22), time * 9.0), time * 7.0), [1.0, 1.0, 1.0], 2.5 + p, 0.0);
+        }
+        if let Some((wx, wy, wz, a, w)) = wall_hit {
+            // Wall-slam impact: bright shockwave ring flat on the wall, flash, and wall debris bursting outward!
+            let c = LOOKS[w].accent;
+            let fade = (1.0 - a).max(0.0);
+            let r = 0.25 + a * 2.4;
+            sc_.glow([wx, wy, wz + 0.12], 0.9 + a * 2.2, [1.0, 0.95, 0.85], fade * 0.85);
+            sc_.glow([wx, wy, wz + 0.14], 0.6 + a * 3.0, c, fade * 0.45);
+            for i in 0..16 {
+                let ang = i as f32 / 16.0 * std::f32::consts::TAU;
+                sc_.glow([wx + ang.cos() * r, wy + ang.sin() * r * 0.85, wz + 0.1], 0.16 * fade + 0.04, [1.0, 0.85, 0.55], fade * 0.85);
+            }
+            for i in 0..12u32 {
+                let ang = hash(i + 700) * std::f32::consts::TAU;
+                let spd = 1.6 + hash(i + 701) * 2.8;
+                let px = wx + ang.cos() * spd * a;
+                let py = (wy + ang.sin() * spd * 0.7 * a - 2.6 * a * a).max(0.05);
+                let pz = wz + 0.15 + (0.9 + hash(i + 702) * 1.4) * a;
+                let sz = 0.04 + hash(i + 703) * 0.06;
+                let m = rz(&rx(&at(px, py, pz), a * 8.0), a * 6.0);
+                sc_.lit(CUBE, sc(&m, sz, sz * 0.8, sz), [0.35, 0.34, 0.36], 0.0, 0.3);
+            }
+        }
+        if let Some((sx, sy, sz, p, w)) = spin_arc {
+            // Aerial spin-kick / helicopter-kick motion ribbon arcing around the spinning foot!
+            let c = LOOKS[w].accent;
+            let base_a = p * std::f32::consts::TAU * 1.2;
+            for i in 0..10 {
+                let f = i as f32 / 10.0;
+                let ang = base_a - f * 2.1;
+                let r = 0.72 + 0.12 * (1.0 - f);
+                let alpha = (1.0 - f) * 0.65;
+                sc_.glow([sx + ang.cos() * r, sy + (ang * 2.0).sin() * 0.08, sz + ang.sin() * r * 0.75], 0.18 * (1.0 - f * 0.5), c, alpha);
+                if i < 4 {
+                    sc_.glow([sx + ang.cos() * r, sy, sz + ang.sin() * r * 0.75], 0.09, [1.0, 1.0, 1.0], alpha * 0.9);
+                }
+            }
         }
         if let Some((sx, sy, a, block, seed)) = sparks {
             let c = if block { [0.5, 0.8, 1.0] } else { [1.0, 0.75, 0.3] };
@@ -6733,6 +7233,54 @@ mod tests {
             g.room = r;
             g.build(1.0);
             assert!(g.scene.parts.iter().all(|p| p.m.iter().chain(p.color.iter()).all(|v| v.is_finite())), "room {r}");
+        }
+    }
+
+    #[test]
+    fn git_history_assigns_distinct_fighting_styles() {
+        let mut h = History::default();
+        // Rapid-fire surgical fix bursts -> Boxer
+        for i in 0..8 {
+            h.add_full(1000.0 + i as f64 * 120.0, "boxer_dev", "fix typo in parser", false, &[("a.rs", 1)]);
+        }
+        // Rebased feature additions -> Taekwondo
+        for i in 0..8 {
+            h.add_full(10_000.0 + i as f64 * 5000.0, "tkd_dev", "add new module", true, &[("n1.rs", 0), ("n2.rs", 0)]);
+        }
+        // Massive multi-file refactors -> Brawler
+        let big: Vec<(&str, u8)> = vec![("f1", 1), ("f2", 1), ("f3", 1), ("f4", 1), ("f5", 1), ("f6", 1), ("f7", 1), ("f8", 1), ("f9", 1), ("f10", 1), ("f11", 1), ("f12", 1)];
+        for i in 0..8 {
+            h.add_full(20_000.0 + i as f64 * 8000.0, "brawler_dev", "refactor core engine", false, &big);
+        }
+        // Heavy code deletions -> Judo
+        for i in 0..8 {
+            h.add_full(30_000.0 + i as f64 * 8000.0, "judo_dev", "remove deprecated code", false, &[("d1", 2), ("d2", 2), ("d3", 2)]);
+        }
+        assert_eq!(h.style_of(h.author_index("boxer_dev").unwrap()), FightStyle::Boxer);
+        assert_eq!(h.style_of(h.author_index("tkd_dev").unwrap()), FightStyle::Taekwondo);
+        assert_eq!(h.style_of(h.author_index("brawler_dev").unwrap()), FightStyle::Brawler);
+        assert_eq!(h.style_of(h.author_index("judo_dev").unwrap()), FightStyle::Judo);
+    }
+
+    #[test]
+    fn advanced_techniques_spin_trip_and_wall_throw_build_cleanly() {
+        let mut g = Game::new();
+        g.add_commit_full(0.0, "alice", "init", false, &[("a.rs", 0), ("b.rs", 0), ("c.rs", 0), ("d.rs", 0), ("e.rs", 0), ("f.rs", 0), ("g.rs", 0), ("h.rs", 0)]);
+        g.add_commit_full(5e5, "bob", "kick", false, &[("a.rs", 1), ("b.rs", 1), ("c.rs", 1)]);
+        g.add_commit_full(10e5, "alice", "sweep", false, &[("a.rs", 2), ("b.rs", 2)]);
+        g.add_commit_full(15e5, "bob", "big special", false, &[("c.rs", 1), ("d.rs", 1), ("e.rs", 1), ("f.rs", 1), ("g.rs", 1), ("h.rs", 1), ("a.rs", 1), ("b.rs", 1)]);
+        assert!(g.start("alice", "bob"));
+        g.set_done(true);
+        for s in 0..6u8 {
+            g.looks[0].style = FightStyle::from_u8(s);
+            g.looks[1].style = FightStyle::from_u8((s + 1) % 6);
+            g.room = (s as usize) % ROOMS.len();
+            g.seek(0);
+            for _ in 0..120 {
+                g.advance(0.05);
+                g.build(16.0 / 9.0);
+                assert!(g.scene.parts.iter().all(|p| p.m.iter().all(|v| v.is_finite())));
+            }
         }
     }
 }
