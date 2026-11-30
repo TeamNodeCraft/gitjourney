@@ -142,7 +142,11 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   gold, just the ones that tell the fight, all from git: wipe-outs, files held at the end (of
   their stake), commits, overwrites, the fastest reply (how soon after the other touched a file
   they overwrote it), and force pushes when there were any. It's sized to the stage, clear of
-  the controls. Rust throughout:
+  the controls. Then, Netflix style, the next fight counts down (10 seconds; Play now or Enter,
+  Cancel or Escape; N skips to it any time): the fights the picker's filters let through come
+  first, in its order (a player, an opponent, a file), then one not yet watched, drawn at random
+  but favouring long, close fights; once all have been seen, a rematch. Watched fights are
+  remembered in this browser, per repository. Rust throughout:
   `core/src/fighter.rs` holds the rules (plain functions of the history, tested; the same
   history gives the same fight, so the scrubber jumps anywhere), the fight's playback and each
   frame's scene (the fighters' poses, the rooms, the effects), and `viz/src/arena.rs` draws it

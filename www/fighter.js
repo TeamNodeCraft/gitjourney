@@ -25,7 +25,7 @@ const KO_EXTRA = 1.8;
 const CARD_AT = 3.8, ROW_EVERY = 0.16, COUNT_S = 0.7;
 
 let viz = null, arena = null, creating = null, raf = 0, lastT = 0, visible = true;
-let hist = { gen: -1, upTo: 0, done: false, total: 0 };
+let hist = { gen: -1, upTo: 0, done: false, total: 0, repo: '' };
 let msgs = []; // each commit's message, by its index in the history
 let fighting = false, names = ['Player 1', 'Player 2'];
 let resume = null; // the fight to pick up again when the history reloads (the playback started over)
@@ -74,7 +74,7 @@ function pull() {
   if (h.gen !== hist.gen) {
     // (another repository, or a new load: start over)
     h = fightHistory(0);
-    hist = { gen: h.gen, upTo: 0, done: false, total: 0 };
+    hist = { gen: h.gen, upTo: 0, done: false, total: 0, repo: h.repo ?? '' };
     msgs = [];
     arena.reset();
     if (fighting) { const again = current; backToPicker(); resume = again; }
@@ -85,6 +85,7 @@ function pull() {
   }
   hist.upTo = h.upTo;
   hist.total = h.total;
+  hist.repo = h.repo ?? hist.repo;
   if (h.done && !hist.done) arena.set_done(true);
   hist.done = h.done;
   refreshFights();
@@ -145,13 +146,99 @@ const SORTS = {
   long: (x, y) => (y.end - y.start) - (x.end - x.start),
 };
 
-function renderFights() {
+/** The fights the picker's filters let through, in its order; and whether any filter is set. */
+function filtered() {
   const who = el('gf-who').value, vs = el('gf-vs').value;
   const file = el('gf-file').value.trim().toLowerCase();
-  const shown = fights.filter((f) => (!who || f.a === who || f.b === who)
+  const list = fights.filter((f) => (!who || f.a === who || f.b === who)
     && (!vs || f.a === vs || f.b === vs)
     && (!file || f.files.some((p) => p.toLowerCase().includes(file))))
     .sort(SORTS[el('gf-sort').value] ?? SORTS.big);
+  return { list, chosen: !!(who || vs || file) };
+}
+
+// ---- the fights watched (in this browser, per repository), and the next one to play
+
+const fightKey = (f) => `${f.a}\u0000${f.b}\u0000${f.start}`;
+const seenKey = () => `gitfighter-seen:${hist.repo}`;
+function seenSet() {
+  try { return new Set(JSON.parse(localStorage.getItem(seenKey()) ?? '[]')); } catch { return new Set(); }
+}
+function markSeen(f) {
+  const seen = seenSet();
+  seen.add(fightKey(f));
+  // (the most recent few thousand are plenty)
+  try { localStorage.setItem(seenKey(), JSON.stringify([...seen].slice(-3000))); } catch { /* private mode: forget */ }
+}
+
+/** The next fight: the ones the user filtered for first (a player, an opponent, a file), in the
+ *  picker's order; then a good one they haven't seen, at random but favouring the long, close
+ *  ones; once everything's been seen, any other. */
+function nextFight() {
+  const seen = seenSet();
+  const fresh = (f) => f !== current && !seen.has(fightKey(f)) && !(current && fightKey(f) === fightKey(current));
+  const { list, chosen } = filtered();
+  if (chosen) {
+    const mine = list.find(fresh);
+    if (mine) return { f: mine, why: 'from your filter' };
+  }
+  let pool = fights.filter(fresh), why = 'not seen yet';
+  if (!pool.length) { pool = fights.filter((f) => !current || fightKey(f) !== fightKey(current)); why = 'a rematch'; }
+  if (!pool.length) return null;
+  // (how good a fight is: its exchanges, more so when close; a weighted draw)
+  const worth = (f) => f.ex * (1.5 - Math.abs(f.hits[0] - f.hits[1]) / Math.max(1, f.ex));
+  const total = pool.reduce((t, f) => t + worth(f), 0);
+  let r = Math.random() * total;
+  for (const f of pool) { r -= worth(f); if (r <= 0) return { f, why }; }
+  return { f: pool[pool.length - 1], why };
+}
+
+const NEXT_S = 10;
+let next = null; // { f, why, start, paused } while the countdown shows; 'cancelled' once dismissed
+function showNext(on) {
+  const box = el('gf-next');
+  el('gf-stage').classList.toggle('gf-next-on', on && !!next && next !== 'cancelled');
+  if (!on) {
+    // (scrubbed back from the end: the countdown, or its dismissal, starts over next time)
+    next = null;
+    if (!box.hidden) box.hidden = true;
+    return;
+  }
+  if (next === 'cancelled') return;
+  if (!next) {
+    const pick = nextFight();
+    if (!pick) return;
+    next = { ...pick, start: performance.now() };
+    const f = pick.f;
+    const days = Math.max(1, Math.round((f.end - f.start) / 86400));
+    box.querySelector('.gf-next-vs .p1').textContent = label(f.a);
+    box.querySelector('.gf-next-vs .p2').textContent = label(f.b);
+    box.querySelector('.gf-next-meta').textContent = `${fmt.format(f.ex)} exchanges · ${f.hits[0]}–${f.hits[1]} · ${fmtShort(f.start)} (${fmt.format(days)} day${days === 1 ? '' : 's'})`;
+    box.querySelector('.gf-next-why').textContent = pick.why;
+    box.querySelector('.gf-next-files').textContent = f.files.slice(0, 3).map(base).join(', ');
+    box.hidden = false;
+  }
+  const left = Math.max(0, NEXT_S - (performance.now() - next.start) / 1000);
+  const n = String(Math.ceil(left));
+  const count = box.querySelector('.gf-next-count');
+  if (count.textContent !== n) count.textContent = n;
+  box.style.setProperty('--left', String(left / NEXT_S));
+  if (left <= 0) playNext();
+}
+function playNext() {
+  const f = next && next !== 'cancelled' ? next.f : null;
+  next = null;
+  el('gf-next').hidden = true;
+  if (f) startFight(f);
+}
+function cancelNext() {
+  next = 'cancelled';
+  el('gf-next').hidden = true;
+  el('gf-stage').focus({ preventScroll: true });
+}
+
+function renderFights() {
+  const { list: shown } = filtered();
   const list = el('gf-list');
   list.textContent = '';
   for (const f of shown.slice(0, 100)) {
@@ -192,6 +279,9 @@ function startFight(f) {
   pull();
   if (!arena.start_fight(f.i)) return;
   current = f;
+  markSeen(f);
+  next = null;
+  el('gf-next').hidden = true;
   begin(f.a, f.b);
 }
 
@@ -217,6 +307,8 @@ function backToPicker() {
   el('gf-announce').textContent = '';
   el('gf-card').hidden = true;
   card = null;
+  next = null;
+  el('gf-next').hidden = true;
   el('gf-caption').textContent = '';
   el('gf-wait').hidden = true;
   current = null;
@@ -422,6 +514,8 @@ function frame(now) {
     if (shownCaption !== i) { shownCaption = i; el('gf-caption').textContent = caption(h); }
     announce(h);
     endCard(h);
+    // (at the final bell's end: the next fight counts down, Netflix style)
+    showNext(over && i === count - 1 && h[2] >= h[3] - 0.05 && !waiting);
     el('gf-wait').hidden = !waiting;
     if (over && !arena.playing()) syncPlay();
   }
@@ -471,6 +565,8 @@ export function initFighter() {
     b.addEventListener('click', () => { set(!get()); b.setAttribute('aria-pressed', String(get())); });
   }
   el('gf-open').addEventListener('click', open);
+  el('gf-next-play').addEventListener('click', playNext);
+  el('gf-next-cancel').addEventListener('click', cancelNext);
   el('gf-who').addEventListener('change', () => { syncVs(); renderFights(); });
   for (const id of ['gf-vs', 'gf-sort']) el(id).addEventListener('change', renderFights);
   el('gf-file').addEventListener('input', renderFights);
@@ -562,7 +658,19 @@ function initFullscreen() {
   stage.addEventListener('pointerdown', (e) => { if (e.target === el('gf-canvas')) stage.focus({ preventScroll: true }); });
   stage.addEventListener('keydown', (e) => {
     if (e.target.matches('select, input') && e.key !== 'f' && e.key !== 'F') return;
-    if (e.key === ' ' || e.key === 'k') {
+    const counting = next && next !== 'cancelled';
+    if (counting && e.key === 'Enter') {
+      e.preventDefault();
+      playNext();
+    } else if (counting && e.key === 'Escape') {
+      e.preventDefault();
+      cancelNext();
+    } else if ((e.key === 'n' || e.key === 'N') && fighting) {
+      // (straight on to the next fight)
+      e.preventDefault();
+      const pick = nextFight();
+      if (pick) startFight(pick.f);
+    } else if (e.key === ' ' || e.key === 'k') {
       if (!arena || !fighting) return;
       e.preventDefault();
       arena.set_playing(!arena.playing());
