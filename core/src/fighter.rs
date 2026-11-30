@@ -1741,7 +1741,35 @@ fn draw_endo(p: &mut Pen, r: &Rig, o: &Opts, look: &Look) {
 
 // ------------------------------------------------------------ playing a fight
 
-const GAP: f32 = 1.3;
+// (each fighter's distance from the centre at rest: close enough that a blow is a step or two in)
+const GAP: f32 = 1.0;
+/// a stride's length: half a walk cycle covers it
+const STRIDE: f32 = 0.62;
+
+/// The walk cycle laid over a pose: `phase` runs with the distance walked (forwards or back),
+/// `amount` how much they're walking (0 standing, 1 striding out). Hips swing, the knee of the
+/// leg swinging through folds, the arms swing against the legs, the body bobs at each step and
+/// leans into the walk. Standing, they bounce lightly from foot to foot.
+fn stride(p: &mut Pose, phase: f32, amount: f32, time: f32) {
+    let a = amount;
+    let (sn, cs) = phase.sin_cos();
+    p[HIPL] += a * 0.62 * sn;
+    p[HIPR] -= a * 0.62 * sn;
+    p[KNL] -= a * (0.12 + 0.85 * (-cs).max(0.0));
+    p[KNR] -= a * (0.12 + 0.85 * cs.max(0.0));
+    p[SHL] -= a * 0.24 * sn;
+    p[SHR] += a * 0.24 * sn;
+    p[TWIST] += a * 0.12 * sn;
+    p[Y] -= a * 0.045 * (1.0 - (2.0 * phase).cos().abs());
+    p[LEAN] += a * 0.08;
+    // (on the spot: a light bounce from foot to foot)
+    let idle = (1.0 - a) * 0.5;
+    let b = (time * 3.6).sin();
+    p[KNL] -= idle * 0.16 * b.max(0.0);
+    p[KNR] -= idle * 0.16 * (-b).max(0.0);
+    p[HIPL] += idle * 0.06 * b.max(0.0);
+    p[HIPR] += idle * 0.06 * (-b).max(0.0);
+}
 
 pub struct Game {
     pub hist: History,
@@ -1754,6 +1782,10 @@ pub struct Game {
     time: f64,
     yaw: f32,
     dist: f32,
+    /// each fighter's walk: its phase, where they were last frame, how much they're walking
+    walk: [(f32, f32, f32); 2],
+    /// the last frame's real seconds
+    last_dt: f32,
     /// which room they fight in (see ROOMS)
     pub room: usize,
     /// the fights found in the history (see find_fights), as of `episodes_at` commits
@@ -1786,7 +1818,7 @@ pub struct Hud<'a> {
 
 impl Game {
     pub fn new() -> Game {
-        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 2.0, time: 0.0, yaw: 0.0, dist: 7.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: LOOKS, scene: Scene::default() }
+        Game { hist: History::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 2.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0)], last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: LOOKS, scene: Scene::default() }
     }
 
     pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
@@ -1904,6 +1936,7 @@ impl Game {
 
     pub fn advance(&mut self, dt: f64) {
         self.time += dt;
+        self.last_dt = dt as f32;
         let Some(f) = &self.fight else { return };
         if !self.playing || f.moves.is_empty() {
             return;
@@ -1975,7 +2008,8 @@ impl Game {
                 };
                 let ranged = matches!(m.kind, Kind::Special | Kind::Revert | Kind::ForcePush) || (m.kind == Kind::Super && m.n == 0);
                 if !ranged {
-                    x[w] = -face * GAP + (2.0 * face * GAP - face * reach) * bump(t, 0.0, imp * 0.7, 1.0);
+                    // (stepping in to strike, then stepping back out)
+                    x[w] = -face * GAP + face * (2.0 * GAP - reach).max(0.0) * bump(t, 0.0, imp * 0.8, 1.0);
                 }
                 let name = match m.kind {
                     Kind::Punch | Kind::Rebase => "punch",
@@ -2112,15 +2146,35 @@ impl Game {
                 x[1 - wi] += if wi == 0 { 0.4 } else { -0.4 } * ease(s / 0.8);
                 cheer = 1.0;
             } else if m.kind == Kind::Round && s < 1.0 {
-                // (walking in from the corners)
+                // (walking in from the corners: the walk cycle strides them in)
                 let k = ease(s);
                 x = [-4.0 + (4.0 - GAP) * k, 4.0 - (4.0 - GAP) * k];
-                let step = (s * 14.0).sin();
-                for p in pose.iter_mut() {
-                    p[HIPL] += step * 0.4 * (1.0 - k);
-                    p[HIPR] -= step * 0.4 * (1.0 - k);
-                }
             }
+        }
+
+        // the footwork: wherever a fighter moves on their feet, they walk (forwards or back), the
+        // cycle running with the distance covered so the feet don't skate; not while knocked
+        // back, falling or in the air; a jump in place (the scrubber) resets it
+        let dt = self.last_dt.max(0.0);
+        for k in 0..2 {
+            let face = if k == 0 { 1.0 } else { -1.0 };
+            let w = &mut self.walk[k];
+            let dx = x[k] - w.1;
+            w.1 = x[k];
+            let teleport = dx.abs() > 0.6;
+            let on_feet = pose[k][FALL] == 0.0 && pose[k][Y] < 0.05 && pose[k][LEAN] > -0.3 && flash[k] < 0.05;
+            if !teleport && on_feet {
+                w.0 += dx * face / STRIDE * PI;
+            }
+            let speed = if dt > 0.0 && !teleport { dx.abs() / dt } else { 0.0 };
+            let target = if on_feet { (speed / 1.6).min(1.0) } else { 0.0 };
+            // (it eases in and out over a few frames)
+            w.2 += (target - w.2) * (1.0 - (-dt * 16.0).exp());
+            if !on_feet {
+                w.2 = w.2.min(0.2);
+            }
+            let (phase, amount) = (w.0, w.2);
+            stride(&mut pose[k], phase, if on_feet { amount } else { 0.0 }, time + k as f32 * 0.9);
         }
 
         // the camera: low, following the fighters, shaking on hits
@@ -3116,6 +3170,27 @@ mod tests {
         assert_eq!(core(&g), 0);
         // (the blast: rings, a pillar, sparks: many more glows than before it)
         assert!(glows(&g) > quiet + 30);
+    }
+
+    #[test]
+    fn fighters_stride_as_they_step_in() {
+        let mut g = Game::new();
+        g.add_commit(0.0, "ann", &[("a.rs", 0)]);
+        g.add_commit(9e5, "bob", &[("a.rs", 1)]);
+        assert!(g.start("ann", "bob"));
+        let i = g.fight().unwrap().moves.iter().position(|m| m.kind == Kind::Punch).unwrap();
+        g.seek(i);
+        // (bob steps in: his hips swing back and forth through the move's first part)
+        let mut hips = vec![];
+        for _ in 0..12 {
+            g.advance(0.02);
+            g.build(1.5);
+            let p = g.walk[1];
+            hips.push(p.2);
+        }
+        assert!(hips.iter().any(|&a| a > 0.5), "{hips:?}");
+        // (ann, standing her ground, barely walks)
+        assert!(g.walk[0].2 < 0.2);
     }
 
     #[test]
