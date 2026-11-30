@@ -524,12 +524,13 @@
     #gf-stage.idle { cursor: none; }
     #gf-stage.idle #gf-dock { opacity: 0; pointer-events: none; }
     /* before a fight: the fighters to choose, over the arena */
-    #gf-pick { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; pointer-events: none; }
+    /* (between the health bars at the top and the control bar at the bottom; the list scrolls inside) */
+    #gf-pick { position: absolute; left: 0; right: 0; top: 80px; bottom: 58px; z-index: 3; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 4px 12px; box-sizing: border-box; pointer-events: none; }
     #gf-pick[hidden] { display: none; }
     .gf-card { pointer-events: auto; display: grid; justify-items: center; gap: 12px; padding: 16px 20px 14px; max-width: calc(100% - 24px); border-radius: 10px;
       background: rgb(8 10 18 / .72); border: 1px solid rgb(255 255 255 / .16); backdrop-filter: blur(6px); color: #fff; box-shadow: 0 10px 40px rgb(0 0 0 / .5); }
     .gf-card-title { font-weight: 900; font-style: italic; text-transform: uppercase; letter-spacing: .06em; font-size: 18px; color: #ffd23f; text-shadow: 0 3px 0 #b3260f; }
-    .gf-finder { width: min(680px, calc(100% - 24px)); max-height: calc(100% - 150px); grid-template-rows: auto auto minmax(0, 1fr) auto; justify-items: stretch; margin-top: 30px; }
+    .gf-finder { width: min(680px, 100%); max-width: 100%; max-height: 100%; min-height: 0; flex: 0 1 auto; box-sizing: border-box; gap: 10px; padding: 12px 16px 10px; grid-template-rows: auto auto minmax(0, 1fr) auto; justify-items: stretch; }
     .gf-finder .gf-card-title { justify-self: center; }
     .gf-filters { display: flex; flex-wrap: wrap; gap: 6px 10px; justify-content: center; }
     .gf-filters label { display: flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: #9aa0b2; }
@@ -546,6 +547,7 @@
     .gf-meta2 { color: #b9bdc9; font-size: 11px; white-space: nowrap; }
     .gf-files { grid-column: 1 / -1; color: #8b90a0; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     @container (max-width: 560px) { #fight-panel #gf-list button { grid-template-columns: 1fr; } .gf-meta2 { white-space: normal; } }
+    @container (max-height: 440px) { .gf-finder { gap: 6px; padding: 8px 12px 6px; } .gf-card-title { font-size: 14px; } #gf-pick { top: 72px; } }
     #fight-panel .gf-card select { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; height: 30px; padding: 0 8px; border-radius: 6px; color: #f2f3f6;
       background: rgb(20 22 30 / .8); border: 1px solid rgb(255 255 255 / .22); cursor: pointer; max-width: 230px; }
     #fight-panel .gf-go { font: 900 italic 18px ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .08em; padding: 8px 28px; border-radius: 8px;
