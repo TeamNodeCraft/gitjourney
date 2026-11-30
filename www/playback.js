@@ -97,6 +97,8 @@ function clearHistory() {
   Object.assign(listing, { head: null, nextPage: 0, total: 0, busy: false });
   chunks = [];
   fromCache = 0;
+  cachedSeen = new Set();
+  unansweredCount = 0;
   mapped = false;
   feedAt = -1;
   loadingChunks = 0;
@@ -390,7 +392,16 @@ const CONCURRENT = 4; // chunks downloading at once
 // oldest commit), each 'queued', 'loading' or 'done', with its commits in `sink` until fed
 let chunks = [];
 let mapped = false; // the map is whole (its oldest end found)
-let fromCache = 0; // commits this load took from the device
+let fromCache = 0; // commits this load took from the device (each once)
+// requests that failed outright this load (split like refusals, up to a few: see loadRange)
+let unansweredCount = 0;
+const UNANSWERED_MAX = 4;
+let cachedSeen = new Set();
+/** Counts commits taken from the device, each once (saved stretches can overlap, a merge's parts
+ *  sharing commits). */
+function tookFromCache(commits) {
+  for (const c of commits) if (!cachedSeen.has(c.sha)) { cachedSeen.add(c.sha); fromCache++; }
+}
 let feedAt = -1; // the next chunk to feed, counting down to the newest (0)
 let loadingChunks = 0;
 const planIndex = new Map(); // sha → index in plan
@@ -594,22 +605,23 @@ async function contains(base, head) {
 }
 
 /** Everything `newer` has that the merge base of the two hasn't: one patch, or in parts. */
-async function loadRange(older, newer, my, depth, sink) {
+async function loadRange(older, newer, my, depth, sink, path = null) {
   if (older === newer) return;
   if (depth > MAX_DEPTH) throw Object.assign(new Error('GitHub could not make a patch for part of this history.'), { skip: true });
   const key = `range2:${repo.toLowerCase()}:${older}...${newer}`;
   const saved = await cacheGet(key);
   if (my !== gen) return;
-  if (saved?.commits) { fromCache += saved.commits.length; sink.out.push(...saved.commits); return; }
-  // (saved in parts: each a stretch of its own. A part that is this very stretch, or a stretch
-  // already followed in this load, was saved by a version that could write one, and following it
-  // would loop for ever, freezing the page: such an entry is passed over and this stretch asked
-  // for again. An empty part is fine: it's nothing to load)
-  const followed = (sink.ctx.followed ??= new Set());
-  const loops = saved?.parts && (followed.has(key) || saved.parts.some(([a, b]) => a === older && b === newer));
-  followed.add(key);
-  if (saved?.parts && !loops) return loadParts(saved, my, depth, sink);
-  if (saved?.list) return loadList(older, newer, my, sink);
+  if (saved?.commits) { tookFromCache(saved.commits); sink.out.push(...saved.commits); return; }
+  // (saved in parts: each a stretch of its own. A part that leads back to this very stretch (it,
+  // or one of the stretches this one is a part of) was saved by a version that could write one,
+  // and following it would loop for ever, freezing the page: such an entry is passed over and
+  // this stretch asked for again. A stretch reached twice by different ways (a merge's parts can
+  // share one) is no loop; an empty part is fine too: it's nothing to load)
+  const within = new Set(path ?? []).add(key);
+  const keyOf = (a, b) => `range2:${repo.toLowerCase()}:${a}...${b}`;
+  const loops = saved?.parts?.some(([a, b]) => within.has(keyOf(a, b)));
+  if (saved?.parts && !loops) return loadParts(saved, my, depth, sink, within);
+  if (saved?.list) return loadList(older, newer, my, sink, key);
   // the patch, read as it streams in: each commit into the sink (and on to the picture) as soon
   // as it is whole
   const got = [];
@@ -647,7 +659,13 @@ async function loadRange(older, newer, my, depth, sink) {
     }
     let how = null;
     // (refused, or GitHub failing on it: in smaller parts)
-    const refused = e.status === 422 || e.status === 406 || e.status === 413 || e.status >= 500;
+    // (a request that fails outright, with no answer to read, is most often GitHub giving up on a
+    // slow patch (a gateway timeout the browser can't show): it's split like a refusal)
+    // A few at most: more failing like that in one load is the network itself, and the load stops
+    // (as when the hour's requests run out) instead of splitting everything into ever more requests
+    const unanswered = e.status == null && /fetch|network|load failed/i.test(e?.message ?? '');
+    if (unanswered && ++unansweredCount > UNANSWERED_MAX) throw Object.assign(new Error('The network failed: GitHub could not be reached.'), { network: true });
+    const refused = e.status === 422 || e.status === 406 || e.status === 413 || e.status >= 500 || unanswered;
     if (e.status === 404) how = await historyParts(newer, my); // (no common ancestor: its own history)
     else if (refused) {
       if (++sink.ctx.splits > MAX_SPLITS) throw Object.assign(new Error('GitHub could not make a patch for part of this history.'), { skip: true });
@@ -658,7 +676,7 @@ async function loadRange(older, newer, my, depth, sink) {
       if (my !== gen) return;
       if (!how) throw Object.assign(e, { skip: true });
       cachePut(key, how);
-      if (how.list) return await loadList(older, newer, my, sink);
+      if (how.list) return await loadList(older, newer, my, sink, key);
       return await loadParts(how, my, depth + 1, sink);
     } finally {
       if (refused && my === gen) slow--;
@@ -670,7 +688,7 @@ async function loadRange(older, newer, my, depth, sink) {
 
 /** A range commit by commit: its commits (the compare's own list), each by its own request (kept
  *  on this device), PARTS_AT_ONCE … at a time. */
-async function loadList(older, newer, my, sink) {
+async function loadList(older, newer, my, sink, key = null) {
   const items = [];
   for (let page = 1; page <= 10; page++) {
     const r = await api(`/repos/${repo}/compare/${older}...${newer}?per_page=100&page=${page}`, { cache: false });
@@ -691,11 +709,15 @@ async function loadList(older, newer, my, sink) {
     }
   };
   await Promise.all(Array.from({ length: Math.min(PARTS_AT_ONCE * 2, keep.length) }, worker));
-  sink.out.push(...out.filter(Boolean));
+  const got = out.filter(Boolean);
+  sink.out.push(...got);
+  // (all of it in: kept as the stretch's commits, so a later load needs no request for it at all,
+  // not even for its list)
+  if (key && my === gen && got.length === keep.length) cachePut(key, { commits: got });
 }
 
 /** A range in parts: any commits of their own first (an extra root), then each part in order. */
-async function loadParts(how, my, depth, sink) {
+async function loadParts(how, my, depth, sink, path = null) {
   for (const item of how.adds ?? []) if (my === gen) sink.out.push(await rootCommit(item));
   // (the parts at once, PARTS_AT_ONCE at a time, each into its own list, then in order: a part
   // GitHub refuses costs it ~7.5 s, and those waits overlap instead of queueing)
@@ -705,7 +727,7 @@ async function loadParts(how, my, depth, sink) {
   const worker = async () => {
     while (next < how.parts.length && my === gen) {
       const i = next++;
-      await loadRange(how.parts[i][0], how.parts[i][1], my, depth, lists[i]);
+      await loadRange(how.parts[i][0], how.parts[i][1], my, depth, lists[i], path);
     }
   };
   await Promise.all(Array.from({ length: Math.min(PARTS_AT_ONCE, how.parts.length) }, worker));
@@ -740,12 +762,15 @@ async function splitParts(older, newer, my) {
   }
   if ((r.data?.total_commits ?? Infinity) <= PER_COMMIT_MAX) return { list: true };
   const items = [];
+  // (the line down from `newer`, a page at a time, only as far as it needs: to `older`, or past as
+  // many commits as the stretch has)
+  const total = r.data?.total_commits ?? Infinity;
   for (let page = 1; page <= STEP; page++) {
     const q = await api(`/repos/${repo}/commits?sha=${newer}&per_page=100&page=${page}`, { cache: false });
     if (my !== gen) return null;
     const it = Array.isArray(q.data) ? q.data : [];
     items.push(...it);
-    if (it.length < 100) break;
+    if (it.length < 100 || it.some((c) => c.sha === older) || items.length > total + 1) break;
   }
   const byId = new Map(items.map((c) => [c.sha, c]));
   const line = [];
@@ -812,7 +837,7 @@ function fill() {
         if (my !== gen) return;
         // (only running out of requests stops the load: the hour's, or this load's budget; any
         // other failure leaves this part out, with a note, and the rest carries on)
-        const stop = e === overBudget || /rate limit|refused|token|limit/i.test(e?.message ?? '');
+        const stop = e === overBudget || e?.network || /rate limit|refused|token|limit/i.test(e?.message ?? '');
         if (e.skip || !stop) {
           // (a part GitHub can't give: left out, not asked for again)
           skipped++;
