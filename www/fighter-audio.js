@@ -1,7 +1,7 @@
 // gitFighter's sound: everything synthesised live with the Web Audio API (no files to download).
 //
 // - Fight sounds, from the moment the HUD reports: whooshes, punches, kicks, a sweep's slide,
-//   charge-ups and energy blasts, block clangs (a metal clang when a robot takes the hit), the
+//   charge-ups and energy blasts, blocks and hits that land on flesh (on a robot, metal: a tink, a clang), the
 //   K.O., the round bell, a victory fanfare; an announcer through the browser's speech, if it has one
 //   (its words, in git's language, are www/fighter-calls.js: the banner shows the same).
 // - Each room's own ambience, quiet under the fight: the server room's air conditioning, hard drives
@@ -182,10 +182,12 @@ function hiss(t, dur, peak, out, { type = 'bandpass', freq = 1000, to = null, q 
 const sfx = {
   whoosh(t, size = 1) { hiss(t, 0.22 * size, 0.35, sfxBus, { freq: 600, to: 2600, q: 2.5, attack: 0.08 }); },
   punch(t, dmg) {
+    // (a fist landing on a body: the thump, the smack of it on skin and cloth; nothing bright or
+    // ringing, which sounded like metal)
     const k = Math.min(1.5, 0.6 + dmg / 15);
     tone(160, 'sine', t, 0.18, 0.9 * k, sfxBus, { to: 45 });
     hiss(t, 0.09, 0.7 * k, sfxBus, { type: 'lowpass', freq: 2500, to: 300 });
-    hiss(t, 0.03, 0.4, sfxBus, { type: 'highpass', freq: 3000 });
+    hiss(t, 0.045, 0.45, sfxBus, { freq: 1100, to: 600, q: 0.9, attack: 0.002 });
   },
   kick(t, dmg) {
     const k = Math.min(1.6, 0.7 + dmg / 14);
@@ -207,9 +209,17 @@ const sfx = {
     hiss(t, 0.25, 0.4, sfxBus, { type: 'highpass', freq: 5000 });
     sfx.punch(t, dmg);
   },
-  block(t) {
-    hiss(t, 0.08, 0.5, sfxBus, { freq: 2200, q: 4 });
-    tone(1250, 'triangle', t, 0.12, 0.15, sfxBus);
+  block(t, metal = false) {
+    if (metal) {
+      // (a robot's guard: a tink off metal)
+      hiss(t, 0.08, 0.5, sfxBus, { freq: 2200, q: 4 });
+      tone(1250, 'triangle', t, 0.12, 0.15, sfxBus);
+      return;
+    }
+    // (a person's: the blow taken on the forearms, a dull slap and thud)
+    tone(140, 'sine', t, 0.1, 0.5, sfxBus, { to: 70 });
+    hiss(t, 0.06, 0.5, sfxBus, { type: 'lowpass', freq: 1400, to: 250 });
+    hiss(t, 0.03, 0.25, sfxBus, { freq: 900, q: 0.8 });
   },
   clang(t) {
     // (metal: inharmonic partials ringing)
@@ -341,8 +351,9 @@ export function audioFrame(h, names, robot, playing) {
     st.lastSfx = t;
     // (whom the blow is aimed at: in the arena, the move's target, not simply 'the other one')
     const foe = names[h[65] ?? 1 - w] ?? '';
+    const metal = robot(foe);
     if (block && h[31] > 0) sfx.whoosh(t - 0.05, 1.2);
-    else if (block) sfx.block(t);
+    else if (block) sfx.block(t, metal);
     else if (kind === 'punch') sfx.punch(t, dmg);
     else if (kind === 'kick') sfx.kick(t, dmg);
     else if (kind === 'sweep') sfx.sweep(t, dmg);
@@ -351,7 +362,7 @@ export function audioFrame(h, names, robot, playing) {
     else sfx.blast(t, dmg);
     const combo = h[30] ?? 1;
     if (combo >= 3) say(CALLS.streak(combo).say);
-    if (!block && robot(foe)) sfx.clang(t);
+    if (!block && metal) sfx.clang(t);
     if (!block && dmg >= 10) cheer(t, Math.min(1.2, dmg / 20));
   }
   if (ko && !st.ko && s >= dur - KO_EXTRA) {

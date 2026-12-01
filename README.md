@@ -83,9 +83,11 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
   shoulder blades, a radius and ulna, a hinged jaw; hydraulics where the muscles would be); an "Agent …" wears a
   black suit and sunglasses (🕶️). A human's skin is [MakeHuman](http://www.makehumancommunity.org/)'s body
   (`core/src/fighter_mh.rs`; its assets are CC0): baked once (`scripts/fetch_makehuman.sh`, then
-  `scripts/bake_makehuman.py`) into `www/fighter-body.bin` (2.9 MB, 1.7 MB gzipped; fetched when
+  `scripts/bake_makehuman.py`) into `www/fighter-body.bin` (3.1 MB, 1.9 MB gzipped; fetched when
   gitFighter opens): its mesh, its teeth and tongue (MakeHuman's own, fitted to each body as
-  MakeHuman fits its proxies, their colours taken from their textures), its
+  MakeHuman fits its proxies, their colours taken from their textures), the karate gi's belted
+  tunic and loose trousers (MakeHuman Community's CC0 "Viking tunic" by rehmanpolanski and "wool
+  pants" by toigo, fitted the same way; the tunic's cloth smoothed off the body), its
   skeleton's weights folded onto the fighter rig's 13 bones, and its macro targets, each on its
   own. Each body is made at run time from MakeHuman's macro sliders, mixed as MakeHuman's own
   modifiers mix its targets (`BodyShape`): age (25, its young adult, to 90), gender, muscle,

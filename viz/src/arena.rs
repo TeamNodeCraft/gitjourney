@@ -707,21 +707,19 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
             weave /= wsum;
             fleck /= wsum;
         }
-        // (folds: soft, larger than the weave, and the cloth's mottling)
+        // (soft folds & subtle mottling — no harsh dark contour bands)
         let fold = noise(vec2<f32>(i.l.x * 13.0 + i.l.y * 4.0, i.l.z * 13.0 + i.l.y * 9.0)) * 0.65 + noise(vec2<f32>(i.l.y * 30.0, i.l.x * 22.0 + i.l.z * 22.0)) * 0.35;
         let mottle = noise(i.l.xy * 70.0 + i.l.zz * 50.0);
-        // (creases: dark lines where folds meet)
-        let crease = 1.0 - smoothstep(0.0, 0.07, abs(noise(vec2<f32>(i.l.x * 9.0 + i.l.y * 2.0, i.l.z * 9.0 + i.l.y * 6.0)) - 0.5));
-        var k = (0.91 + 0.18 * fold) * (0.94 + 0.12 * mottle) * (1.0 + 0.22 * weave * fine) * (1.0 - 0.28 * crease);
+        var k = (0.95 + 0.10 * fold) * (0.97 + 0.06 * mottle) * (1.0 + 0.09 * weave * fine);
         if (code > 4.5 && code < 5.5) {
             // (denim fades where it's worn: the fronts of the thighs, the knees)
             let wear = smoothstep(0.45, 0.85, noise(vec2<f32>(i.l.y * 7.0, i.l.z * 7.0 + i.l.x * 3.0)));
-            albedo = mix(albedo, albedo * 1.8 + vec3<f32>(0.05, 0.06, 0.09), wear * 0.5);
-            albedo = mix(albedo, vec3<f32>(0.75, 0.76, 0.78), fleck * 0.18 * fine);
+            albedo = mix(albedo, albedo * 1.6 + vec3<f32>(0.04, 0.05, 0.08), wear * 0.4);
+            albedo = mix(albedo, vec3<f32>(0.75, 0.76, 0.78), fleck * 0.10 * fine);
         }
         albedo = albedo * k;
-        n = normalize(n + (vec3<f32>(noise(i.l.xy * 26.0), noise(i.l.yz * 26.0), noise(i.l.zx * 26.0)) - 0.5) * 0.3);
-        // (each fabric's roughness; the weave's hollows and the creases are cavities)
+        n = normalize(n + (vec3<f32>(noise(i.l.xy * 26.0), noise(i.l.yz * 26.0), noise(i.l.zx * 26.0)) - 0.5) * 0.11);
+        // (each fabric's roughness; gentle weave micro-occlusion)
         if (code > 2.5 && code < 3.5) {
             sheen = 1.0; // (satin, nylon: a sheen along the cloth)
             rough = 0.34;
@@ -732,7 +730,7 @@ fn fs(i: VO) -> @location(0) vec4<f32> {
         } else {
             rough = 0.92;
         }
-        ao *= (1.0 - 0.15 * max(-weave, 0.0) * fine) * (1.0 - 0.15 * crease);
+        ao *= 1.0 - 0.06 * max(-weave, 0.0) * fine;
     }
     var c: vec3<f32>;
     if (mode > 7.5 && mode < 8.5) {

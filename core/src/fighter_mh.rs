@@ -401,12 +401,13 @@ fn mh_fold_weights(
                 folded[i][B_TORSO] += w_sc * (1.0 - lat);
             }
             // Keep clavicle influence on the collarbone and outer shoulder, but fade it smoothly
-            // into B_TORSO down the front chest so raising the arms overhead never shears across
-            // the pec/nipple line and tents the chest or shirt into cones.
+            // into B_TORSO across the front chest so raising the arms overhead never shears across
+            // MakeHuman's breast.L/R (B_TORSO) island and pulls the surrounding chest up around it.
             let w_cl = folded[i][B_CLAV[side]];
             if w_cl > 0.0 {
-                let hi = ease(((p[1] - (gh[1] - 0.85)) / 0.85).clamp(0.0, 1.0));
-                let keep_cl = hi.max(lat);
+                let hi = ease(((p[1] - (gh[1] - 0.35)) / 0.55).clamp(0.0, 1.0));
+                let out_lat = ease(((p[0] / gh[0] - 0.65) / 0.30).clamp(0.0, 1.0));
+                let keep_cl = hi.max(out_lat);
                 folded[i][B_CLAV[side]] = w_cl * keep_cl;
                 folded[i][B_TORSO] += w_cl * (1.0 - keep_cl);
             }
@@ -484,6 +485,40 @@ fn mh_fold_weights(
         }
     }
     let is_sh_bone = |b: usize| b == B_TORSO || B_CLAV.contains(&b) || B_SCAP.contains(&b) || B_UPPER.contains(&b);
+
+    // Smooth bone weights across the front chest/pectoral zone (6 Laplacian passes) so MakeHuman's
+    // breast.L/R (100% B_TORSO) vertices never form a sharp island inside surrounding clavicle /
+    // scapula / upper-arm weights when the arms are raised overhead!
+    let chest_zone: Vec<usize> = (0..nv)
+        .filter(|&i| {
+            let p = verts[i];
+            let sh_y = 0.5 * (ghs[0][1] + ghs[1][1]);
+            let sh_x = ghs[0][0].abs().max(ghs[1][0].abs());
+            p[2] > 0.0 && p[1] > sh_y - 2.4 && p[1] < sh_y + 0.15 && p[0].abs() < sh_x * 0.88
+        })
+        .collect();
+    for _ in 0..6 {
+        let snap = folded.clone();
+        for &i in &chest_zone {
+            if adj[i].is_empty() {
+                continue;
+            }
+            if adj[i].iter().any(|&nb| (0..BONES).any(|b| !is_sh_bone(b) && snap[nb][b] > 0.05)) {
+                continue;
+            }
+            let inv_n = 0.5 / adj[i].len() as f32;
+            let mut acc = [0.0f32; BONES];
+            for b in 0..BONES {
+                acc[b] = snap[i][b] * 0.5;
+            }
+            for &nb in &adj[i] {
+                for b in 0..BONES {
+                    acc[b] += snap[nb][b] * inv_n;
+                }
+            }
+            folded[i] = acc;
+        }
+    }
     let transition: Vec<usize> = (0..nv)
         .filter(|&i| {
             let near_gh = (0..2).any(|s| len3(sub(verts[i], ghs[s])) < 0.72);
@@ -842,9 +877,22 @@ fn align(a: V3, b: V3, ref_: V3) -> [V3; 3] {
 /// A fighter's skin from MakeHuman's body, in the rig's bind pose: positions, normals, colours
 /// (alpha: the material), bones and weights, and its triangles; and its neck's base.
 /// The mouth MakeHuman made (its proxies), fitted: vertices and triangles.
-type Mouth = (Vec<SkinVert>, Vec<u32>);
+/// How far down the arm (from the shoulder joint, along the upper arm) outfit 0's gi sleeves reach.
+const GI_SHORT_SLEEVE: f32 = 0.2;
 
-fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<u32>, V3, Mouth) {
+/// Whether the loaded MakeHuman body pack includes the CC0 karate gi proxy meshes (`gi_top` & `gi_pants`).
+fn has_cc0_gi() -> bool {
+    MH_BODY.with(|b| {
+        b.borrow()
+            .as_ref()
+            .is_some_and(|m| m.proxies.iter().any(|p| p.name == "gi_top") && m.proxies.iter().any(|p| p.name == "gi_pants"))
+    })
+}
+
+type Mouth = (Vec<SkinVert>, Vec<u32>);
+type GiProxies = Vec<(Vec<SkinVert>, Vec<u32>)>;
+
+fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<u32>, V3, Mouth, GiProxies) {
     // their body, from MakeHuman's sliders: its targets mixed in, the vertices and the joints
     let mix = mh_mix(mh, &look.body);
     let mut verts = mh.verts.clone();
@@ -1221,7 +1269,178 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
     // the base vertex they follow most (the head's for the upper teeth, the jaw's for the lower
     // and the tongue), as the skin is
     let mut mouth: Mouth = (Vec::new(), Vec::new());
+    let mut gi_proxies: GiProxies = Vec::new();
+    let want_gi = !look.agent && matches!(look.outfit, 0 | 1);
     for px in &mh.proxies {
+        if matches!(px.name.as_str(), "gi_top" | "gi_pants") {
+            if !want_gi {
+                continue;
+            }
+            let sc: [f32; 3] = [0, 1, 2].map(|a| {
+                let (i, j, l) = px.scales[a];
+                (verts[i as usize][a] - verts[j as usize][a]).abs() / l.max(1e-6)
+            });
+            // Identify connected mesh components so `gi_top`'s sculpted belt & buckle are colored
+            // cleanly in `look.belt` with zero color bleed onto the tunic fabric (`look.gi`).
+            let nv = px.refs.len();
+            let mut is_belt = vec![false; nv];
+            let mut is_ring = vec![false; nv];
+            if px.name == "gi_top" && nv > 0 {
+                let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nv];
+                for t in &px.tris {
+                    for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                        adj[a as usize].push(b as usize);
+                        adj[b as usize].push(a as usize);
+                    }
+                }
+                let mut seen = vec![false; nv];
+                let mut comps: Vec<Vec<usize>> = Vec::new();
+                for start in 0..nv {
+                    if seen[start] {
+                        continue;
+                    }
+                    let mut q = vec![start];
+                    let mut c = Vec::new();
+                    seen[start] = true;
+                    while let Some(u) = q.pop() {
+                        c.push(u);
+                        for &nb in &adj[u] {
+                            if !seen[nb] {
+                                seen[nb] = true;
+                                q.push(nb);
+                            }
+                        }
+                    }
+                    comps.push(c);
+                }
+                comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
+                // Largest component = tunic + skirt; smaller components = sculpted belt/tail & ring
+                for (ci, comp) in comps.iter().enumerate().skip(1) {
+                    for &idx in comp {
+                        if ci == 1 {
+                            is_belt[idx] = true;
+                        } else {
+                            is_ring[idx] = true;
+                        }
+                    }
+                }
+            }
+            let mut pverts: Vec<SkinVert> = Vec::with_capacity(nv);
+            for (k, (r, w, off)) in px.refs.iter().enumerate() {
+                let mut p = [off[0] * sc[0], off[1] * sc[1], off[2] * sc[2]];
+                for m in 0..3 {
+                    p = add3(p, mul3(verts[r[m] as usize], w[m]));
+                }
+                let main = r[(0..3).max_by(|&a, &b| w[a].total_cmp(&w[b])).unwrap_or(0)] as usize;
+                let (bs, ws) = (mh.bones[main], mh.weights[main]);
+                let mut pos = [0.0; 3];
+                for j in 0..4 {
+                    if ws[j] > 0 {
+                        pos = add3(pos, mul3(fit_of(bs[j] as usize).apply(p), ws[j] as f32 / 255.0));
+                    }
+                }
+                let (col, mat) = if is_ring[k] {
+                    (look.belt, M_SHINY)
+                } else if is_belt[k] {
+                    (look.belt, M_TWILL)
+                } else {
+                    (look.gi, M_CLOTH)
+                };
+                pverts.push(SkinVert {
+                    pos,
+                    nor: [0.0; 3],
+                    col: [col[0], col[1], col[2], mat],
+                    bones: bs.map(|b| b as f32),
+                    weights: ws.map(|ww| ww as f32 / 255.0),
+                    corr: NO_CORR,
+                });
+            }
+            let mut pidx: Vec<u32> = Vec::with_capacity(px.tris.len() * 3);
+            for t in &px.tris {
+                let [a, b, c] = t.map(|i| i as usize);
+                let n = cross(sub(pverts[b].pos, pverts[a].pos), sub(pverts[c].pos, pverts[a].pos));
+                for i in [a, b, c] {
+                    pverts[i].nor = add3(pverts[i].nor, n);
+                }
+                pidx.extend_from_slice(&[a as u32, b as u32, c as u32]);
+            }
+            for v in &mut pverts {
+                v.nor = norm(v.nor);
+            }
+            // Keep `gi_pants` cleanly tucked inside `gi_top`'s belted waist & skirt so the trouser
+            // waistband/glutes never poke through the back of the tunic or black belt!
+            if px.name == "gi_pants" {
+                let hip_y = o(&bind[B_HIP])[1];
+                for v in &mut pverts {
+                    if v.pos[1] > hip_y - 0.16 {
+                        let tuck = ((v.pos[1] - (hip_y - 0.16)) / 0.18).clamp(0.0, 1.0);
+                        v.pos = sub(v.pos, mul3(v.nor, 0.018 * tuck));
+                    }
+                }
+                // Drop trouser triangles completely hidden above the belt line
+                let keep_y = hip_y + 0.02;
+                let mut kept = Vec::with_capacity(pidx.len());
+                for t in pidx.chunks_exact(3) {
+                    if t.iter().any(|&i| pverts[i as usize].pos[1] < keep_y) {
+                        kept.extend_from_slice(t);
+                    }
+                }
+                pidx = kept;
+            } else if px.name == "gi_top" {
+                // (a gi is heavy cotton: it doesn't show the abs and pecs under it, as the tunic,
+                // fitted to the body's every contour, did. Its cloth is smoothed (Taubin, so it
+                // keeps its size: the skirt's ragged front hem with it) and stood a little off the
+                // body; the belt and the bands just above and below it stay where they are, so the
+                // cloth never passes through it)
+                let belt: Vec<f32> = (0..nv).filter(|&k| is_belt[k]).map(|k| pverts[k].pos[1]).collect();
+                if !belt.is_empty() {
+                    let belt_y = belt.iter().sum::<f32>() / belt.len() as f32;
+                    let free: Vec<f32> = (0..nv).map(|k| if is_belt[k] || is_ring[k] { 0.0 } else { (((pverts[k].pos[1] - belt_y).abs() - 0.03) / 0.06).clamp(0.0, 1.0) }).collect();
+                    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nv];
+                    for t in pidx.chunks_exact(3) {
+                        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                            adj[a as usize].push(b as usize);
+                            adj[b as usize].push(a as usize);
+                        }
+                    }
+                    for k in 0..40 {
+                        let lam = if k % 2 == 0 { 0.55 } else { -0.58 };
+                        let prev: Vec<V3> = pverts.iter().map(|v| v.pos).collect();
+                        for i in 0..nv {
+                            if free[i] <= 0.0 || adj[i].is_empty() {
+                                continue;
+                            }
+                            let mid = mul3(adj[i].iter().fold([0.0f32; 3], |a, &j| add3(a, prev[j])), 1.0 / adj[i].len() as f32);
+                            pverts[i].pos = add3(prev[i], mul3(sub(mid, prev[i]), lam * free[i]));
+                        }
+                    }
+                    for i in 0..nv {
+                        pverts[i].pos = add3(pverts[i].pos, mul3(pverts[i].nor, 0.004 * free[i]));
+                    }
+                    for v in &mut pverts {
+                        v.nor = [0.0; 3];
+                    }
+                    for t in pidx.chunks_exact(3) {
+                        let [a, b, c] = [t[0], t[1], t[2]].map(|i| i as usize);
+                        let n = cross(sub(pverts[b].pos, pverts[a].pos), sub(pverts[c].pos, pverts[a].pos));
+                        for i in [a, b, c] {
+                            pverts[i].nor = add3(pverts[i].nor, n);
+                        }
+                    }
+                    for v in &mut pverts {
+                        v.nor = norm(v.nor);
+                    }
+                }
+                // Lift the sculpted belt & buckle slightly proud so the black belt stays unbroken all around
+                for (k, v) in pverts.iter_mut().enumerate() {
+                    if is_belt[k] || is_ring[k] {
+                        v.pos = add3(v.pos, mul3(v.nor, 0.005));
+                    }
+                }
+            }
+            gi_proxies.push((pverts, pidx));
+            continue;
+        }
         let first = mouth.0.len() as u32;
         let sc: [f32; 3] = [0, 1, 2].map(|a| {
             let (i, j, l) = px.scales[a];
@@ -1268,7 +1487,7 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
     }
     // (the anchors, no part of the skin)
     out.truncate(mh.n_body);
-    (out, indices, neck, mouth)
+    (out, indices, neck, mouth, gi_proxies)
 }
 
 /// Corrective blend shapes, as a rig's are: how the skin moves as a joint bends, beyond what its
@@ -1855,7 +2074,7 @@ fn drape_solve(verts: &mut [SkinVert], at: &[u32], tris: &[[u32; 3]], edge: &[bo
         nbrs[a as usize].push(b);
         nbrs[b as usize].push(a);
     }
-    for _ in 0..12 {
+    for _ in 0..60 {
         let prev = x.clone();
         for &i in &idx {
             if pinned(i) || nbrs[i].is_empty() {
@@ -1945,8 +2164,11 @@ fn drape_solve(verts: &mut [SkinVert], at: &[u32], tris: &[[u32; 3]], edge: &[bo
         v.pos = x[i];
         // (cloth doesn't flex muscles or breathe: of the skin's corrective shapes, only the
         // joints' creases (the elbows, the shoulders, the knees, the hips) bend it; the abs'
-        // took it down into the navel)
-        if !(0.0..=7.5).contains(&v.corr[3]) {
+        // took it down into the navel. Nor, over the torso, the shoulders' (2, 3): they swell
+        // the pecs as the arms come up, and in the guard a top grew little breasts)
+        let main = v.bones[0] as usize;
+        let shoulder = (1.5..=3.5).contains(&v.corr[3]);
+        if !(0.0..=7.5).contains(&v.corr[3]) || (shoulder && (main == B_TORSO || main == B_HIP)) {
             v.corr = NO_CORR;
         }
     }
@@ -2092,8 +2314,12 @@ fn mh_mouth(verts: &mut Vec<SkinVert>, indices: &mut Vec<u32>, marks: &[u8], bar
 }
 
 fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], hair: Parts, prim: &dyn Fn((usize, Shape, V3, f32)) -> Prim) -> SkinMesh {
-    let (mut skin, indices, neck, mouth) = mh_skin(mh, look, bind);
+    let (mut skin, indices, neck, mouth, mut gi_proxies) = mh_skin(mh, look, bind);
     corrective_shapes(&mut skin, bind);
+    for (gv, _) in &mut gi_proxies {
+        corrective_shapes(gv, bind);
+    }
+    let use_cc0_gi = matches!(if look.agent { 99 } else { look.outfit }, 0 | 1) && !gi_proxies.is_empty();
     let o = |m: &M4| world(m, [0.0; 3]);
     let outfit = if look.agent { 99 } else { look.outfit };
     let (hip, ankle, knee, _shoulder) = (o(&bind[B_HIP])[1], o(&bind[B_FOOT[0]])[1], o(&bind[B_SHIN[0]])[1], o(&bind[B_UPPER[0]])[1]);
@@ -2109,13 +2335,14 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
     struct Bottom { col: V3, mat: f32, loose: f32, flare: f32, hem: f32, band: Option<V3>, drape: u32 }
     let shade_ = |c: V3, k: f32| [c[0] * k, c[1] * k, c[2] * k];
     let (top, bottom) = match outfit {
+        0 | 1 if use_cc0_gi => (None, None),
         0 => (Some(Top { col: look.gi, mat: M_CLOTH, loose: 0.03, sleeve: 0.07, low: 0.06, v: 0.24, band: None, drape: 12 }), Some(Bottom { col: look.gi, mat: M_CLOTH, loose: 0.026, flare: 0.035, hem: ankle + 0.08, band: None, drape: 10 })),
         1 => (Some(Top { col: look.gi, mat: M_CLOTH, loose: 0.03, sleeve: 0.42, low: 0.06, v: 0.2, band: None, drape: 12 }), Some(Bottom { col: look.gi, mat: M_CLOTH, loose: 0.026, flare: 0.035, hem: ankle + 0.08, band: None, drape: 10 })),
-        2 => (Some(Top { col: look.top, mat: M_KNIT, loose: 0.018, sleeve: 0.15, low: -0.03, v: 0.0, band: Some(shade_(look.top, 0.6)), drape: 5 }), Some(Bottom { col: look.bottom, mat: M_TWILL, loose: 0.02, flare: 0.02, hem: ankle + 0.06, band: None, drape: 8 })),
-        3 => (Some(Top { col: look.top, mat: M_KNIT, loose: 0.03, sleeve: 0.55, low: 0.01, v: 0.0, band: Some(shade_(look.top, 0.78)), drape: 10 }), Some(Bottom { col: look.bottom, mat: M_DENIM, loose: 0.007, flare: 0.004, hem: ankle + 0.05, band: None, drape: 2 })),
-        4 => (None, Some(Bottom { col: look.bottom, mat: M_SHINY, loose: 0.022, flare: 0.0, hem: knee + 0.14, band: Some(look.trim), drape: 6 })),
+        2 => (Some(Top { col: look.top, mat: M_KNIT, loose: 0.018, sleeve: 0.15, low: -0.03, v: 0.0, band: None, drape: 5 }), Some(Bottom { col: look.bottom, mat: M_TWILL, loose: 0.02, flare: 0.02, hem: ankle + 0.06, band: None, drape: 8 })),
+        3 => (Some(Top { col: look.top, mat: M_KNIT, loose: 0.03, sleeve: 0.55, low: 0.01, v: 0.0, band: None, drape: 10 }), Some(Bottom { col: look.bottom, mat: M_DENIM, loose: 0.007, flare: 0.004, hem: ankle + 0.05, band: None, drape: 2 })),
+        4 => (None, Some(Bottom { col: look.bottom, mat: M_SHINY, loose: 0.022, flare: 0.0, hem: knee + 0.14, band: None, drape: 6 })),
         99 => (Some(Top { col: dark, mat: M_WOOL, loose: 0.022, sleeve: 0.55, low: 0.05, v: 0.2, band: None, drape: 10 }), Some(Bottom { col: dark, mat: M_WOOL, loose: 0.014, flare: 0.004, hem: ankle + 0.05, band: None, drape: 8 })),
-        _ => (Some(Top { col: look.gi, mat: M_SHINY, loose: 0.024, sleeve: 0.55, low: 0.01, v: 0.0, band: Some(look.trim), drape: 8 }), Some(Bottom { col: look.gi, mat: M_SHINY, loose: 0.018, flare: 0.006, hem: ankle + 0.05, band: None, drape: 6 })),
+        _ => (Some(Top { col: look.gi, mat: M_TWILL, loose: 0.024, sleeve: 0.55, low: 0.01, v: 0.0, band: None, drape: 8 }), Some(Bottom { col: look.gi, mat: M_TWILL, loose: 0.018, flare: 0.006, hem: ankle + 0.05, band: None, drape: 6 })),
     };
     // High, snug waistband on boxer trunks (outfit 4) so the glutes are completely covered;
     // slightly higher natural waist on trousers too so no bum crack ever shows.
@@ -2135,23 +2362,12 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                 }
                 let down = ((hip - v.pos[1]) / (hip - b.hem)).clamp(0.0, 1.0);
                 let band_h = if outfit == 4 { 0.052 } else { 0.035 };
-                let mut col = match b.band {
+                let col = match b.band {
                     Some(c) if v.pos[1] > waist_top - band_h => c,
                     _ => b.col,
                 };
-                let mut extra_loose = 0.0f32;
-                // Cargo trouser side pockets: sculpted directly into the outer thigh cloth (no floating bricks)
-                if outfit == 2 && B_THIGH.contains(&main) {
-                    let py = hip - v.pos[1];
-                    if py > 0.16 && py < 0.30 && v.pos[0].abs() < 0.055 && v.pos[2].abs() > 0.135 {
-                        col = shade_(b.col, 0.84);
-                        extra_loose = 0.005;
-                    }
-                }
-                // Tracksuit side stripes: smooth outer-seam stripe painted on the skinned trouser leg
-                if outfit == 5 && v.pos[1] < hip + 0.04 && v.pos[0].abs() < 0.014 && v.pos[2].abs() > 0.125 {
-                    col = look.trim;
-                }
+                // (Cargo pockets & tracksuit stripes are emitted below as clean 3D skinned trim)
+                let extra_loose = 0.0f32;
                 // Taper waistband snugly onto the waist (elastic boxer waistband hugs tightly; trouser waistbars tuck under tops)
                 let top_taper = if outfit == 4 && v.pos[1] > waist_top - 0.08 {
                     1.0 - 0.62 * ((v.pos[1] - (waist_top - 0.08)) / 0.08).clamp(0.0, 1.0)
@@ -2186,62 +2402,13 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                 if t.v > 0.0 && v.pos[0] > neck[0] + 0.03 && below < t.v && v.pos[2].abs() < v_half {
                     return None;
                 }
-                let mut col = match t.band {
+                let col = match t.band {
                     Some(c) if v.pos[1] > collar(v) - 0.022 || (arm >= 0.3 && arm_down > t.sleeve - 0.02) => c,
                     _ => t.col,
                 };
-                let mut extra_loose = 0.0f32;
-                // Gi lapels & suit lapels: contoured directly onto the chest cloth along the V-opening
-                // (no floating straight diagonal planks!)
-                if matches!(outfit, 0 | 1) && v.pos[0] > neck[0] + 0.03 && below > 0.0 && below < t.v + 0.22 {
-                    let edge_z = if below < t.v { v_half } else { 0.0 };
-                    let dz = v.pos[2].abs() - edge_z;
-                    if dz >= -0.005 && dz < 0.036 {
-                        col = look.trim;
-                        extra_loose = 0.004;
-                    }
-                } else if outfit == 99 && v.pos[0] > neck[0] + 0.03 && below > 0.0 && below < t.v + 0.08 {
-                    let edge_z = if below < t.v { v_half } else { 0.0 };
-                    let dz = v.pos[2].abs() - edge_z;
-                    if dz >= -0.005 && dz < 0.038 {
-                        col = shade_(dark, 1.35);
-                        extra_loose = 0.004;
-                    }
-                }
-                // Hoodie kangaroo pocket: authentic contoured trapezoid pouch on the lower belly
-                // (wider at the bottom, slanted side hand-entry openings with subtle shadow trim)
-                if outfit == 3 && arm < 0.3 && v.pos[0] > 0.04 {
-                    let py = v.pos[1] - (hip + 0.025);
-                    let ph = 0.145f32;
-                    if py >= 0.0 && py <= ph {
-                        let half_w = 0.125 - 0.045 * (py / ph);
-                        let az = v.pos[2].abs();
-                        if az <= half_w {
-                            let edge_d = (half_w - az).min(ph - py);
-                            if edge_d < 0.014 {
-                                // darker shadowed side hand-entry slit & top stitch seam
-                                col = shade_(look.top, 0.62);
-                                extra_loose = 0.003;
-                            } else {
-                                col = shade_(look.top, 0.91);
-                                extra_loose = 0.007;
-                            }
-                        }
-                    }
-                    // ribbed bottom hem band
-                    if v.pos[1] < hip - t.low + 0.032 {
-                        col = shade_(look.top, 0.78);
-                    }
-                }
-                // Tracksuit front zipper & outer sleeve stripe: contoured onto the skinned jacket
-                if outfit == 5 {
-                    if arm < 0.3 && v.pos[0] > 0.04 && v.pos[2].abs() < 0.011 && v.pos[1] > hip - 0.02 {
-                        col = look.trim;
-                        extra_loose = 0.002;
-                    } else if arm >= 0.3 && arm_q[0].abs() < 0.014 && arm_q[2].abs() > 0.025 {
-                        col = look.trim;
-                    }
-                }
+                // (Gi/suit lapels, hoodie kangaroo pocket, and tracksuit zipper/stripes are emitted
+                // below as clean medium-res 3D skinned trim instead of jagged per-vertex paint)
+                let extra_loose = 0.0f32;
                 // Taper long sleeve cuffs snugly toward the wrist so cuffs don't flare into loose rings
                 let sleeve_taper = if arm >= 0.3 && t.sleeve > 0.35 && arm_down > t.sleeve - 0.09 {
                     0.55 + 0.45 * ((t.sleeve - arm_down) / 0.09).clamp(0.0, 1.0)
@@ -2276,12 +2443,26 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
     // the skin meets the hems); also hide bare feet when wearing shoes/trainers/boots so bare toes
     // never poke through footwear
     let shod = !matches!(outfit, 0 | 1);
+    let up_inv_cc0 = [invert(&bind[B_UPPER[0]]), invert(&bind[B_UPPER[1]])];
     let under: Vec<bool> = (0..skin.len())
         .map(|i| {
             let v = &skin[i];
             let main = v.bones[0] as usize;
             let in_shoe = shod && (B_FOOT.contains(&main) || (B_SHIN.contains(&main) && v.pos[1] < ankle + 0.025));
-            in_shoe || cloths.iter().any(|c| c.on[i].is_some())
+            let in_cc0_gi = if use_cc0_gi {
+                let is_leg = main == B_HIP || B_THIGH.contains(&main) || (B_SHIN.contains(&main) && v.pos[1] > ankle + 0.08);
+                let is_torso = (main == B_TORSO || B_CLAV.contains(&main) || B_SCAP.contains(&main)) && v.pos[1] < neck[1] - 0.015;
+                let is_arm = if B_UPPER.contains(&main) || B_FORE.contains(&main) {
+                    let side_i = if v.pos[2] < 0.0 { 0usize } else { 1usize };
+                    -world(&up_inv_cc0[side_i], v.pos)[1] < if outfit == 0 { GI_SHORT_SLEEVE - 0.03 } else { 0.50 }
+                } else {
+                    false
+                };
+                is_leg || is_torso || is_arm
+            } else {
+                false
+            };
+            in_shoe || in_cc0_gi || cloths.iter().any(|c| c.on[i].is_some())
         })
         .collect();
     let mut out = SkinMeshBuilder { verts: Vec::new(), indices: Vec::new() };
@@ -2513,6 +2694,45 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                     }
                 }
             }
+            // (and over the torso, its hollows filled: smoothing takes out the small detail, but
+            // the broad hollows (under the pecs, down the breastbone, the navel, the small of the
+            // back) were too wide for it, and the top showed them: little breasts and a belly
+            // button. Each point of the torso below the middle of the points round it is lifted to
+            // it, out only, until nothing is: the surface cloth spanning the body would rest on.
+            // Only where the skin is all the torso's: the armpits, between the arms and the
+            // body, stay as they are, or the cloth would web across them)
+            {
+                let mut n0 = vec![[0.0f32; 3]; bare];
+                for t in &tris {
+                    let [a, b, d] = t.map(|i| smooth[i as usize]);
+                    let n = cross(sub(b, a), sub(d, a));
+                    for &i in t {
+                        n0[i as usize] = add3(n0[i as usize], n);
+                    }
+                }
+                let agree: f32 = (0..bare).filter(|&i| at[i] != u32::MAX).map(|i| dot3(n0[i], out.verts[i].nor).signum()).sum();
+                let sign = if agree < 0.0 { -1.0 } else { 1.0 };
+                let torso_only = |i: usize| {
+                    let v = &out.verts[i];
+                    (0..4).filter(|&k| { let b = v.bones[k] as usize; b == B_TORSO || b == B_HIP }).map(|k| v.weights[k]).sum::<f32>() > 0.92
+                };
+                let lift: Vec<usize> = (0..bare).filter(|&i| at[i] != u32::MAX && !edge[i] && !near[i].is_empty() && torso_only(i)).collect();
+                let dir: Vec<V3> = (0..bare).map(|i| mul3(norm(n0[i]), sign)).collect();
+                for _ in 0..160 {
+                    let was = smooth.clone();
+                    for &i in &lift {
+                        let mut m = [0.0f32; 3];
+                        for &j in &near[i] {
+                            m = add3(m, was[j as usize]);
+                        }
+                        let m = mul3(m, 1.0 / near[i].len() as f32);
+                        let d = dot3(sub(m, was[i]), dir[i]);
+                        if d > 0.0 {
+                            smooth[i] = add3(was[i], mul3(dir[i], d));
+                        }
+                    }
+                }
+            }
             let mut sn = vec![[0.0f32; 3]; bare];
             for t in &tris {
                 let [a, b, d] = t.map(|i| smooth[i as usize]);
@@ -2576,6 +2796,26 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
         for v in &mut out.verts[first..] {
             v.nor = norm(v.nor);
         }
+        if top {
+            // (and smoothed over each vertex's neighbours: where the skin's triangles crowd (the
+            // navel's rings, the nipples'), the cloth over them is flat but its tiny triangles
+            // tilt this way and that, and lit by their normals a flat front showed a navel)
+            for _ in 0..4 {
+                let was: Vec<V3> = out.verts.iter().map(|v| v.nor).collect();
+                for i in 0..bare {
+                    if at[i] == u32::MAX || near[i].is_empty() {
+                        continue;
+                    }
+                    let mut n = was[at[i] as usize];
+                    for &j in &near[i] {
+                        if at[j as usize] != u32::MAX {
+                            n = add3(n, was[at[j as usize] as usize]);
+                        }
+                    }
+                    out.verts[at[i] as usize].nor = norm(n);
+                }
+            }
+        }
         // (the garment under a top, where the top wholly covers it, not drawn: as a game hides
         // what's tucked under a shirt; there it only ever showed through, the trousers' waist
         // poking out through a T-shirt's front. A band under the top's hem stays: no gap)
@@ -2620,6 +2860,386 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
             let (ia, ib) = (inner_at[a as usize], inner_at[b as usize]);
             // Winding matches outer surface continuity (directed edge a->b turns under to ib->ia)
             out.indices.extend_from_slice(&[oa, ib, ob, oa, ia, ib]);
+        }
+    }
+    // Emit CC0 MakeHuman belted tunic (`gi_top`) & loose trousers (`gi_pants`) for karate gi
+    // outfits (before the trim, which lays the gi's lapels on the tunic). Outfit 0's sleeves are
+    // short: the tunic's sleeve past GI_SHORT_SLEEVE down the arm is drawn up onto that line (its
+    // hem there straight, not the sawtooth cutting its triangles left), and goes with the upper
+    // arm; the skin shows below it (see `under`)
+    if use_cc0_gi {
+        for (mut gv, gi) in gi_proxies {
+            if outfit == 0 {
+                for v in &mut gv {
+                    let main = v.bones[0] as usize;
+                    if !(B_UPPER.contains(&main) || B_FORE.contains(&main)) {
+                        continue;
+                    }
+                    let side_i = if v.pos[2] < 0.0 { 0usize } else { 1usize };
+                    let mut q = world(&up_inv_cc0[side_i], v.pos);
+                    if -q[1] > GI_SHORT_SLEEVE {
+                        q[1] = -GI_SHORT_SLEEVE;
+                        v.pos = world(&bind[B_UPPER[side_i]], q);
+                        v.bones = [B_UPPER[side_i] as f32, 0.0, 0.0, 0.0];
+                        v.weights = [1.0, 0.0, 0.0, 0.0];
+                        v.corr = NO_CORR;
+                    }
+                }
+            }
+            let first = out.verts.len() as u32;
+            out.verts.extend(gv);
+            out.indices.extend(gi.into_iter().map(|i| first + i));
+        }
+    }
+    // Clean medium-res 3D skinned costume trim across all outfits (replaces jagged per-vertex
+    // painting on coarse garment triangles): gi/suit lapels, cargo pockets, hoodie kangaroo pouch,
+    // boxer waistband, and tracksuit racing stripes + zipper.
+    if out.verts.len() > bare {
+        let cloth_verts: Vec<SkinVert> = out.verts[bare..].to_vec();
+        // (and its triangles: the front of the clothes is found on them)
+        let cloth_tris: Vec<[usize; 3]> = out.indices.chunks_exact(3).map(|t| [t[0] as usize, t[1] as usize, t[2] as usize]).filter(|t| t.iter().all(|&i| i >= bare)).collect();
+        let mut add_ribbon = |stations: &[(V3, V3, V3, SkinVert)], half_w: f32, lift: f32, col: V3, mat: f32| {
+            if stations.len() < 2 {
+                return;
+            }
+            let base = out.verts.len() as u32;
+            for &(pos, nor, tang, ref src) in stations {
+                let n = norm(nor);
+                let t = norm(tang);
+                for s in [-1.0f32, 1.0f32] {
+                    let p = add3(add3(pos, mul3(n, lift)), mul3(t, s * half_w));
+                    out.verts.push(SkinVert {
+                        pos: p,
+                        nor: n,
+                        col: [col[0], col[1], col[2], mat],
+                        bones: src.bones,
+                        weights: src.weights,
+                        corr: src.corr,
+                    });
+                }
+            }
+            for i in 0..(stations.len() as u32 - 1) {
+                let a = base + i * 2;
+                let b = a + 1;
+                let c = a + 2;
+                let d = a + 3;
+                let ab = sub(out.verts[b as usize].pos, out.verts[a as usize].pos);
+                let ac = sub(out.verts[c as usize].pos, out.verts[a as usize].pos);
+                if dot3(cross(ab, ac), stations[i as usize].1) >= 0.0 {
+                    out.indices.extend_from_slice(&[a, b, c, b, d, c]);
+                } else {
+                    out.indices.extend_from_slice(&[a, c, b, b, c, d]);
+                }
+            }
+        };
+
+        // The front of the clothes at (y, z): where a ray from in front meets them first (their
+        // outermost layer: a top over trousers, a tunic over the skin's), on the cloth's own
+        // triangles, its normal and skinning interpolated there; so a strip laid along it follows
+        // the cloth exactly (taken from the nearest vertex, or an average of those round it, it
+        // stepped in and out, dipping under the cloth on a curve: a zip in dashes, a pocket sunk)
+        let front_torso = |y: f32, z: f32| -> Option<SkinVert> {
+            let mut best: Option<(f32, SkinVert)> = None;
+            for t in &cloth_tris {
+                let [a, b, c] = t.map(|i| &cloth_verts[i - bare]);
+                if [a, b, c].iter().any(|v| { let m = v.bones[0] as usize; B_UPPER.contains(&m) || B_FORE.contains(&m) || B_THIGH.contains(&m) || B_SHIN.contains(&m) }) {
+                    continue;
+                }
+                // (barycentric in the (y, z) plane)
+                let (ay, az, by, bz, cy, cz) = (a.pos[1], a.pos[2], b.pos[1], b.pos[2], c.pos[1], c.pos[2]);
+                let det = (by - ay) * (cz - az) - (cy - ay) * (bz - az);
+                if det.abs() < 1e-10 {
+                    continue;
+                }
+                let u = ((y - ay) * (cz - az) - (cy - ay) * (z - az)) / det;
+                let v = ((by - ay) * (z - az) - (y - ay) * (bz - az)) / det;
+                if u < -1e-4 || v < -1e-4 || u + v > 1.0 + 1e-4 {
+                    continue;
+                }
+                let w = [1.0 - u - v, u, v];
+                let x = a.pos[0] * w[0] + b.pos[0] * w[1] + c.pos[0] * w[2];
+                if x < 0.03 || best.as_ref().is_some_and(|(bx, _)| *bx >= x) {
+                    continue;
+                }
+                let k = (0..3).max_by(|&i, &j| w[i].total_cmp(&w[j])).unwrap_or(0);
+                let mut s = *[a, b, c][k];
+                s.pos = [x, y, z];
+                s.nor = norm(add3(add3(mul3(a.nor, w[0]), mul3(b.nor, w[1])), mul3(c.nor, w[2])));
+                best = Some((x, s));
+            }
+            best.map(|(_, s)| s)
+        };
+
+        match outfit {
+            // Gi (0, 1) & Agent Suit (99): clean V-neck lapels following the chest opening
+            0 | 1 | 99 => {
+                let v_depth = if outfit == 0 { 0.24 } else { 0.20 };
+                let lap_col = if outfit == 99 { shade_(dark, 1.45) } else { look.trim };
+                let lap_mat = if outfit == 99 { M_SHINY } else { M_CLOTH };
+                let n_steps = 30usize;
+                for side in [-1.0f32, 1.0f32] {
+                    let mut st: Vec<(V3, V3, V3, SkinVert)> = Vec::new();
+                    for k in 0..=n_steps {
+                        let f = k as f32 / n_steps as f32;
+                        let below = 0.02 + f * (v_depth - 0.01);
+                        let y = neck[1] - below;
+                        let z = side * (0.085 * (1.0 - below / v_depth).max(0.0) + 0.018);
+                        if let Some(v) = front_torso(y, z) {
+                            let mut p = v.pos;
+                            p[1] = y;
+                            p[2] = z;
+                            st.push((p, v.nor, [0.0, 0.0, 1.0], v));
+                        }
+                    }
+                    for _ in 0..2 {
+                        let prev: Vec<f32> = st.iter().map(|s| s.0[0]).collect();
+                        for i in 1..st.len().saturating_sub(1) {
+                            st[i].0[0] = 0.25 * prev[i - 1] + 0.5 * prev[i] + 0.25 * prev[i + 1];
+                        }
+                    }
+                    add_ribbon(&st, 0.017, 0.0042, lap_col, lap_mat);
+                }
+                // Gi center crossover strip below the V down to the belt
+                if matches!(outfit, 0 | 1) {
+                    let mut st: Vec<(V3, V3, V3, SkinVert)> = Vec::new();
+                    let y0 = neck[1] - v_depth;
+                    let y1 = hip + 0.04;
+                    for k in 0..=24usize {
+                        let y = y0 + (y1 - y0) * (k as f32 / 24.0);
+                        if let Some(v) = front_torso(y, 0.0) {
+                            let mut p = v.pos;
+                            p[1] = y;
+                            p[2] = 0.0;
+                            st.push((p, v.nor, [0.0, 0.0, 1.0], v));
+                        }
+                    }
+                    add_ribbon(&st, 0.018, 0.0042, lap_col, lap_mat);
+                }
+            }
+            // Cargo trousers (2): clean outer-thigh cargo pockets with top flap
+            2 => {
+                let pkt_col = shade_(look.bottom, 0.84);
+                let flap_col = shade_(look.bottom, 0.72);
+                for side in [-1.0f32, 1.0f32] {
+                    let mut st: Vec<(V3, V3, V3, SkinVert)> = Vec::new();
+                    for k in 0..=6usize {
+                        let y = hip - 0.16 - 0.14 * (k as f32 / 6.0);
+                        let best = cloth_verts
+                            .iter()
+                            .filter(|v| {
+                                let main = v.bones[0] as usize;
+                                B_THIGH.contains(&main) && (v.pos[1] - y).abs() < 0.04 && v.pos[0].abs() < 0.045 && v.pos[2] * side > 0.08
+                            })
+                            .max_by(|a, b| (a.pos[2] * side).total_cmp(&(b.pos[2] * side)));
+                        if let Some(v) = best {
+                            let mut p = v.pos;
+                            p[0] = 0.0;
+                            p[1] = y;
+                            st.push((p, [0.0, 0.0, side], [1.0, 0.0, 0.0], *v));
+                        }
+                    }
+                    add_ribbon(&st, 0.052, 0.0055, pkt_col, M_TWILL);
+                    if st.len() >= 2 {
+                        add_ribbon(&st[..2], 0.054, 0.0072, flap_col, M_TWILL);
+                    }
+                }
+            }
+            // Hoodie (3): clean trapezoid kangaroo pouch on lower front belly
+            3 => {
+                // (the pouch a shade off the hoodie, its seams darker; on a near-black hoodie,
+                // where darker shows nothing, lighter: the stitching catching the light)
+                let dark_top = look.top[0] * 0.3 + look.top[1] * 0.59 + look.top[2] * 0.11 < 0.12;
+                let (pouch_col, trim_col) = if dark_top {
+                    (look.top.map(|c| c + 0.007), look.top.map(|c| c + 0.04))
+                } else {
+                    (shade_(look.top, 0.88), shade_(look.top, 0.68))
+                };
+                let y_bot = hip + 0.03;
+                let ph = 0.14f32;
+                let (cols, rows) = (8usize, 4usize);
+                let mut grid: Vec<Option<SkinVert>> = vec![None; (cols + 1) * (rows + 1)];
+                for r in 0..=rows {
+                    let fy = r as f32 / rows as f32;
+                    let y = y_bot + fy * ph;
+                    let half_w = 0.118 - 0.038 * fy;
+                    for c in 0..=cols {
+                        let fz = c as f32 / cols as f32 * 2.0 - 1.0;
+                        let z = fz * half_w;
+                        if let Some(mut v) = front_torso(y, z) {
+                            // (a pouch of the same cloth sewn on: a little proud of the front, as
+                            // it curves; lit as it is)
+                            let lift = if r == 0 || r == rows || c == 0 || c == cols { 0.003 } else { 0.007 };
+                            v.pos = add3(v.pos, mul3(v.nor, lift));
+                            let edge = c == 0 || c == cols || r == rows;
+                            let col = if edge { trim_col } else { pouch_col };
+                            v.col = [col[0], col[1], col[2], M_KNIT];
+                            grid[r * (cols + 1) + c] = Some(v);
+                        }
+                    }
+                }
+                let mut vmap: Vec<u32> = vec![u32::MAX; grid.len()];
+                for (idx, g) in grid.iter().enumerate() {
+                    if let Some(v) = g {
+                        vmap[idx] = out.verts.len() as u32;
+                        out.verts.push(*v);
+                    }
+                }
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let i00 = vmap[r * (cols + 1) + c];
+                        let i10 = vmap[r * (cols + 1) + c + 1];
+                        let i01 = vmap[(r + 1) * (cols + 1) + c];
+                        let i11 = vmap[(r + 1) * (cols + 1) + c + 1];
+                        if i00 != u32::MAX && i10 != u32::MAX && i01 != u32::MAX && i11 != u32::MAX {
+                            // (wound to face out, the way the cloth under it does)
+                            let (p0, p1, p2) = (out.verts[i00 as usize].pos, out.verts[i01 as usize].pos, out.verts[i10 as usize].pos);
+                            if dot3(cross(sub(p1, p0), sub(p2, p0)), out.verts[i00 as usize].nor) >= 0.0 {
+                                out.indices.extend_from_slice(&[i00, i01, i10, i10, i01, i11]);
+                            } else {
+                                out.indices.extend_from_slice(&[i00, i10, i01, i10, i11, i01]);
+                            }
+                        }
+                    }
+                }
+            }
+            // Boxer trunks (4): clean elastic waistband ring around top of shorts
+            4 => {
+                let n_seg = 24usize;
+                let y_mid = waist_top - 0.022;
+                let mut ring: Vec<(V3, V3, V3, SkinVert)> = Vec::new();
+                for k in 0..=n_seg {
+                    let ang = (k % n_seg) as f32 / n_seg as f32 * PI * 2.0;
+                    let (dx, dz) = (ang.cos(), ang.sin());
+                    let best = cloth_verts
+                        .iter()
+                        .filter(|v| (v.pos[1] - y_mid).abs() < 0.045)
+                        .max_by(|a, b| {
+                            let da = a.pos[0] * dx + a.pos[2] * dz;
+                            let db = b.pos[0] * dx + b.pos[2] * dz;
+                            da.total_cmp(&db)
+                        });
+                    if let Some(v) = best {
+                        let mut p = v.pos;
+                        p[1] = y_mid;
+                        ring.push((p, [dx, 0.0, dz], [0.0, 1.0, 0.0], *v));
+                    }
+                }
+                add_ribbon(&ring, 0.022, 0.004, look.trim, M_SHINY);
+            }
+            // Tracksuit (5): crisp medium-res 3D dual racing stripes + front center zipper
+            5 => {
+                let stripe_col = look.trim;
+                let zip_tape = shade_(look.gi, 0.45);
+                let zip_metal = [0.78, 0.80, 0.84];
+
+                // 1. Dual outer trouser leg stripes
+                let leg_top = hip + 0.02;
+                let leg_bot = ankle + 0.065;
+                for side in [-1.0f32, 1.0f32] {
+                    let n_steps = 16usize;
+                    for &x_off in &[-0.0085f32, 0.0085f32] {
+                        let mut st: Vec<(V3, V3, V3, SkinVert)> = Vec::new();
+                        for k in 0..=n_steps {
+                            let y = leg_top + (leg_bot - leg_top) * (k as f32 / n_steps as f32);
+                            let best = cloth_verts
+                                .iter()
+                                .filter(|v| {
+                                    let main = v.bones[0] as usize;
+                                    let is_leg = main == B_HIP || B_THIGH.contains(&main) || B_SHIN.contains(&main);
+                                    is_leg && (v.pos[1] - y).abs() < 0.05 && (v.pos[0] - x_off).abs() < 0.045 && v.pos[2] * side > 0.05
+                                })
+                                .max_by(|a, b| {
+                                    let sa = a.pos[2] * side - (a.pos[0] - x_off).abs() * 0.6 - (a.pos[1] - y).abs() * 0.5;
+                                    let sb = b.pos[2] * side - (b.pos[0] - x_off).abs() * 0.6 - (b.pos[1] - y).abs() * 0.5;
+                                    sa.total_cmp(&sb)
+                                });
+                            if let Some(v) = best {
+                                let mut p = v.pos;
+                                p[0] = x_off;
+                                p[1] = y;
+                                st.push((p, [0.0, 0.0, side], [1.0, 0.0, 0.0], *v));
+                            }
+                        }
+                        for _ in 0..2 {
+                            let prev: Vec<f32> = st.iter().map(|s| s.0[2]).collect();
+                            for i in 1..st.len().saturating_sub(1) {
+                                st[i].0[2] = 0.25 * prev[i - 1] + 0.5 * prev[i] + 0.25 * prev[i + 1];
+                            }
+                        }
+                        add_ribbon(&st, 0.0048, 0.0032, stripe_col, M_SHINY);
+                    }
+                }
+
+                // 2. Dual outer sleeve stripes
+                let up_inv = [invert(&bind[B_UPPER[0]]), invert(&bind[B_UPPER[1]])];
+                for side_i in 0..2 {
+                    let side = if side_i == 0 { -1.0f32 } else { 1.0f32 };
+                    let n_steps = 14usize;
+                    for &x_off in &[-0.0075f32, 0.0075f32] {
+                        let mut st: Vec<(V3, V3, V3, SkinVert)> = Vec::new();
+                        for k in 0..=n_steps {
+                            let d_arm = 0.02 + 0.51 * (k as f32 / n_steps as f32);
+                            let best = cloth_verts
+                                .iter()
+                                .filter(|v| {
+                                    let main = v.bones[0] as usize;
+                                    if main != B_UPPER[side_i] && main != B_FORE[side_i] {
+                                        return false;
+                                    }
+                                    let q = world(&up_inv[side_i], v.pos);
+                                    (-q[1] - d_arm).abs() < 0.045 && (q[0] - x_off).abs() < 0.035 && q[2] * side > 0.015
+                                })
+                                .max_by(|a, b| {
+                                    let qa = world(&up_inv[side_i], a.pos);
+                                    let qb = world(&up_inv[side_i], b.pos);
+                                    let sa = qa[2] * side - (qa[0] - x_off).abs() * 0.6 - (-qa[1] - d_arm).abs() * 0.5;
+                                    let sb = qb[2] * side - (qb[0] - x_off).abs() * 0.6 - (-qb[1] - d_arm).abs() * 0.5;
+                                    sa.total_cmp(&sb)
+                                });
+                            if let Some(v) = best {
+                                let mut q = world(&up_inv[side_i], v.pos);
+                                q[0] = x_off;
+                                q[1] = -d_arm;
+                                let p = world(&bind[B_UPPER[side_i]], q);
+                                let n = norm(sub(world(&bind[B_UPPER[side_i]], [q[0], q[1], q[2] + side]), p));
+                                let t = norm(sub(world(&bind[B_UPPER[side_i]], [q[0] + 1.0, q[1], q[2]]), p));
+                                st.push((p, n, t, *v));
+                            }
+                        }
+                        for _ in 0..2 {
+                            let prev: Vec<V3> = st.iter().map(|s| s.0).collect();
+                            for i in 1..st.len().saturating_sub(1) {
+                                st[i].0 = add3(mul3(prev[i], 0.5), mul3(add3(prev[i - 1], prev[i + 1]), 0.25));
+                            }
+                        }
+                        add_ribbon(&st, 0.0042, 0.0032, stripe_col, M_SHINY);
+                    }
+                }
+
+                // 3. Crisp center front zipper
+                let zip_top = neck[1] - 0.062;
+                let zip_bot = hip + 0.005;
+                let n_zip = 48usize;
+                let mut zip_st: Vec<(V3, V3, V3, SkinVert)> = Vec::new();
+                for k in 0..=n_zip {
+                    let y = zip_top + (zip_bot - zip_top) * (k as f32 / n_zip as f32);
+                    if let Some(v) = front_torso(y, 0.0) {
+                        let mut p = v.pos;
+                        p[1] = y;
+                        p[2] = 0.0;
+                        zip_st.push((p, v.nor, [0.0, 0.0, 1.0], v));
+                    }
+                }
+                for _ in 0..2 {
+                    let prev: Vec<f32> = zip_st.iter().map(|s| s.0[0]).collect();
+                    for i in 1..zip_st.len().saturating_sub(1) {
+                        zip_st[i].0[0] = 0.25 * prev[i - 1] + 0.5 * prev[i] + 0.25 * prev[i + 1];
+                    }
+                }
+                add_ribbon(&zip_st, 0.009, 0.0028, zip_tape, M_TWILL);
+                add_ribbon(&zip_st, 0.0032, 0.0040, zip_metal, M_SHINY);
+            }
+            _ => {}
         }
     }
     for sec in &over {
@@ -2708,14 +3328,6 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                             // Darker padded ankle collar lining
                             let d = shade_(base_col, 0.45);
                             v.col = [d[0], d[1], d[2], M_KNIT];
-                        } else if q[2].abs() > 0.032 && q[0] > 0.0 && q[0] < 0.115 && (q[1] + 0.024 - (q[0] - 0.05) * 0.24).abs() < 0.0085 {
-                            // Sleek contoured side accent stripe flush on the upper
-                            v.col = [look.accent[0], look.accent[1], look.accent[2], M_SHINY];
-                        } else if q[0] > 0.035 && q[0] < 0.115 && q[2].abs() < 0.022 && q[1] > -0.028 {
-                            // Subtle crisp lace cross-bars across the vamp
-                            if ((q[0] - 0.035) * 145.0).sin() > 0.25 {
-                                v.col = [0.88, 0.88, 0.86, M_CLOTH];
-                            }
                         }
                     }
                 }

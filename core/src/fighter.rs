@@ -1644,8 +1644,8 @@ fn pose_of(name: &str) -> Pose {
         "heli_kick" => &[(LEAN, -0.56), (HIPR, 1.92), (KNR, -0.02), (HIPL, -0.75), (KNL, -0.25), (SHL, 0.25), (ELL, 0.9), (SHR, 0.25), (ELR, 0.9), (ABL, 1.35), (ABR, 1.35), (TWIST, 0.55)],
         "flying_knee" => &[(LEAN, 0.22), (HIPR, 1.92), (KNR, -2.1), (HIPL, -0.45), (KNL, -0.65), (SHL, 1.35), (ELL, 1.65), (SHR, 1.15), (ELR, 1.75), (TWIST, -0.25)],
         "spin_elbow" => &[(LEAN, 0.26), (SHR, 1.55), (ELR, 2.35), (ABR, 1.15), (SHL, 0.55), (ELL, 1.95), (TWIST, -0.7), (HIPL, 0.52), (KNL, -0.55)],
-        "uppercut" => &[(LEAN, -0.18), (SHR, 2.55), (ELR, 0.48), (SHL, 0.45), (ELL, 2.0), (TWIST, -0.48), (HIPL, 0.45), (KNL, -0.22), (HIPR, -0.25), (KNR, -0.15)],
-        "haymaker" => &[(LEAN, 0.42), (SHR, 1.75), (ELR, 0.35), (ABR, 0.85), (SHL, 0.35), (ELL, 1.95), (TWIST, -0.72), (HIPL, 0.65), (KNL, -0.68), (CROUCH, 0.16)],
+        "uppercut" => &[(LEAN, 0.08), (SHR, 1.32), (ELR, 1.52), (SHL, 0.55), (ELL, 2.0), (TWIST, -0.48), (HIPL, 0.45), (KNL, -0.22), (HIPR, -0.25), (KNR, -0.15)],
+        "haymaker" => &[(LEAN, 0.36), (SHR, 1.48), (ELR, 0.55), (ABR, 0.72), (SHL, 0.35), (ELL, 1.95), (TWIST, -0.72), (HIPL, 0.65), (KNL, -0.68), (CROUCH, 0.16)],
         "grab" => &[(LEAN, 0.35), (CROUCH, 0.22), (SHL, 1.48), (ELL, 0.95), (SHR, 1.48), (ELR, 0.95), (ABL, 0.32), (ABR, 0.32), (HIPL, 0.55), (KNL, -0.65)],
         "throw" => &[(LEAN, -0.28), (CROUCH, 0.08), (SHL, 2.25), (ELL, 0.25), (SHR, 2.35), (ELR, 0.25), (ABL, 0.45), (ABR, 0.45), (TWIST, -0.65), (HIPL, 0.62), (KNL, -0.52)],
         "rasteira" => &[(CROUCH, 0.72), (LEAN, 0.65), (HIPR, 1.58), (KNR, -0.04), (HIPL, 1.4), (KNL, -2.35), (SHL, 1.45), (ELL, 0.18), (SHR, 0.4), (ELR, 0.8), (ABL, 0.35)],
@@ -1658,7 +1658,7 @@ fn pose_of(name: &str) -> Pose {
         "gut" => &[(LEAN, 0.62), (CROUCH, 0.28), (SHL, 1.15), (ELL, 2.3), (SHR, 1.05), (ELR, 2.4), (NOD, -0.4), (HIPL, 0.35), (KNL, -0.35), (HIPR, -0.1), (KNR, -0.25)],
         "hit" => &[(LEAN, -0.55), (SHL, -0.3), (ELL, 0.6), (SHR, -0.2), (ELR, 0.5), (HIPL, 0.2), (KNL, -0.1), (CROUCH, 0.1)],
         "block" => &[(LEAN, 0.05), (CROUCH, 0.2), (SHL, 1.95), (ELL, 2.5), (SHR, 1.85), (ELR, 2.6)],
-        "duck" => &[(CROUCH, 0.85), (LEAN, 0.5), (TWIST, 0.2), (SHL, 1.75), (ELL, 2.45), (SHR, 1.6), (ELR, 2.55)],
+        "duck" => &[(CROUCH, 0.56), (LEAN, 0.58), (TWIST, 0.2), (SHL, 1.75), (ELL, 2.45), (SHR, 1.6), (ELR, 2.55)],
         "hop" => &[(Y, 0.42), (HIPL, 1.0), (KNL, -1.5), (HIPR, 0.7), (KNR, -1.6), (LEAN, 0.15), (SHL, 1.3), (ELL, 2.0), (SHR, 1.1), (ELR, 2.1)],
         "charge" => &[(CROUCH, 0.3), (LEAN, 0.05), (SHL, 0.3), (ELL, 1.3), (SHR, 0.3), (ELR, 1.3), (HIPL, 0.5), (HIPR, -0.5), (KNL, -0.5), (KNR, -0.5)],
         "ko" => &[(FALL, -1.5), (LEAN, -0.2), (SHL, 2.6), (ELL, 0.2), (SHR, 2.4), (ELR, 0.3), (HIPL, 0.3), (KNL, -0.2), (HIPR, 0.1)],
@@ -2514,9 +2514,12 @@ fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
         // Natural heel-strike / toe-off ankle roll when a foot is swinging just above the floor
         let swing = ((above - 0.012) / 0.07).clamp(0.0, 1.0) * flat;
         let roll = (fx * 0.9).clamp(-0.24, 0.22) * swing;
+        // Enforce anatomical ankle ROM: if the shin tilts too far past flat (deep lunge/crouch),
+        // clamp dorsiflexion so the foot rolls onto its toes instead of snapping past 25°!
+        let ankle_rot = (-(h + kn) * flat + roll).clamp(-MAX_PLANTARFLEX, MAX_DORSIFLEX);
         b[B_THIGH[i]] = thigh;
         b[B_SHIN[i]] = shin;
-        b[B_FOOT[i]] = rz(&tr(&shin, 0.0, -SHIN, 0.0), -(h + kn) * flat + roll);
+        b[B_FOOT[i]] = rz(&tr(&shin, 0.0, -SHIN, 0.0), ankle_rot);
     }
     let shw = shoulder_of(pose);
     for (i, (z, si, ei, ai)) in [(-shw, SHL, ELL, ABL), (shw, SHR, ELR, ABR)].into_iter().enumerate() {
@@ -2908,9 +2911,11 @@ fn draw_human(p: &mut Pen, r: &Rig, look: &Look, fit: Option<BodyFit>) {
                     p.bx(&rx(&tr(t, chest, 0.42, z * 0.9 * open), -z.signum() * 0.42), [0.0; 3], [0.03, 0.42, 0.05], trim);
                 }
             }
-            // (the belt round the gi's waist, as wide as it is; the knot on its front)
-            p.el(t, [wc, 0.08, 0.0], [2.0 * wr, 0.08, 2.0 * wz], belt);
-            p.el(t, [wc + wr, 0.08, 0.0], [0.05, 0.06, 0.07], belt); // (the knot; its tails are simulated)
+            // (the belt round the gi's waist: skipped when CC0 MakeHuman gi proxy provides its own sculpted belt)
+            if fit.is_none() || !has_cc0_gi() {
+                p.el(t, [wc, 0.08, 0.0], [2.0 * wr, 0.08, 2.0 * wz], belt);
+                p.el(t, [wc + wr, 0.08, 0.0], [0.05, 0.06, 0.07], belt); // (the knot; its tails are simulated)
+            }
         }
         2 => p.el(t, [wc, 0.06, 0.0], [2.0 * wr - 0.004, 0.05, 2.0 * wz - 0.004], mat([0.05, 0.03, 0.02], LIT, 0.4)),
         3 => {
@@ -3451,6 +3456,11 @@ const ANKLE_UP: f32 = 0.07;
 const STANCE_SHARE: f32 = 0.6;
 
 /// Where the ankle is (from the hip joint, x forward, y up) for a hip and a knee angle.
+/// Anatomical ankle limits (radians): an athlete's ankle dorsiflexes up to about 33° and
+/// plantarflexes up to about 49°; past the first, a planted foot's heel lifts onto its toes.
+const MAX_DORSIFLEX: f32 = 0.58;
+const MAX_PLANTARFLEX: f32 = 0.85;
+
 fn ankle_at(hip: f32, knee: f32) -> (f32, f32) {
     (THIGH * hip.sin() + SHIN * (hip + knee).sin(), -THIGH * hip.cos() - SHIN * (hip + knee).cos())
 }
@@ -3728,6 +3738,77 @@ fn footwork(p: &mut Pose, phase: f32, amount: f32, rig_time: f32) {
             p[hi] = h;
             p[ki] = k;
         }
+    }
+    human_kinetics(p, rig_time);
+}
+
+/// Human Kinetics / Biomechanical Constraint Solver:
+/// Takes any requested fight pose and enforces real human joint limits and ground-contact physics:
+/// - Anatomical ROM on elbows, knees, hips, spine, and neck.
+/// - Grounded foot toe-roll: whenever a planted shin leans too far back/down (deep lunge, crouch,
+///   or guard where keeping the foot flat would exceed human ankle dorsiflexion ~25°), the foot
+///   pivots onto its ball/toes, lifting the ankle and lower leg up naturally via IK.
+/// - Floor clearance: prevents knees from clipping through the floor while standing/crouching.
+fn human_kinetics(p: &mut Pose, rig_time: f32) {
+    if p[FALL] != 0.0 {
+        return;
+    }
+    // 1. Anatomical upper-body & spine ROM
+    p[ELL] = p[ELL].clamp(0.0, 2.45);
+    p[ELR] = p[ELR].clamp(0.0, 2.45);
+    p[LEAN] = p[LEAN].clamp(-0.55, 0.72);
+    p[TWIST] = p[TWIST].clamp(-1.15, 1.15);
+    p[NOD] = p[NOD].clamp(-0.65, 0.55);
+    p[TURN] = p[TURN].clamp(-1.15, 1.15);
+    p[TILT] = p[TILT].clamp(-0.45, 0.45);
+
+    // 2. Anatomical lower-body ROM + toe-roll lift for grounded feet
+    const BALL_LEN: f32 = 0.145; // ankle-to-ball-of-foot lever arm (m)
+    // Prevent standing two-foot crouches from collapsing the hips so low that a shin lies flat on
+    // the floor (sweeps/kicks with one raised leg are exempt).
+    let both_down = [(HIPL, KNL), (HIPR, KNR)].iter().all(|&(hi, ki)| {
+        let (_, fy) = ankle_at(p[hi], p[ki]);
+        hip_height(p, rig_time) + fy - ANKLE_UP <= 0.18
+    });
+    if both_down {
+        let h0 = hip_height(p, rig_time);
+        if h0 < 0.66 {
+            p[Y] += 0.66 - h0;
+        }
+    }
+    let hip = hip_height(p, rig_time);
+    for (hi, ki) in [(HIPL, KNL), (HIPR, KNR)] {
+        p[hi] = p[hi].clamp(-0.85, 1.95);
+        p[ki] = p[ki].clamp(-2.35, -0.02);
+        let (fx, fy) = ankle_at(p[hi], p[ki]);
+        let above = hip + fy - ANKLE_UP;
+        // Only apply grounded toe-roll to feet on/near the floor (not raised kicks/jumps)
+        if above > 0.18 {
+            continue;
+        }
+        // Check whether keeping the foot flat would exceed anatomical ankle dorsiflexion
+        let need_dorsi = -(p[hi] + p[ki]);
+        if need_dorsi > MAX_DORSIFLEX {
+            // Pivot onto the ball/toes: raising the heel lifts the ankle up and tucks the foot
+            // slightly forward under the hip so the lower leg (shin) comes up cleanly off the floor!
+            let excess = (need_dorsi - MAX_DORSIFLEX).min(0.95);
+            let dy = BALL_LEN * excess.sin();
+            let dx = BALL_LEN * (1.0 - excess.cos()) + 0.08 * excess;
+            let (h, k) = leg_ik(fx + dx, (ANKLE_UP + dy - hip).min(-0.18));
+            p[hi] = h.clamp(-0.85, 1.95);
+            p[ki] = k.clamp(-2.35, -0.02);
+        }
+    }
+
+    // 3. Floor clearance for knees while standing/crouching (never let a knee sink into the floor)
+    let hip_now = hip_height(p, rig_time);
+    let mut min_knee_y = f32::MAX;
+    for hi in [HIPL, HIPR] {
+        let ky = hip_now - THIGH * p[hi].cos();
+        min_knee_y = min_knee_y.min(ky);
+    }
+    if min_knee_y < 0.08 {
+        p[Y] += 0.08 - min_knee_y;
     }
 }
 
@@ -4729,7 +4810,7 @@ impl Game {
             let foe = world_bones(&spots[b], &rpose[b], time + b as f32 * 1.7, height(b));
             let off = |i: u32| hash(seed.wrapping_mul(5).wrapping_add(i)) - 0.5;
             let mut target = match aim {
-                Aim::Punch => world(&foe[B_HEAD], [0.0, -0.01 + off(1) * 0.08, off(2) * 0.08]),
+                Aim::Punch => world(&foe[B_HEAD], [0.0, -0.095 + off(1) * 0.055, off(2) * 0.075]),
                 Aim::Body => world(&foe[B_TORSO], [0.0, 0.17 + off(1) * 0.06, off(2) * 0.1]),
                 Aim::Both => world(&foe[B_TORSO], [0.0, 0.42 + off(1) * 0.08, 0.0]),
                 Aim::Kick => world(&foe[B_TORSO], [0.0, 0.22 + off(1) * 0.16, 0.0]),
@@ -7515,6 +7596,19 @@ mod tests {
         let mut p = pose_of("kick");
         footwork(&mut p, 0.0, 0.0, 0.0);
         assert!(flat(&p)[1].abs() > 0.5);
+        // (human kinetics: a deep crouch/lunge rolls the back foot onto its toes and lifts the
+        // ankle/shin up instead of bending the ankle past human anatomical limits)
+        let mut lunge = STANCE;
+        lunge[CROUCH] = 0.65;
+        lunge[HIPL] = -0.35;
+        lunge[KNL] = -1.15;
+        human_kinetics(&mut lunge, 0.0);
+        let (_, fy) = ankle_at(lunge[HIPL], lunge[KNL]);
+        let hip = hip_height(&lunge, 0.0);
+        assert!(hip + fy > ANKLE_UP + 0.03, "expected back ankle to lift onto toes, got {:.3}", hip + fy);
+        let b = rig_bones(&lunge, 0.0, 1.0);
+        // Foot forward axis tilts downward (standing on toes, y < -0.1) rather than flat with broken ankle
+        assert!(b[B_FOOT[0]][1] < -0.1, "expected foot on toes (y < -0.1), got {:.3}", b[B_FOOT[0]][1]);
     }
 
     #[test]
@@ -7538,14 +7632,20 @@ mod tests {
 
     #[test]
     fn feet_stay_on_the_floor() {
-        // standing, hit, punching, ducking: both feet on the floor
+        // standing, hit, punching, ducking: both feet stay grounded (flat, or rolled onto the toes
+        // when human_kinetics lifts the heel to respect anatomical ankle dorsiflexion limits)
         for name in ["", "hit", "punch", "block", "win", "charge", "duck"] {
             let mut p = pose_of(name);
             footwork(&mut p, 0.0, 0.0, 0.3);
             let hip = hip_height(&p, 0.3);
-            for (h, k) in [(HIPL, KNL), (HIPR, KNR)] {
+            let b = rig_bones(&p, 0.3, 1.0);
+            for (i, (h, k)) in [(HIPL, KNL), (HIPR, KNR)].into_iter().enumerate() {
                 let (_, y) = ankle_at(p[h], p[k]);
-                assert!((hip + y - ANKLE_UP).abs() < 0.005, "{name}: {}", hip + y - ANKLE_UP);
+                let sole_heel = world(&b[B_FOOT[i]], [0.0, -ANKLE_UP, 0.0])[1];
+                let sole_ball = world(&b[B_FOOT[i]], [0.135, -ANKLE_UP, 0.0])[1];
+                let contact = sole_heel.min(sole_ball);
+                assert!(contact.abs() < 0.025, "{name} foot {i}: contact {contact:.3} (heel {sole_heel:.3}, ball {sole_ball:.3})");
+                assert!(hip + y >= ANKLE_UP - 0.006, "{name} foot {i}: ankle sank {:.3}", hip + y - ANKLE_UP);
             }
         }
         // a kick leaves the kicking leg up

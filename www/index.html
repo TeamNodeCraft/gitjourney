@@ -532,7 +532,7 @@
     .gf-card { pointer-events: auto; display: grid; justify-items: center; gap: 12px; padding: 16px 20px 14px; max-width: calc(100% - 24px); border-radius: 10px;
       background: rgb(8 10 18 / .72); border: 1px solid rgb(255 255 255 / .16); backdrop-filter: blur(6px); color: #fff; box-shadow: 0 10px 40px rgb(0 0 0 / .5); }
     .gf-card-title { font-weight: 900; font-style: italic; text-transform: uppercase; letter-spacing: .06em; font-size: 18px; color: #ffd23f; text-shadow: 0 3px 0 #b3260f; }
-    .gf-finder { width: min(680px, 100%); max-width: 100%; max-height: 100%; min-height: 0; flex: 0 1 auto; box-sizing: border-box; gap: 10px; padding: 12px 16px 10px; grid-template-rows: auto auto auto minmax(0, 1fr) auto; justify-items: stretch; }
+    .gf-finder { width: min(680px, 100%); max-width: 100%; max-height: 100%; min-height: 0; flex: 0 1 auto; box-sizing: border-box; gap: 10px; padding: 12px 16px 10px; grid-template-rows: auto auto auto minmax(0, 1fr) auto auto; justify-items: stretch; }
     .gf-finder .gf-card-title { justify-self: center; }
     .gf-filters { display: flex; flex-wrap: wrap; gap: 6px 10px; justify-content: center; }
     .gf-filters label { display: flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: #9aa0b2; }
@@ -556,9 +556,23 @@
     /* before a big download: what it costs, and the button that starts it */
     .gf-listwrap { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
     .gf-listwrap #gf-list { flex: 1 1 auto; }
-    #gf-ask { display: grid; justify-items: center; gap: 8px; text-align: center; }
+    #gf-ask { display: grid; justify-items: center; gap: 12px; text-align: center; padding: 6px 8px 2px; }
     #gf-ask[hidden] { display: none; }
-    #gf-ask p { margin: 0; font-size: 12px; color: #d6d9e2; max-width: 520px; line-height: 1.45; }
+    #gf-ask p { margin: 0; font-size: 12px; color: #d6d9e2; max-width: 520px; line-height: 1.6; }
+    #gf-list[hidden] { display: none; }
+    /* the history loading: a bar as the HUD's are (yellow on dark red, a white rim), what's in
+       over it; sweeping while how much is coming isn't known yet */
+    #gf-progress { display: grid; gap: 7px; justify-self: center; width: min(440px, 100%); padding: 4px 0; }
+    #gf-progress[hidden] { display: none; }
+    .gf-progress-top { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-weight: 900; font-style: italic; font-size: 12px;
+      text-transform: uppercase; letter-spacing: .07em; color: #ffd23f; text-shadow: 0 2px 0 #b3260f; }
+    #gf-progress-count { font-weight: 600; font-style: normal; font-size: 11px; letter-spacing: .02em; text-transform: none; color: #d6d9e2; text-shadow: none; }
+    .gf-progress-bar { position: relative; height: 14px; background: rgb(80 10 10 / .85); border: 2px solid #f4f4f4; box-shadow: 0 2px 0 #000; overflow: hidden; }
+    .gf-progress-bar i { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: linear-gradient(#fff36b, #f0c419 55%, #d99a0b); transition: width .45s ease-out;
+      box-shadow: inset 0 -2px 0 rgb(0 0 0 / .18); }
+    .gf-progress-bar.busy i { width: 32%; transition: none; animation: gf-sweep 1.3s ease-in-out infinite; }
+    @keyframes gf-sweep { from { transform: translateX(-100%); } to { transform: translateX(320%); } }
+    @media (prefers-reduced-motion: reduce) { .gf-progress-bar.busy i { animation: none; width: 100%; opacity: .45; } }
     /* (a battle's cast on a line of its own, its figures under it) */
     #fight-panel #gf-list button.multi { grid-template-columns: 1fr; }
     #fight-panel #gf-list button.multi .gf-vs { white-space: normal; }
@@ -582,7 +596,10 @@
     #fight-panel .gf-go { font: 900 italic 18px ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .08em; padding: 8px 28px; border-radius: 8px;
       cursor: pointer; color: #1a1205; background: linear-gradient(#ffe066, #f0b400); border: 0; box-shadow: 0 3px 0 #a36b00; }
     #fight-panel .gf-go:disabled { opacity: .45; cursor: default; }
-    #gf-status { font-size: 11px; color: #b9bdc9; text-align: center; max-width: 420px; }
+    /* the finder's notes (how many are listed, why there are none, why it stopped): centred under
+       the list, on lines of their own length, with room round them */
+    #gf-status { justify-self: center; font-size: 12px; line-height: 1.6; color: #b9bdc9; text-align: center; max-width: 480px; padding: 2px 10px 4px; text-wrap: balance; }
+    #gf-status:empty { display: none; }
     #gf-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: pan-y; }
     #gf-stage, #gf-stage * { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .gf-hud { position: absolute; left: 12px; right: 12px; top: 10px; display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px; pointer-events: none; color: #fff; text-shadow: 0 2px 0 #000; }
@@ -948,6 +965,11 @@
               <div class="gf-listwrap">
                 <div id="gf-ask" hidden><p id="gf-ask-text"></p><button type="button" id="gf-ask-load" class="gf-go">Load history</button></div>
                 <ol id="gf-list"></ol>
+              </div>
+              <!-- while the history loads: how far along (the HUD's bar, the fight's colours) -->
+              <div id="gf-progress" hidden role="progressbar" aria-label="Loading the history" aria-valuemin="0" aria-valuemax="100">
+                <div class="gf-progress-top"><span>Loading history</span><span id="gf-progress-count"></span></div>
+                <div class="gf-progress-bar"><i></i></div>
               </div>
               <div id="gf-status"></div>
             </div>

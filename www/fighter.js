@@ -120,9 +120,12 @@ function pull() {
   hist.upTo = h.upTo;
   hist.total = h.total;
   hist.repo = h.repo ?? hist.repo;
-  if (h.done && !hist.done) arena.set_done(true);
+  const finished = h.done && !hist.done;
+  if (finished) arena.set_done(true);
   hist.done = h.done;
-  refreshFights();
+  showProgress();
+  // (all in: the list and its note once more, though no commit came with it)
+  refreshFights(finished);
   if (resume) {
     const f = fights.find((x) => x.a === resume.a && x.b === resume.b && x.start === resume.start);
     if (f && hist.done) { resume = null; startFight(f); }
@@ -336,13 +339,16 @@ function renderFights() {
     el('gf-name1').textContent = label(shown[0].a);
     el('gf-name2').textContent = label(shown[0].b);
   }
-  const loading = hist.done ? '' : ` · history loading: ${fmt.format(hist.upTo)} of about ${fmt.format(hist.total || hist.upTo)} commits`;
+  showProgress();
+  // (the list only when there's something in it: no empty box over the notes)
+  list.hidden = !shown.length;
   const all = listed(), what = mode === 'arena' ? 'battles' : 'fights';
-  el('gf-status').textContent = !hist.upTo ? (askingHistory ? '' : 'Loading the history…')
+  const yet = hist.done ? '' : ' yet';
+  el('gf-status').textContent = !hist.upTo ? ''
     : !all.length ? (mode === 'arena'
-      ? `No battles yet: three or more contributors overwriting each other's work, each hitting and being hit (6 exchanges, no pause over 3 weeks)${loading}.`
-      : `No fights yet: nobody has overwritten the same work back and forth (each landing 2 blows at least, no pause over 3 weeks)${loading}.`)
-      : `${fmt.format(shown.length)} of ${fmt.format(all.length)} ${what}${shown.length > 100 ? ' (the first 100 shown)' : ''}${loading}`;
+      ? `No battles${yet}: three or more contributors overwriting each other's work, each hitting and being hit (6 exchanges, no pause over 3 weeks).`
+      : `No fights${yet}: nobody has overwritten the same work back and forth (each landing 2 blows at least, no pause over 3 weeks).`)
+      : `${fmt.format(shown.length)} of ${fmt.format(all.length)} ${what}${shown.length > 100 ? ' (the first 100 shown)' : ''}`;
 }
 
 /** Plays fight `f`. Chosen from the list, it's in the list's scene (or a random one); played on by
@@ -823,6 +829,27 @@ function kick() { if (!raf && visible && arena) { lastT = 0; raf = requestAnimat
 
 /** A history bigger than this (in GitHub requests to download it) is asked about first. */
 const ASK_OVER = 50;
+/** The history loading bar: how many commits are in of how many (sweeping until that's known);
+ *  gone once it's all in, or while the download waits to be asked for. */
+let progressShown = '';
+function showProgress() {
+  const box = el('gf-progress');
+  const on = !hist.done && !askingHistory;
+  // (called every frame: the page touched only when something changed)
+  const key = `${on}|${hist.upTo}|${hist.total}`;
+  if (key === progressShown) return;
+  progressShown = key;
+  box.hidden = !on;
+  if (!on) return;
+  const total = Math.max(hist.total || 0, hist.upTo);
+  const known = hist.total > 0;
+  const pct = known ? Math.min(100, Math.round((hist.upTo / total) * 100)) : null;
+  box.querySelector('.gf-progress-bar').classList.toggle('busy', !known);
+  box.querySelector('.gf-progress-bar i').style.width = known ? `${Math.max(2, pct)}%` : '';
+  el('gf-progress-count').textContent = known ? `${fmt.format(hist.upTo)} of ~${fmt.format(total)} commits · ${pct}%` : (hist.upTo ? `${fmt.format(hist.upTo)} commits` : 'starting…');
+  if (known) box.setAttribute('aria-valuenow', String(pct)); else box.removeAttribute('aria-valuenow');
+}
+
 let askingHistory = false;
 /** Before a big download: what it costs, and a button to start it (gitFighter fights with what's
  *  loaded; nothing is asked of GitHub until then). */

@@ -232,8 +232,8 @@ fn cloth_for(look: &Look) -> Cloth {
             c.strands.push(strand(hd, [-0.117 * wide, 0.055, z], [-0.7, -0.6, z * 4.0], 5, 0.065, 0.25, (0.05, 0.045, 0.3), accent, LIT));
         }
     }
-    // a belt's knot tails, a hoodie's drawstrings
-    if matches!(outfit, 0 | 1) {
+    // a belt's knot tails, a hoodie's drawstrings (skip procedural gi belt/skirt when CC0 gi proxy is loaded)
+    if matches!(outfit, 0 | 1) && !has_cc0_gi() {
         for z in [-0.045f32, 0.045] {
             c.strands.push(strand(B_TORSO, [0.16 * b, 0.06, z], [0.3, -1.0, z * 3.0], 4, 0.055, 0.35, (0.05, 0.05, 0.4), look.belt, LIT));
         }
@@ -245,9 +245,9 @@ fn cloth_for(look: &Look) -> Cloth {
         // Real cloth-physics hoodie hood draped from the back/side collar over the upper back
         c.sheets.push(hood_sheet(b, shade(look.top, 0.94)));
     }
-    // a gi's skirt below the belt, a suit jacket's tails
-    if matches!(outfit, 0 | 1) {
-        c.sheets.push(sheet(B_TORSO, 0.06, (0.175 * b, 0.22 * b), (0.0, PI * 2.0), 16, 4, 0.06, 0.08, true, look.gi, M_CLOTH));
+    // a gi's skirt below the belt (procedural fallback only when CC0 gi proxy isn't loaded), a suit jacket's tails
+    if matches!(outfit, 0 | 1) && !has_cc0_gi() {
+        c.sheets.push(sheet(B_TORSO, 0.06, (0.175 * b, 0.22 * b), (0.0, PI * 2.0), 20, 6, 0.046, 0.075, true, look.gi, M_CLOTH));
     }
     if outfit == 99 {
         c.sheets.push(sheet(B_TORSO, 0.1, (0.15 * b, 0.215 * b), (PI * 0.55, PI * 1.45), 9, 4, 0.065, 0.04, false, [0.014, 0.014, 0.017], M_WOOL));
@@ -283,12 +283,12 @@ impl Cloth {
         if (0..3).all(|i| (self.waist[i] - [wc, wr, wz][i]).abs() < 1e-4) {
             return;
         }
-        let (rx, rz) = (wr * 0.96, wz * 0.96);
+        let (rx, rz) = (wr * 0.94, wz * 0.94);
         for sh in self.sheets.iter_mut().filter(|s| s.bone == B_TORSO && !s.hood) {
             let (a0, a1) = if sh.ring { (0.0f32, PI * 2.0) } else { (PI * 0.55, PI * 1.45) };
-            let y0 = if sh.ring { 0.075 } else { 0.1 };
-            let drop = if sh.ring { 0.062 } else { 0.065 };
-            let flare = if sh.ring { 0.13 } else { 0.06 };
+            let y0 = if sh.ring { 0.048 } else { 0.1 };
+            let drop = if sh.ring { 0.046 } else { 0.065 };
+            let flare = if sh.ring { 0.055 } else { 0.06 };
             for row in 0..sh.h {
                 for c in 0..sh.w {
                     let t = if sh.ring { c as f32 / sh.w as f32 } else { c as f32 / (sh.w - 1) as f32 };
@@ -333,6 +333,14 @@ impl Cloth {
             Collider { a: at(B_THIGH[1], [0.0, 0.0, 0.0]), b: at(B_THIGH[1], [0.0, -0.4, 0.0]), r: 0.13 * b },
             Collider { a: at(B_UPPER[0], [0.0, 0.0, 0.0]), b: at(B_UPPER[0], [0.0, -0.28, 0.0]), r: 0.08 * b },
             Collider { a: at(B_UPPER[1], [0.0, 0.0, 0.0]), b: at(B_UPPER[1], [0.0, -0.28, 0.0]), r: 0.08 * b },
+        ];
+        // Clothed pelvis & thigh colliders for the gi skirt / suit tails: positioned well below
+        // the belt seam (y = -0.10) so row 1 drops smoothly downward from under the belt without
+        // ever snagging into a horizontal shelf, while keeping full clearance over the loose gi pants.
+        let skirt_colliders = [
+            Collider { a: at(B_HIP, [-0.015, -0.10, -0.05 * b]), b: at(B_HIP, [-0.015, -0.10, 0.05 * b]), r: 0.128 * b },
+            Collider { a: at(B_THIGH[0], [0.0, -0.06, 0.0]), b: at(B_THIGH[0], [0.0, -0.38, 0.0]), r: 0.132 * b },
+            Collider { a: at(B_THIGH[1], [0.0, -0.06, 0.0]), b: at(B_THIGH[1], [0.0, -0.38, 0.0]), r: 0.132 * b },
         ];
         let dt = dt.clamp(0.0, 1.0 / 30.0);
         let steps = 2;
@@ -403,16 +411,17 @@ impl Cloth {
                                 sh.pts[i] = c.push(sh.pts[i]);
                             }
                         } else {
-                            // Gentle downward rest-shape pull near the belt so the skirt drapes down naturally
-                            let k = 0.09 / (row * row) as f32;
-                            sh.pts[i] = add3(sh.pts[i], scale3(sub(target, sh.pts[i]), k));
-                            for c in &colliders[1..] {
+                            // Free-flowing cloth skirt/tails: hangs naturally under world gravity &
+                            // inertia over the clothed pelvis/thigh colliders (no tilted B_TORSO
+                            // rest-shape pull sticking the back hem out like a shelf, and no pants poke-through)
+                            for c in &skirt_colliders {
                                 sh.pts[i] = c.push(sh.pts[i]);
                             }
-                            // Never let the skirt invert upwards above the row sewn above it
-                            let above_y = sh.pts[i - sh.w][1] - 0.015;
-                            if sh.pts[i][1] > above_y {
-                                sh.pts[i][1] = above_y;
+                            if row == 1 {
+                                let above_y = sh.pts[i - sh.w][1] - 0.012;
+                                if sh.pts[i][1] > above_y {
+                                    sh.pts[i][1] = above_y;
+                                }
                             }
                         }
                     }

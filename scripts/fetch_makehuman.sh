@@ -37,4 +37,11 @@ get LICENSE.md "$D/LICENSE.md"
 python3 -I scripts/fetch_zip_entries.py \
   https://files2.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip \
   "$D/system" teeth/teeth_base/ tongue/tongue01/
+# CC0 martial-arts / tunic + loose trousers from MakeHuman Community asset packs (suits02 & pants01)
+python3 -I scripts/fetch_zip_entries.py \
+  https://files2.makehumancommunity.org/asset_packs/suits02/suits02_cc0.zip \
+  "$D/cc0" clothes/rehmanpolanski_viking_tunic/
+python3 -I scripts/fetch_zip_entries.py \
+  https://files2.makehumancommunity.org/asset_packs/pants01/pants01_cc0.zip \
+  "$D/cc0" clothes/toigo_wool_pants/
 echo "fetched into $D: $(ls "$D/targets" | wc -l | tr -d ' ') targets"

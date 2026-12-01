@@ -27,7 +27,12 @@ scripts/fetch_makehuman.sh), each as MakeHuman's proxies (.mhclo) are fitted:
   u32 n_ptris; n_ptris * (u16 x 3)
 """
 
-PROXIES = [('teeth', 'system/teeth/teeth_base/teeth_base'), ('tongue', 'system/tongue/tongue01/tongue01')]
+PROXIES = [
+    ('teeth', 'system/teeth/teeth_base/teeth_base', True),
+    ('tongue', 'system/tongue/tongue01/tongue01', True),
+    ('gi_top', 'cc0/clothes/rehmanpolanski_viking_tunic/rehmanpolanski_viking_tunic', False),
+    ('gi_pants', 'cc0/clothes/toigo_wool_pants/toigo_wool_pants', False),
+]
 
 import json
 import os
@@ -135,23 +140,28 @@ def read_png(path):
     return w, h, ch, bytes(out)
 
 
-def read_proxy(base):
+def read_proxy(base, read_tex=True):
     """A MakeHuman proxy: its .mhclo (each vertex's three base vertices, weights and offset, or one
     vertex exactly; the scales), its .obj (triangles; each vertex's colour from its texture at its
     UVs, averaged), as (scales, refs, colours, tris)."""
     scales, refs, in_verts = {}, [], False
     tex = None
+    obj_path = base + '.obj'
     for line in open(base + '.mhclo'):
         p = line.split()
         if not p or p[0].startswith('#'):
             continue
-        if p[0] in ('x_scale', 'y_scale', 'z_scale'):
+        if p[0] == 'obj_file':
+            obj_path = os.path.join(os.path.dirname(base), p[1])
+        elif p[0] in ('x_scale', 'y_scale', 'z_scale'):
             scales[p[0][0]] = (int(p[1]), int(p[2]), float(p[3]))
-        elif p[0] == 'material':
-            for m in open(os.path.join(os.path.dirname(base), p[1])):
-                q = m.split()
-                if q and q[0] == 'diffuseTexture':
-                    tex = os.path.join(os.path.dirname(base), q[1])
+        elif p[0] == 'material' and read_tex:
+            mat_path = os.path.join(os.path.dirname(base), p[1])
+            if os.path.exists(mat_path):
+                for m in open(mat_path):
+                    q = m.split()
+                    if q and q[0] == 'diffuseTexture':
+                        tex = os.path.join(os.path.dirname(base), q[1])
         elif p[0] == 'verts':
             in_verts = True
         elif in_verts and len(p) == 9:
@@ -163,7 +173,7 @@ def read_proxy(base):
             in_verts = False
     vt, uses, tris = [], {}, []
     nv = 0
-    for line in open(base + '.obj'):
+    for line in open(obj_path):
         if line.startswith('v '):
             nv += 1
         elif line.startswith('vt '):
@@ -235,16 +245,16 @@ def main():
         moves = [[sum(d.get(i, (0, 0, 0))[a] for i in ids) / len(ids) for a in range(3)] for _, d in targets]
         joints.append((at, moves))
 
-    # MakeHuman's mouth (its teeth and tongue: proxies, fitted to its helper vertices), when fetched
+    # MakeHuman's mouth + CC0 clothing proxies (fitted to its helper vertices), when fetched
     proxies = []
-    for name, rel in PROXIES:
+    for name, rel, read_tex in PROXIES:
         base = os.path.join(SRC, rel)
         if os.path.exists(base + '.mhclo'):
-            proxies.append((name,) + read_proxy(base))
+            proxies.append((name,) + read_proxy(base, read_tex))
         else:
             print(f'(no {rel}: the body is baked without it; run scripts/fetch_makehuman.sh)')
     body = sorted({i for f in faces for i in f})
-    anchors = sorted({i for _, sc, refs, _, _ in proxies for r in refs for i in r[0]} | {i for _, sc, _, _, _ in proxies for a, b, _ in sc.values() for i in (a, b)} - set(body))
+    anchors = sorted(({i for _, sc, refs, _, _ in proxies for r in refs for i in r[0]} | {i for _, sc, _, _, _ in proxies for a, b, _ in sc.values() for i in (a, b)}) - set(body))
     keep = body + anchors
     new = {i: k for k, i in enumerate(keep)}
     tris = []
