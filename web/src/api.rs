@@ -75,9 +75,18 @@ pub fn token_remembered() -> bool {
 }
 
 fn headers(token: &str, accept: Option<&str>) -> web_sys::Headers {
-    let h = web_sys::Headers::new().expect("headers");
+    let h = plain_headers(token);
     let _ = h.append("Accept", accept.unwrap_or("application/vnd.github+json"));
     let _ = h.append("X-GitHub-Api-Version", "2022-11-28");
+    h
+}
+
+/// Only the token, if any. A stats request is asked this way: GitHub keeps a ready copy of the
+/// plain answer, while one asked with its JSON media type is made again, and for a repo as big
+/// as torvalds/linux (71 MB of weekly stats) that runs past GitHub's ~10 s limit to a 504 without
+/// CORS headers, which the browser can only call "Failed to fetch".
+fn plain_headers(token: &str) -> web_sys::Headers {
+    let h = web_sys::Headers::new().expect("headers");
     if !token.is_empty() {
         let _ = h.append("Authorization", &format!("Bearer {token}"));
     }
@@ -230,7 +239,7 @@ pub async fn gh(path: &str, o: &Opts) -> Result<Answer, JsValue> {
     let mut requests = 0;
     let mut attempt: u32 = 0;
     loop {
-        let h = headers(&token(), o.accept.as_deref());
+        let h = if o.stats && o.accept.is_none() { plain_headers(&token()) } else { headers(&token(), o.accept.as_deref()) };
         // (conditional, with the ETag: GitHub's 304 Not Modified costs no quota)
         if let (true, Some(t)) = (o.cache, &etag) {
             let _ = h.append("If-None-Match", t);
@@ -249,7 +258,21 @@ pub async fn gh(path: &str, o: &Opts) -> Result<Answer, JsValue> {
                     let _ = e;
                     return Err(error("GitHub took too long to respond.", Some(504)));
                 }
-                Err(e) => return Err(e),
+                // (no answer the browser may read: offline, or a GitHub error page without CORS
+                // headers, as its 504 when a big repo's stats take too long to make; stats are
+                // asked once more, as GitHub may have them ready by then)
+                Err(_) if o.stats && attempt < 2 => {
+                    if let Some(w) = &o.on_wait {
+                        w(attempt);
+                    }
+                    let _ = dom::sleep(if attempt == 0 { 3000 } else { 6000 }).await;
+                    attempt += 1;
+                    continue;
+                }
+                Err(_) => {
+                    let msg = if o.stats { "GitHub did not answer with this repo’s stats (it may have timed out making them for a repo this big). Try again in a minute." } else { "Could not reach GitHub (offline, or GitHub did not answer)." };
+                    return Err(error(msg, None));
+                }
             }
         };
         let hd = r.headers();
@@ -326,6 +349,12 @@ pub async fn gh(path: &str, o: &Opts) -> Result<Answer, JsValue> {
             match JsFuture::from(p).await {
                 Ok(d) => d,
                 Err(_) if timed_out.get() => return Err(error("GitHub took too long to send its answer.", Some(504))),
+                // (cut short: GitHub has ended a big repo's stats part-way, as broken JSON)
+                Err(_) if o.stats && attempt < 1 => {
+                    attempt += 1;
+                    continue;
+                }
+                Err(_) if o.stats => return Err(error("GitHub sent this repo’s stats cut short. Try again in a minute.", None)),
                 Err(e) => return Err(e),
             }
         };
