@@ -16,7 +16,7 @@
 //! with `add_commit`, starts a fight, and calls `frame(dt)` from requestAnimationFrame; the HUD
 //! (bars, names, announcer) is HTML over the canvas, from `hud()`.
 
-use gitjourney_core::fighter::{invert, Env, Game, Kind, Part, SkinVert, BONE_TOTAL, MAX_FIGHTERS, MESHES, ROOMS, WORLD_AT};
+use gitjourney_core::fighter::{invert, Env, Game, Kind, Part, SkinVert, Toss, BONE_TOTAL, MAX_FIGHTERS, MESHES, ROOMS, WORLD_AT};
 use wasm_bindgen::prelude::*;
 
 const SHADER: &str = r#"
@@ -33,7 +33,8 @@ struct U {
     occ: array<vec4<f32>, 16>,
     stage: vec4<f32>,
     /// the baked world (the skybox): x 1 while baking it (the colour out unfinished, linear, its
-    /// distance in alpha), y how bright it's drawn, z 1 once there is one
+    /// distance in alpha), y how bright it's drawn, z 1 once there is one; w 1 while there's a pass
+    /// after (each solid pixel's distance in alpha)
     bake: vec4<f32>,
     /// the camera's view-projection inverted, and where the world was baked from
     ivp: mat4x4<f32>,
@@ -509,6 +510,21 @@ fn sky(d: vec3<f32>, variant: f32) -> vec3<f32> {
 
 @fragment
 fn fs(i: VO) -> @location(0) vec4<f32> {
+    return shade(i);
+}
+/// the solid things: while the picture goes through a pass after (depth of field, a cracked lens),
+/// how far away each pixel is, in alpha (as d / (d + 4): 4 m a half), for it to read
+@fragment
+fn fs_opaque(i: VO) -> @location(0) vec4<f32> {
+    let c = shade(i);
+    if (u.bake.w > 0.5) {
+        let d = length(u.eye.xyz - i.w);
+        return vec4<f32>(c.rgb, d / (d + 4.0));
+    }
+    return c;
+}
+
+fn shade(i: VO) -> vec4<f32> {
     let mode = i.p.y;
     let variant = i.p.w;
     // (derivatives before any branching)
@@ -833,6 +849,279 @@ fn fs_world(i: WO) -> WF {
 }
 "#;
 
+
+/// The camera's lens after someone's been thrown into it: the frame (drawn first into a texture)
+/// seen through a pane of shattered glass. Laminated glass breaks like a spider's web: cracks
+/// running out from the hit, jagged, some to the edge of the picture, joined by rings that run
+/// straight across from one to the next; each piece between them tilted a little its own way, so
+/// what's behind it is shifted (its colours a little apart, as a prism does) and catches the light
+/// its own amount; light scattered in the cracks themselves, bright lines with a dark rim; at the
+/// hit, the glass crushed white and a hole. At first a flash, the cracks racing out, and
+/// splinters flying.
+const LENS_SHADER: &str = r#"
+struct L {
+    /// where it was hit (x from -aspect to aspect, y -1 bottom to 1 top), seconds since, pattern
+    a: vec4<f32>,
+    /// the aspect, a pixel in those units, the time
+    b: vec4<f32>,
+    /// depth of field: how far away it's sharp (m), the blur (pixels) for 1/distance off it by 1,
+    /// the most blur (pixels)
+    c: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> l: L;
+@group(0) @binding(1) var frame_tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+
+const TAU: f32 = 6.2831853;
+
+struct VO {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+@vertex
+fn vs_lens(@builtin(vertex_index) k: u32) -> VO {
+    let xy = vec2<f32>(f32((k << 1u) & 2u) * 2.0 - 1.0, f32(k & 2u) * 2.0 - 1.0);
+    var o: VO;
+    o.pos = vec4<f32>(xy, 0.0, 1.0);
+    o.uv = vec2<f32>(xy.x * 0.5 + 0.5, 0.5 - xy.y * 0.5);
+    return o;
+}
+
+fn h1(x: f32) -> f32 {
+    return fract(sin(x * 127.1 + l.a.w * 311.7) * 43758.5453);
+}
+fn h2(p: vec2<f32>) -> vec2<f32> {
+    let q = vec2<f32>(dot(p, vec2<f32>(127.1, 311.7)), dot(p, vec2<f32>(269.5, 183.3))) + l.a.w * 57.3;
+    return fract(sin(q) * 43758.5453);
+}
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = h2(i).x;
+    let b = h2(i + vec2<f32>(1.0, 0.0)).x;
+    let c = h2(i + vec2<f32>(0.0, 1.0)).x;
+    let d = h2(i + vec2<f32>(1.0, 1.0)).x;
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+/// how far p is from the nearest edge between cells of a Voronoi pattern (the crushed glass), and
+/// the cell's own random value
+fn voronoi(p: vec2<f32>) -> vec2<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    var best = vec2<f32>(0.0);
+    var d1 = 9.0;
+    var mr = vec2<f32>(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let g = vec2<f32>(f32(x), f32(y));
+            let r = g + h2(i + g) - f;
+            let d = dot(r, r);
+            if (d < d1) {
+                d1 = d;
+                mr = r;
+                best = i + g;
+            }
+        }
+    }
+    var e = 9.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let g = vec2<f32>(f32(x), f32(y));
+            let r = g + h2(floor(p) + g) - f;
+            if (dot(r - mr, r - mr) > 1e-5) {
+                e = min(e, dot(0.5 * (mr + r), normalize(r - mr)));
+            }
+        }
+    }
+    return vec2<f32>(e, h2(best).y);
+}
+/// the frame at uv, its colours split a little apart by `off` (in uv), as through a prism
+fn seen(uv: vec2<f32>, off: vec2<f32>, split: f32) -> vec3<f32> {
+    let r = textureSampleLevel(frame_tex, samp, clamp(uv + off * (1.0 + split), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).r;
+    let g = textureSampleLevel(frame_tex, samp, clamp(uv + off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).g;
+    let b = textureSampleLevel(frame_tex, samp, clamp(uv + off * (1.0 - split), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).b;
+    return vec3<f32>(r, g, b);
+}
+
+/// how far away a pixel is, from its alpha (see the main shader's fs_opaque)
+fn dist_of(a: f32) -> f32 {
+    return 4.0 * a / max(1.0 - a, 1e-3);
+}
+/// how blurred something that far away is (its circle of confusion, in pixels)
+fn coc(d: f32) -> f32 {
+    return min(l.c.y * abs(1.0 / max(l.c.x, 0.05) - 1.0 / max(d, 0.05)), l.c.z);
+}
+
+/// Depth of field, as a camera lens opened wide gives it: what's nearer or farther than the focus
+/// blurred, the more so the farther off it. Each pixel gathers the pixels round it, out along a
+/// spiral as far as the most blur, taking each that's blurred enough to reach it (a sharp thing
+/// behind isn't smeared over what's in front of it; a blurred thing in front spreads over it).
+@fragment
+fn fs_dof(i: VO) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(frame_tex));
+    let px = 1.0 / dims;
+    let c0 = textureSampleLevel(frame_tex, samp, i.uv, 0.0);
+    let d0 = dist_of(c0.a);
+    let size0 = coc(d0);
+    var col = c0.rgb;
+    var tot = 1.0;
+    var radius = 0.7;
+    var ang = 0.0;
+    for (var k = 0; k < 80; k++) {
+        if (radius >= l.c.z) {
+            break;
+        }
+        let tc = i.uv + vec2<f32>(cos(ang), sin(ang)) * px * radius;
+        let sm = textureSampleLevel(frame_tex, samp, tc, 0.0);
+        let ds = dist_of(sm.a);
+        var ss = coc(ds);
+        if (ds > d0) {
+            ss = clamp(ss, 0.0, size0 * 2.0);
+        }
+        let m = smoothstep(radius - 0.5, radius + 0.5, ss);
+        col += mix(col / tot, sm.rgb, m);
+        tot += 1.0;
+        radius += 1.4 / radius;
+        ang += 2.39996323;
+    }
+    return vec4<f32>(col / tot, 1.0);
+}
+
+@fragment
+fn fs_lens(i: VO) -> @location(0) vec4<f32> {
+    let asp = l.b.x;
+    let px = l.b.y;
+    let since = l.a.z;
+    let p = vec2<f32>((i.uv.x * 2.0 - 1.0) * asp, 1.0 - i.uv.y * 2.0);
+    let dv = p - l.a.xy;
+    let r = length(dv);
+    let th = atan2(dv.y, dv.x);
+    // (the cracks race out from the hit: about 2 screens a tenth of a second, slowing)
+    let reach = 4.5 * (1.0 - exp(-since * 9.0));
+    let fade_in = clamp(since / 0.05, 0.0, 1.0);
+
+    // the rays: N of them, unevenly spaced round the hit, each wandering as it runs out
+    let n = 11.0 + floor(h1(1.0) * 7.0);
+    var u = th / TAU + 0.5;
+    u += 0.045 * sin(TAU * u * 2.0 + h1(2.0) * TAU) + 0.015 * sin(TAU * u * 3.0 + h1(3.0) * TAU);
+    let cs = vec2<f32>(cos(th), sin(th));
+    let wander = (vnoise(vec2<f32>(r * 6.0, 0.0) + cs * 1.7) - 0.5) * 0.55 + (vnoise(vec2<f32>(r * 26.0, 5.0) + cs * 2.3) - 0.5) * 0.16;
+    let a = u * n + wander * min(r * 6.0, 1.0);
+    let sector = floor(a);
+    let f = a - sector;
+    let arc = TAU * max(r, 1e-4) / n;
+    let near_side = select(sector + 1.0, sector, f < 0.5);
+    let ray_i = near_side - n * floor(near_side / n);
+    let ray_len = 0.3 + h1(ray_i * 7.0 + 3.0) * 2.4;
+    var d = 9.0;
+    if (r < min(ray_len, reach)) {
+        d = min(f, 1.0 - f) * arc;
+    }
+    let len0 = 0.3 + h1(sector - n * floor(sector / n)) * 0.0;
+    let s_i = sector - n * floor(sector / n);
+    let lo = 0.3 + h1(s_i * 7.0 + 3.0) * 2.4;
+    let hi_i = (s_i + 1.0) - n * floor((s_i + 1.0) / n);
+    let hi = 0.3 + h1(hi_i * 7.0 + 3.0) * 2.4;
+    let span = min(lo, hi);
+
+    // the rings: straight across each sector from one ray to the next, farther apart outward,
+    // not in every sector; and which piece of glass this is, between them
+    let half = 0.5 * TAU / n;
+    let local = (f - 0.5) * TAU / n;
+    var ring = 0.0;
+    var crushed = 0.0;
+    for (var k = 0; k < 6; k++) {
+        let kf = f32(k);
+        let rk = 0.045 * pow(1.8, kf) * (0.8 + 0.4 * h1(s_i * 13.0 + kf * 3.1));
+        if (k > 0 && h1(s_i * 17.0 + kf * 5.7) < 0.3) {
+            continue;
+        }
+        if (rk > span * 0.9 || rk > reach) {
+            continue;
+        }
+        let rc = rk * cos(half) / cos(local) * (1.0 + (vnoise(vec2<f32>(th * 9.0, kf * 3.0)) - 0.5) * 0.08);
+        d = min(d, abs(r - rc) * cos(local));
+        if (r > rc) {
+            ring = kf + 1.0;
+        }
+        if (k == 0) {
+            crushed = 1.0 - smoothstep(rc * 0.7, rc, r);
+        }
+    }
+    // (glass that hasn't cracked yet, ahead of the cracks, is one piece)
+    let cracked = 1.0 - smoothstep(reach * 0.85, reach, r);
+    let piece = vec2<f32>(s_i, ring);
+    let rnd = h2(piece * 1.37 + 0.5);
+
+    // each piece tilted: what's behind it shifted, more near the hit; its colours split near the
+    // cracks
+    let tilt = (rnd - 0.5) * (0.010 + 0.03 * exp(-r * 5.0)) * cracked;
+    var off = vec2<f32>(tilt.x / (2.0 * asp), -tilt.y * 0.5);
+    let edge = 1.0 - smoothstep(0.0, px * 10.0, d);
+    let split = 0.25 + 1.2 * edge;
+    // (the crushed spot: tiny pieces, each its own way, and frosted)
+    var crumb = 9.0;
+    if (crushed > 0.0) {
+        let vo = voronoi(p * 70.0);
+        crumb = vo.x / 70.0;
+        let j = (h2(vec2<f32>(vo.y * 91.0, 3.0)) - 0.5) * 0.02;
+        off += vec2<f32>(j.x / (2.0 * asp), -j.y * 0.5) * crushed;
+    }
+    var c = seen(i.uv, off, split * 0.25 + 0.04 * cracked);
+    if (crushed > 0.0) {
+        // (frosted: what's behind blurred and whitened)
+        var blur = vec3<f32>(0.0);
+        for (var k = 0; k < 6; k++) {
+            let ang = f32(k) / 6.0 * TAU;
+            blur += seen(i.uv, off + vec2<f32>(cos(ang), sin(ang)) * 0.006, 0.4);
+        }
+        c = mix(c, blur / 6.0 * 0.8 + vec3<f32>(0.18, 0.19, 0.2), crushed * 0.8);
+        let cl = (1.0 - smoothstep(0.0, px * 1.5, crumb)) * crushed;
+        c = mix(c, vec3<f32>(0.95, 0.97, 1.0), cl * 0.6);
+    }
+    // each piece catches the light its own amount: a sheen running across it
+    let sheen = (rnd.y - 0.35) * 0.07 * cracked * (0.6 + 0.4 * sin(dot(p, rnd * 9.0)));
+    c += vec3<f32>(sheen * 0.95, sheen, sheen * 1.08);
+
+    // the cracks: light scattered bright in them, a dark rim either side, thicker near the hit
+    let w = px * (0.9 + 1.8 * exp(-r * 4.0));
+    let line = (1.0 - smoothstep(w * 0.35, w, d)) * fade_in;
+    let rim = (1.0 - smoothstep(w, w * 3.5, d)) * fade_in;
+    let glint = 0.55 + 0.45 * vnoise(vec2<f32>(r * 30.0, th * 4.0));
+    c *= 1.0 - rim * 0.35;
+    c = mix(c, vec3<f32>(0.88, 0.92, 0.97) * (0.75 + 0.6 * glint), line * 0.9);
+
+    // the hole where it went through: dark, ragged, a bright broken edge round it
+    let hole_r = 0.022 * (0.7 + 0.6 * vnoise(cs * 3.0 + 7.0));
+    let hole = 1.0 - smoothstep(hole_r - px, hole_r + px, r);
+    let hole_edge = (1.0 - smoothstep(0.0, px * 2.5, abs(r - hole_r))) * (1.0 - hole);
+    c = mix(c, c * 0.15, hole);
+    c = mix(c, vec3<f32>(1.0), hole_edge * 0.8);
+
+    // grime from the hit, a little darker round it
+    c *= 1.0 - 0.12 * exp(-r * 5.0);
+
+    // splinters flying off it, glinting, and the flash of it
+    if (since < 0.6) {
+        for (var k = 0; k < 28; k++) {
+            let kf = f32(k);
+            let ang = h1(kf * 3.3 + 40.0) * TAU;
+            let spd = 0.8 + h1(kf * 5.1 + 41.0) * 3.2;
+            let q = l.a.xy + vec2<f32>(cos(ang), sin(ang)) * spd * since - vec2<f32>(0.0, 2.5 * since * since);
+            let size = px * (1.5 + h1(kf * 7.7 + 42.0) * 3.0);
+            let s = 1.0 - smoothstep(size * 0.3, size, length(p - q));
+            c = mix(c, vec3<f32>(1.0), s * (1.0 - since / 0.6));
+        }
+    }
+    if (since < 0.3) {
+        let k = 1.0 - since / 0.3;
+        c = mix(c, vec3<f32>(1.0, 0.98, 0.95), k * k * (0.55 + 0.45 * exp(-r * 2.0)));
+    }
+    return vec4<f32>(c, 1.0);
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Uniforms {
@@ -960,6 +1249,22 @@ struct Targets {
     size: (u32, u32),
     color: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
+    /// the frame, drawn here first while the lens is cracked, and the lens pass's bind group
+    /// reading it
+    frame: wgpu::TextureView,
+    lens_group: wgpu::BindGroup,
+    /// a second, for two passes after (depth of field, then the lens), and the group reading it
+    frame2: wgpu::TextureView,
+    lens_group2: wgpu::BindGroup,
+}
+
+/// The cracked lens's pass: drawn over the whole picture, reading the frame.
+struct Lens {
+    pipeline: wgpu::RenderPipeline,
+    dof_pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    uniforms: wgpu::Buffer,
+    sampler: wgpu::Sampler,
 }
 
 /// The fight and the GPU state that draws it.
@@ -991,6 +1296,7 @@ pub struct Arena {
     capacity: usize,
     samples: u32,
     targets: Option<Targets>,
+    lens: Lens,
     backend: &'static str,
     dpr: f32,
     problem: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -1121,7 +1427,7 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gitFighter"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
     let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
     let part_attrs = wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
-    let pipeline_for = |blend: Option<wgpu::BlendState>, depth_write: bool, label: &str, format: wgpu::TextureFormat, samples: u32| {
+    let pipeline_for = |blend: Option<wgpu::BlendState>, depth_write: bool, label: &str, format: wgpu::TextureFormat, samples: u32, fs: &str| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&pipeline_layout),
@@ -1137,12 +1443,13 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState { format: depth_format, depth_write_enabled: depth_write, depth_compare: wgpu::CompareFunction::LessEqual, stencil: Default::default(), bias: Default::default() }),
             multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
+            // (the see-through and glowing things leave alpha alone: the solid things' distances)
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: if blend.is_some() { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL } })] }),
             multiview: None,
             cache: None,
         })
     };
-    let pipeline = |blend: Option<wgpu::BlendState>, depth_write: bool, label: &str| pipeline_for(blend, depth_write, label, format, samples);
+    let pipeline = |blend: Option<wgpu::BlendState>, depth_write: bool, label: &str| pipeline_for(blend, depth_write, label, format, samples, if blend.is_some() { "fs" } else { "fs_opaque" });
     let additive = wgpu::BlendState {
         color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
         alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
@@ -1178,7 +1485,7 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: Some(wgpu::DepthStencilState { format: depth_format, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::LessEqual, stencil: Default::default(), bias: Default::default() }),
         multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-        fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+        fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_opaque"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
         multiview: None,
         cache: None,
     });
@@ -1223,16 +1530,54 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
             depth,
             bind_group: group(&bake_uniforms, &blank, "world uniforms"),
             uniforms: bake_uniforms,
-            bake_pipeline: pipeline_for(None, true, "world bake", WORLD_FORMAT, 1),
+            bake_pipeline: pipeline_for(None, true, "world bake", WORLD_FORMAT, 1, "fs"),
             sky_pipeline,
             parts: instance_buffer(&device, 1024),
             capacity: 1024,
             key: 0,
         }
     });
+    let lens = {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lens"), source: wgpu::ShaderSource::Wgsl(LENS_SHADER.into()) });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lens"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("lens"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
+        let post = |label: &str, fs: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_lens"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            multiview: None,
+            cache: None,
+        });
+        let dof_pipeline = post("depth of field", "fs_dof");
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lens"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_lens"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_lens"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            multiview: None,
+            cache: None,
+        });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lens"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("lens"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        Lens { pipeline, dof_pipeline, layout, uniforms, sampler }
+    };
     let mut game = Game::new();
     game.scene.bake_world = world.is_some();
-    Ok(Arena { game, world, surface, device, queue, config, pipelines, skin_pipeline, bones, bones_group, skin_gpu: Default::default(), cloth_gpu: Default::default(), skin_instances, uniforms, bind_group, vertices, mesh_ranges, instances, capacity, samples, targets: None, backend, dpr: 1.0, problem })
+    Ok(Arena { game, world, surface, device, queue, config, pipelines, skin_pipeline, bones, bones_group, skin_gpu: Default::default(), cloth_gpu: Default::default(), skin_instances, uniforms, bind_group, vertices, mesh_ranges, instances, capacity, samples, targets: None, lens, backend, dpr: 1.0, problem })
 }
 
 #[wasm_bindgen]
@@ -1347,6 +1692,27 @@ impl Arena {
     pub fn seek(&mut self, i: u32) {
         self.game.seek(i as usize);
     }
+    /// To `s` seconds into move `i` (a best moment's picture).
+    pub fn seek_at(&mut self, i: u32, s: f64) {
+        self.game.seek_at(i as usize, s);
+    }
+    /// A best moment replaying, moves `from` to `to` (the lens cracks only by a throw in it, and
+    /// is whole once it's over); `to` below `from`: none.
+    pub fn set_replay(&mut self, from: u32, to: u32) {
+        self.game.replay = (to >= from).then_some((from as usize, to as usize));
+    }
+    /// To the end of the fight as it's come in (back from a best moment).
+    pub fn seek_end(&mut self) {
+        self.game.seek_end();
+    }
+    /// How fast the fight plays: 1, or slower for a best moment's slow motion.
+    pub fn set_speed(&mut self, speed: f64) {
+        self.game.speed = speed.clamp(0.1, 1.0);
+    }
+    /// The fight's best moments, to see again in slow motion, as JSON (see Game::highlights).
+    pub fn highlights(&self, n: u32) -> String {
+        self.game.highlights(n as usize)
+    }
     /// Sets `name`'s body on MakeHuman's sliders, in place of their own (made again at once if
     /// they're on show): age in years (25 to 90), then gender (0 female, 1 male), muscle, weight
     /// and height (0..1, 0.5 average), and the ethnic mix's shares (African, Asian, Caucasian).
@@ -1388,7 +1754,7 @@ impl Arena {
     /// push, 10 revert, 11 undo, 12 hotfix, 13 fumble), who moves, files
     /// overwritten, damage, blocked, K.O., perfect, the round, winner (-1 a draw), decided by (1 rounds, 2 health left, 0 points),
     /// commit index (-1 none), ts, over, waiting, then the state as shown: hp ×2, score ×2,
-    /// meter ×2, rounds ×2, round, commits ×2].
+    /// meter ×2, rounds ×2, round, commits ×2; … 66: a squash throw's landing (see below)].
     pub fn hud(&self) -> Vec<f64> {
         let h = self.game.hud();
         let b = |x: bool| if x { 1.0 } else { 0.0 };
@@ -1415,6 +1781,13 @@ impl Arena {
             o.extend([s.hp[k] as f64, s.held[k] as f64, s.peak[k] as f64, if s.out[k] { 1.0 } else { 0.0 }, s.rounds[k] as f64, s.commits[k] as f64, s.score[k] as f64]);
         }
         o.push(h.mv.map_or(1.0, |m| m.t as f64));
+        // (66: a squash throw that lands: 0 none, 1 into the wall, 2 into the floor, 3 at the camera)
+        o.push(match h.toss {
+            None => 0.0,
+            Some(Toss::Wall) => 1.0,
+            Some(Toss::Ground) => 2.0,
+            Some(Toss::Camera) => 3.0,
+        });
         o
     }
     /// Each fighter's numbers for the end card, in git's terms, as JSON: [{commits, overwrites, …}, {…}].
@@ -1507,7 +1880,7 @@ impl Arena {
             }
             _ => None,
         };
-        let u = Uniforms { vp: scene.vp, eye: [scene.eye[0], scene.eye[1], scene.eye[2], 1.0], env: scene.env, bake: [0.0, scene.world_gain, if sky.is_some() { 1.0 } else { 0.0 }, 0.0], ivp: invert(&scene.vp), cap };
+        let u = Uniforms { vp: scene.vp, eye: [scene.eye[0], scene.eye[1], scene.eye[2], 1.0], env: scene.env, bake: [0.0, scene.world_gain, if sky.is_some() { 1.0 } else { 0.0 }, if scene.lens[3] > 0.0 || scene.dof[1] > 0.0 { 1.0 } else { 0.0 }], ivp: invert(&scene.vp), cap };
         self.queue.write_buffer(&self.uniforms, 0, bytes_of(&[u]));
         if scene.parts.len() > self.capacity {
             self.capacity = scene.parts.len().next_power_of_two();
@@ -1578,7 +1951,34 @@ impl Arena {
                     .create_view(&wgpu::TextureViewDescriptor::default())
             };
             let color = (self.samples > 1).then(|| tex(self.config.format, "msaa"));
-            self.targets = Some(Targets { size, color, depth: tex(wgpu::TextureFormat::Depth24Plus, "depth") });
+            let frame_tex = |label: &str| {
+                self.device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: self.config.format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            };
+            let reading = |v: &wgpu::TextureView| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("post"),
+                    layout: &self.lens.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: self.lens.uniforms.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(v) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.lens.sampler) },
+                    ],
+                })
+            };
+            let (frame, frame2) = (frame_tex("frame"), frame_tex("frame, again"));
+            let (lens_group, lens_group2) = (reading(&frame), reading(&frame2));
+            self.targets = Some(Targets { size, color, depth: tex(wgpu::TextureFormat::Depth24Plus, "depth"), frame, lens_group, frame2, lens_group2 });
         }
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
@@ -1600,10 +2000,24 @@ impl Arena {
         // (the clear colour through the shader's tone curve, roughly)
         let clear = |c: f32| (c.max(0.0) as f64).powf(1.0 / 2.2) * 0.8;
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        // (the lens cracked: the frame drawn into a texture first, then seen through the glass)
+        // (and an instant replay's depth of field: first, if both)
+        let cracked = scene.lens[3] > 0.0;
+        let dof = scene.dof[1] > 0.0;
+        if cracked || dof {
+            let l = scene.lens;
+            let asp = size.0 as f32 / size.1.max(1) as f32;
+            // (the blur in pixels as the scene gives it for 1080 high, for the picture as it is)
+            let k = size.1 as f32 / 1080.0;
+            let d = scene.dof;
+            let u: [f32; 12] = [l[0], l[1], l[2], l[3], asp, 2.0 / size.1.max(1) as f32, scene.time, 0.0, d[0], d[1] * k, (d[2] * k).max(1.0), 0.0];
+            self.queue.write_buffer(&self.lens.uniforms, 0, bytes_of(&u));
+        }
+        let out = if cracked || dof { &targets.frame } else { &view };
         {
             let (view_, resolve) = match &targets.color {
-                Some(ms) => (ms, Some(&view)),
-                None => (&view, None),
+                Some(ms) => (ms, Some(out)),
+                None => (out, None),
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("arena"),
@@ -1664,6 +2078,24 @@ impl Arena {
                 }
             }
         }
+        let mut post = |pipeline: &wgpu::RenderPipeline, from: &wgpu::BindGroup, to: &wgpu::TextureView, label: &str| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: to, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, from, &[]);
+            pass.draw(0..3, 0..1);
+        };
+        if dof {
+            post(&self.lens.dof_pipeline, &targets.lens_group, if cracked { &targets.frame2 } else { &view }, "depth of field");
+        }
+        if cracked {
+            post(&self.lens.pipeline, if dof { &targets.lens_group2 } else { &targets.lens_group }, &view, "lens");
+        }
         self.queue.submit(Some(encoder.finish()));
         frame.present();
         Ok(())
@@ -1676,6 +2108,24 @@ impl Arena {
 #[wasm_bindgen]
 pub fn set_human_base(bytes: &[u8]) -> Result<(), JsValue> {
     gitjourney_core::fighter::set_human_base(bytes).map_err(|e| JsValue::from_str(&e))
+}
+
+/// The announcer saying `text`, as mono samples at `voice_rate()` (made here, the same everywhere).
+#[wasm_bindgen]
+pub fn speak(text: &str) -> Vec<f32> {
+    gitjourney_core::voice::speak(text)
+}
+
+/// A crowd cheering, `secs` long, the same for the same `seed`, at `voice_rate()`.
+#[wasm_bindgen]
+pub fn crowd(secs: f32, seed: u32) -> Vec<f32> {
+    gitjourney_core::voice::crowd(secs, seed)
+}
+
+/// The voice's and the crowd's samples a second.
+#[wasm_bindgen]
+pub fn voice_rate() -> f32 {
+    gitjourney_core::voice::RATE
 }
 
 #[wasm_bindgen]

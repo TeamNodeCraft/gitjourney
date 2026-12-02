@@ -1,0 +1,24 @@
+[package]
+name = "gitjourney-voice"
+version = "0.1.0"
+edition = "2021"
+description = "gitFighter's announcer: Kokoro-82M's network, written out in plain Rust (no ONNX runtime), reading its weights from the model's ONNX file; its vocoder on the GPU (WebGPU)"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gitjourney-core = { path = "../core" }
+wgpu = { version = "24", default-features = false, features = ["wgsl", "webgpu"] }
+
+# (in the browser: the page's handle on it)
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.100"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+
+# (natively, for the tests: Metal, and a way to wait)
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+wgpu = { version = "24", default-features = false, features = ["wgsl", "metal"] }
+pollster = "0.4"

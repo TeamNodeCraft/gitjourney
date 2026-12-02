@@ -13,7 +13,7 @@
 //! viz/ draws with wgpu. Nothing here knows about the web or the GPU.
 
 use std::collections::HashMap;
-use std::f32::consts::PI;
+use std::f32::consts::{FRAC_PI_2, PI};
 
 pub const HP: i32 = 100;
 const BLOCK_S: f64 = 3.0 * 86400.0;
@@ -1348,6 +1348,14 @@ pub struct Scene {
     pub time: f32,
     /// the damage number: clip x, y, its age (0..1; above 1 none) and the damage
     pub dmg: [f32; 4],
+    /// depth of field (the renderer blurs what's nearer or farther than this): how far away it's
+    /// sharp (m), how blurred (pixels of blur, at 1080 high, for something at an infinite
+    /// distance from it, as 1/distance goes), the most blur (pixels at 1080 high); 0: none
+    pub dof: [f32; 4],
+    /// the camera's lens, cracked by someone thrown into it (the renderer draws the picture through
+    /// it): where it was hit (x from -aspect to aspect, y -1 at the bottom to 1 at the top), seconds
+    /// since, and the crack's own pattern (0..1; 0: not cracked)
+    pub lens: [f32; 4],
     buckets: [[Vec<Part>; MESHES]; 3],
     /// the human fighters' skinned bodies (made for their looks), the bones that deform them
     /// (BONE_SLOTS a fighter), and their draws: (whose body, its placing, colour and glow; p.w is
@@ -1387,6 +1395,12 @@ impl Scene {
     }
     fn lit(&mut self, mesh: usize, m: M4, c: V3, glow: f32, spec: f32) {
         self.put(OPAQUE, mesh, m, [c[0], c[1], c[2], 1.0], [glow, LIT, spec, 0.0]);
+    }
+    /// a soft disc facing the camera, blended (dust, smoke)
+    fn puff(&mut self, p: V3, size: f32, c: V3, alpha: f32) {
+        let (r, u) = (self.right, self.up);
+        let m = [r[0] * size, r[1] * size, r[2] * size, 0., u[0] * size, u[1] * size, u[2] * size, 0., 0., 0., size, 0., p[0], p[1], p[2], 1.];
+        self.put(BLEND, QUAD, m, [c[0], c[1], c[2], alpha], [0., DISC, 0., 0.]);
     }
     /// a soft glowing disc facing the camera
     fn glow(&mut self, p: V3, size: f32, c: V3, alpha: f32) {
@@ -1619,6 +1633,26 @@ fn body_blow(m: &Move, tech: Technique) -> bool {
         _ => false,
     };
     fist && hash(m.commit.wrapping_mul(0x9E37_79B9).wrapping_add(m.n) ^ 0xB0D1) < 0.4
+}
+
+/// Where a squash throw (a wall throw that lands) sends the one thrown: into the back wall, up
+/// over the thrower's head and slammed into the floor, or at the camera, cracking its lens for the
+/// rest of the round. The same each time the fight is played.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Toss {
+    Wall,
+    Ground,
+    Camera,
+}
+fn toss_of(m: &Move) -> Toss {
+    let r = hash(m.commit.wrapping_mul(0x85EB_CA6B) ^ m.n.wrapping_mul(0x27D4_EB2F) ^ 0x7055);
+    if r < 0.4 {
+        Toss::Wall
+    } else if r < 0.72 {
+        Toss::Ground
+    } else {
+        Toss::Camera
+    }
 }
 
 /// The back wall (or wrestling ring ropes) z-coordinate in each room for wall-slam throws.
@@ -3822,6 +3856,11 @@ pub struct Game {
     cur: usize,
     clock: f64,
     pub playing: bool,
+    /// a best moment replaying (its first and last moves): the camera's lens cracks only by a
+    /// throw in it, and is whole again once it's over
+    pub replay: Option<(usize, usize)>,
+    /// an instant replay's camera: which shot (move and kind), where it is and looks
+    rcam: Option<(u32, V3, V3)>,
     pub speed: f64,
     time: f64,
     yaw: f32,
@@ -3885,11 +3924,13 @@ pub struct Hud<'a> {
     pub over: bool,
     /// the playhead is at the end of what has come in, and more is coming
     pub waiting: bool,
+    /// the move is a squash throw that lands, and where it sends them
+    pub toss: Option<Toss>,
 }
 
 impl Game {
     pub fn new() -> Game {
-        Game { hist: History::default(), body_shapes: HashMap::new(), look_names: Default::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0), (0.0, ROPES[0][0], 0.0), (0.0, ROPES[1][0], 0.0)], last_z: [0.0, 0.0, ROPES[0][1], ROPES[1][1]], head: [(0.0, 0.0); MAX_FIGHTERS], face: [[0.0; 3]; MAX_FIGHTERS], cine: [0.0; 4], user_at: f64::NEG_INFINITY, last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: [LOOKS[0], LOOKS[1], LOOKS[0], LOOKS[1]], bodies: Vec::new(), cloth: Default::default(), battles: Vec::new(), battles_at: usize::MAX, lanes: [0, 1], anchor: START_ANCHORS, anchor_at: usize::MAX, scene: Scene::default() }
+        Game { hist: History::default(), body_shapes: HashMap::new(), look_names: Default::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, replay: None, rcam: None, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0), (0.0, ROPES[0][0], 0.0), (0.0, ROPES[1][0], 0.0)], last_z: [0.0, 0.0, ROPES[0][1], ROPES[1][1]], head: [(0.0, 0.0); MAX_FIGHTERS], face: [[0.0; 3]; MAX_FIGHTERS], cine: [0.0; 4], user_at: f64::NEG_INFINITY, last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: [LOOKS[0], LOOKS[1], LOOKS[0], LOOKS[1]], bodies: Vec::new(), cloth: Default::default(), battles: Vec::new(), battles_at: usize::MAX, lanes: [0, 1], anchor: START_ANCHORS, anchor_at: usize::MAX, scene: Scene::default() }
     }
 
     pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
@@ -4069,6 +4110,22 @@ impl Game {
         }
     }
 
+    /// To `s` seconds into move `i`.
+    pub fn seek_at(&mut self, i: usize, s: f64) {
+        self.seek(i);
+        if let Some(f) = &self.fight {
+            self.clock = s.clamp(0.0, f.moves[self.cur].dur());
+        }
+    }
+
+    /// To the end of the fight as it's come in: the last move, played out.
+    pub fn seek_end(&mut self) {
+        if let Some(f) = &self.fight {
+            self.cur = f.moves.len().saturating_sub(1);
+            self.clock = f.moves.get(self.cur).map_or(0.0, |m| m.dur());
+        }
+    }
+
     /// Play again from the start when the fight is over and shown to its end.
     pub fn at_final_end(&self) -> bool {
         self.fight.as_ref().is_some_and(|f| f.over && self.cur + 1 == f.moves.len() && self.clock >= f.moves[self.cur].dur())
@@ -4105,7 +4162,7 @@ impl Game {
 
     pub fn hud(&self) -> Hud<'_> {
         let Some(f) = &self.fight else {
-            return Hud { mv: None, index: 0, count: 0, s: 0.0, st: State::default(), over: false, waiting: false };
+            return Hud { mv: None, index: 0, count: 0, s: 0.0, st: State::default(), over: false, waiting: false, toss: None };
         };
         let m = &f.moves[self.cur];
         let prev = if self.cur > 0 { f.moves[self.cur - 1].st } else { State::default() };
@@ -4114,7 +4171,181 @@ impl Game {
             None => true,
         };
         let at_end = self.cur + 1 == f.moves.len() && self.clock >= m.dur();
-        Hud { mv: Some(m), index: self.cur, count: f.moves.len(), s: self.clock, st: if landed { m.st } else { prev }, over: f.over, waiting: at_end && !f.over }
+        Hud { mv: Some(m), index: self.cur, count: f.moves.len(), s: self.clock, st: if landed { m.st } else { prev }, over: f.over, waiting: at_end && !f.over, toss: self.toss(m) }
+    }
+
+    /// Where move `m` throws the one it's at, if it's a squash throw that lands.
+    fn toss(&self, m: &Move) -> Option<Toss> {
+        let landed = m.kind.impact().is_some() && !m.block && m.evade == 0;
+        (landed && pick_technique(self.looks[m.w.min(MAX_FIGHTERS - 1)].style, m) == Technique::WallThrow).then(|| toss_of(m))
+    }
+
+    /// How much there is to see in move `m` (blows landing, big techniques, throws, specials, a
+    /// K.O.), and what to call the best of it.
+    fn spectacle(&self, m: &Move) -> (f32, Option<(&'static str, f32)>) {
+        let mut tag: Option<(&'static str, f32)> = None;
+        let mut add = |w: f32, name: &'static str| {
+            if tag.is_none_or(|(_, b)| w > b) {
+                tag = Some((name, w));
+            }
+            w
+        };
+        let mut v = match m.kind {
+            Kind::Round | Kind::Final => return (0.0, None),
+            Kind::Charge => 0.2,
+            Kind::Fumble => add(0.4, "a fumble"),
+            Kind::Undo | Kind::Hotfix => add(0.5, "a heal"),
+            _ => 0.0,
+        };
+        if m.kind.attack() {
+            v += if m.block { 0.5 } else if m.evade > 0 { add(0.9, "a dodge") } else { 1.2 + m.dmg.max(0) as f32 / 12.0 };
+            let k = if m.block { 0.5 } else { 1.0 };
+            v += k * match m.kind {
+                Kind::Special => add(1.0, "a special"),
+                Kind::Super => add(2.0, "a super"),
+                Kind::ForcePush => add(2.5, "a force push"),
+                Kind::Revert => add(1.2, "a revert"),
+                Kind::Rebase => add(1.0, "a rebase dash"),
+                _ => 0.0,
+            };
+            v += k * match self.toss(m) {
+                Some(Toss::Camera) => add(3.2, "thrown into the camera"),
+                Some(Toss::Ground) => add(2.2, "a floor slam"),
+                Some(Toss::Wall) => add(2.0, "a wall slam"),
+                None => match pick_technique(self.looks[m.w.min(MAX_FIGHTERS - 1)].style, m) {
+                    Technique::HelicopterKick => add(1.8, "a helicopter kick"),
+                    Technique::AirSpinKick => add(1.5, "a spinning kick"),
+                    Technique::FlyingKnee => add(1.4, "a flying knee"),
+                    Technique::UppercutLaunch => add(1.4, "an uppercut"),
+                    Technique::SpinElbow => add(1.2, "a spinning elbow"),
+                    Technique::BoxerFlurry => add(1.2, "a flurry"),
+                    Technique::Trip => add(1.0, "a leg trip"),
+                    Technique::HaymakerSmash => add(0.9, "a haymaker"),
+                    _ => 0.0,
+                },
+            };
+            v += 0.4 * m.combo.saturating_sub(1) as f32;
+        }
+        if m.ko {
+            v += add(4.0, "a K.O.");
+        }
+        (v, tag)
+    }
+
+    /// The fight's best moments, to see again in slow motion: up to `n` runs of moves in a round,
+    /// 3 to 7 long, with the most in them (blows, big techniques, throws, specials, K.O.s), none
+    /// overlapping, in the fight's order, as JSON: [{from, to, round, at (seconds into the fight),
+    /// dur (seconds), moves, tags: what's in it, the biggest first}].
+    pub fn highlights(&self, n: usize) -> String {
+        let Some(f) = self.fight.as_ref() else { return "[]".into() };
+        let moves = &f.moves;
+        let scored: Vec<(f32, Option<(&'static str, f32)>)> = moves.iter().map(|m| self.spectacle(m)).collect();
+        let mut windows: Vec<(f32, usize, usize)> = Vec::new();
+        for i in 0..moves.len() {
+            let mut sum = 0.0;
+            for j in i..(i + 7).min(moves.len()) {
+                if matches!(moves[j].kind, Kind::Round | Kind::Final) {
+                    break;
+                }
+                sum += scored[j].0;
+                let len = j - i + 1;
+                // (a run's worth: what's in it, less a little for each move, so idle ones cost)
+                if len >= 3 && scored[i].0 > 0.3 && scored[j].0 > 0.3 {
+                    windows.push((sum - 0.6 * len as f32, i, j));
+                }
+            }
+        }
+        // (what a run is about: its tags, the biggest first)
+        let tags_of = |i: usize, j: usize| -> Vec<&'static str> {
+            let mut t: Vec<(&'static str, f32)> = scored[i..=j].iter().filter_map(|s| s.1).collect();
+            t.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut names: Vec<&'static str> = Vec::new();
+            for (x, _) in t {
+                if !names.contains(&x) {
+                    names.push(x);
+                }
+            }
+            names
+        };
+        // (the best first, then each next the best of the rest that's not more of the same: not
+        // overlapping or next to one picked, and marked down for the same biggest moment, for each
+        // thing in it already shown, and for the same round)
+        let mut picks: Vec<(usize, usize)> = Vec::new();
+        let mut shown: Vec<Vec<&'static str>> = Vec::new();
+        while picks.len() < n {
+            let mut top: Option<(f32, usize, usize)> = None;
+            for &(score, i, j) in &windows {
+                if !picks.iter().all(|&(a, b)| j + 2 < a || i > b + 2) {
+                    continue;
+                }
+                let tags = tags_of(i, j);
+                let mut v = score;
+                for (k, had) in shown.iter().enumerate() {
+                    if tags.first().is_some() && tags.first() == had.first() {
+                        v -= 3.0;
+                    }
+                    v -= 0.8 * tags.iter().skip(1).filter(|t| had.contains(t)).count() as f32;
+                    if moves[i].round == moves[picks[k].0].round {
+                        v -= 1.0;
+                    }
+                }
+                if top.is_none_or(|t| v > t.0) {
+                    top = Some((v, i, j));
+                }
+            }
+            match top {
+                Some((v, i, j)) if v > 0.5 || picks.is_empty() && v > 0.0 => {
+                    picks.push((i, j));
+                    shown.push(tags_of(i, j));
+                }
+                _ => break,
+            }
+        }
+        picks.sort();
+        let start_of = |i: usize| moves[..i].iter().map(|m| m.dur()).sum::<f64>();
+        let rows: Vec<String> = picks
+            .iter()
+            .map(|&(i, j)| {
+                let mut names = tags_of(i, j);
+                names.truncate(3);
+                let tags = names.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(",");
+                let dur: f64 = moves[i..=j].iter().map(|m| m.dur()).sum();
+                // (its best instant, for a picture of it: just after the biggest blow lands; one
+                // into the camera a moment later, the lens cracked)
+                let peak = (i..=j).max_by(|&a, &b| scored[a].0.total_cmp(&scored[b].0)).unwrap_or(i);
+                let pm = &moves[peak];
+                let late = if self.toss(pm) == Some(Toss::Camera) { 0.45 } else if self.toss(pm).is_some() { 0.25 } else { 0.12 };
+                let peak_s = (pm.kind.impact().unwrap_or(0.5) * pm.kind.dur() + late).min(pm.dur());
+                format!(r#"{{"from":{i},"to":{j},"round":{},"at":{:.2},"dur":{dur:.2},"moves":{},"peak":{peak},"peak_s":{peak_s:.2},"tags":[{tags}]}}"#, moves[i].round, start_of(i), j - i + 1)
+            })
+            .collect();
+        format!("[{}]", rows.join(","))
+    }
+
+    /// The camera's lens, cracked by someone thrown into it this round: how long since (seconds;
+    /// long ago if by an earlier move), and the crack's own seed. Gone when the next round starts.
+    fn lens_crack(&self) -> Option<(f32, u32)> {
+        let f = self.fight.as_ref()?;
+        let first = match self.replay {
+            Some((a, b)) if self.cur >= a && self.cur <= b => a,
+            Some(_) => return None,
+            None => 0,
+        };
+        for j in (first..=self.cur.min(f.moves.len().checked_sub(1)?)).rev() {
+            let m = &f.moves[j];
+            if matches!(m.kind, Kind::Round | Kind::Final) {
+                return None;
+            }
+            if self.toss(m) != Some(Toss::Camera) {
+                continue;
+            }
+            let imp = m.kind.impact().unwrap_or(0.5) * m.kind.dur();
+            let since = if j == self.cur { (self.clock - imp) as f32 } else { 1.0e3 };
+            if since >= 0.0 {
+                return Some((since, m.commit.wrapping_mul(0x9E37_79B9) ^ m.n));
+            }
+        }
+        None
     }
 
     /// Builds this frame's scene for a view of aspect `asp` (width / height).
@@ -4171,6 +4402,13 @@ impl Game {
         let mut sparks: Option<(f32, f32, f32, bool, f32)> = None;
         // (wall-slam impact FX: x, y, z, age, attacker; and spinning aerial kick arc trail: x, y, z, progress, attacker)
         let mut wall_hit: Option<(f32, f32, f32, f32, usize)> = None;
+        // (a squash throw slammed into the floor: x, z, age, attacker; one into the camera: how long
+        // since; and, while someone flies at the camera, where the two stood, for it to follow
+        // them, not the one coming at it)
+        let mut floor_hit: Option<(f32, f32, f32, usize)> = None;
+        let mut lens_hit: Option<f32> = None;
+        let mut cam_x: Option<[f32; 2]> = None;
+        let lens_crack = self.lens_crack();
         let mut spin_arc: Option<(f32, f32, f32, f32, usize)> = None;
         let mut dmg = [0.0, 0.0, 2.0, 0.0];
         let mut cheer = 0f32;
@@ -4275,6 +4513,11 @@ impl Game {
                         let heave_k = bump(t, imp * 0.56, imp * 0.82, 0.96);
                         let p = mix(sw, &pose_of("grab"), grab_k);
                         pose[w] = mix(&p, &pose_of("throw"), heave_k);
+                        if !m.block && m.evade == 0 && toss_of(m) == Toss::Ground {
+                            // (driving them down into the floor: bent over it, knees giving)
+                            pose[w][LEAN] += 0.55 * heave_k;
+                            pose[w][CROUCH] += 0.3 * heave_k;
+                        }
                         palm[w] = (grab_k + heave_k).clamp(0.0, 1.0);
                         // Turn shoulders slightly toward the back wall as they hurl the opponent
                         spin_yaw[w] = face * 0.65 * heave_k;
@@ -4406,31 +4649,131 @@ impl Game {
                         proj_kind = k;
                     }
                 }
-                // Wall Throw pre-impact flight: victim is grabbed, lifted, and hurled straight into the back wall!
-                if tech == Technique::WallThrow && !m.block && m.evade == 0 {
+                let toss = (tech == Technique::WallThrow && !m.block && m.evade == 0).then(|| toss_of(m));
+                // (thrown at the camera: to just in front of its lens, where it was last frame, a
+                // little in from it toward the fight)
+                let lens = {
+                    let e = self.scene.eye;
+                    let to = sub([x0[0] * 0.5 + x0[1] * 0.5, 1.15, 0.0], e);
+                    let l = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt().max(1e-3);
+                    let k = (1.35 / l).min(0.6);
+                    [e[0] + to[0] * k, e[1] + to[1] * k, e[2] + to[2] * k]
+                };
+                if toss == Some(Toss::Camera) {
+                    cam_x = Some(x);
+                }
+                // Wall Throw pre-impact flight: victim is grabbed, lifted, and hurled into the back
+                // wall, slammed down into the floor, or thrown at the camera
+                if let Some(toss) = toss {
                     let wall_z = room_wall_z(self.room);
                     let launch_at = imp * 0.58;
                     if t >= imp * 0.28 && t < launch_at {
                         let g = ease((t - imp * 0.28) / (launch_at - imp * 0.28));
                         pose[o] = mix(so, &pose_of("juggled"), g * 0.55);
-                        pose[o][Y] += 0.35 * g;
-                        x[o] += -face * 0.22 * g;
+                        if toss == Toss::Ground {
+                            // (hoisted up over the thrower's head)
+                            pose[o][Y] += 1.05 * g;
+                            x[o] += -face * 0.5 * g;
+                            pose[o][FALL] = -0.9 * g;
+                        } else {
+                            pose[o][Y] += 0.35 * g;
+                            x[o] += -face * 0.22 * g;
+                        }
                         free[o] = 0.0;
                     } else if t >= launch_at && t < imp {
-                        let fly = ease((t - launch_at) / (imp - launch_at));
-                        z[o] = wall_z * fly;
-                        x[o] += face * 0.95 * fly;
-                        pose[o] = mix(&pose_of("juggled"), &pose_of("wall_splat"), fly);
-                        pose[o][Y] = 0.35 + (fly * PI).sin() * 0.72 + fly * 0.35;
-                        pose[o][FALL] = -0.55 * fly;
-                        spin_yaw[o] = -face * 0.45 * fly;
+                        let lin = (t - launch_at) / (imp - launch_at);
+                        let fly = ease(lin);
+                        match toss {
+                            Toss::Wall => {
+                                z[o] = wall_z * fly;
+                                x[o] += face * 0.95 * fly;
+                                pose[o] = mix(&pose_of("juggled"), &pose_of("wall_splat"), fly);
+                                pose[o][Y] = 0.35 + (fly * PI).sin() * 0.72 + fly * 0.35;
+                                pose[o][FALL] = -0.55 * fly;
+                                spin_yaw[o] = -face * 0.45 * fly;
+                            }
+                            Toss::Ground => {
+                                // (over the top and down, faster as it comes: flat on their back)
+                                let down = lin * lin;
+                                x[o] += face * (-0.5 + 1.35 * fly);
+                                pose[o] = mix(&pose_of("juggled"), &pose_of("ko"), fly);
+                                pose[o][Y] = 1.05 * (1.0 - down) + (lin * PI).sin() * 0.3;
+                                pose[o][FALL] = -0.9 - 0.6 * fly;
+                            }
+                            Toss::Camera => {
+                                // (hurled at us, turning to face us, arms flung wide)
+                                let (sx, sz) = (x[o] - face * 0.22, z[o]);
+                                x[o] = sx + (lens[0] - sx) * fly;
+                                z[o] = sz + (lens[2] - sz) * fly;
+                                pose[o] = mix(&pose_of("juggled"), &pose_of("wall_splat"), fly);
+                                pose[o][Y] = 0.35 + (lens[1] - 1.25 - 0.35) * fly + (fly * PI).sin() * 0.5;
+                                pose[o][FALL] = 0.15 * fly;
+                                spin_yaw[o] = face * FRAC_PI_2 * fly;
+                            }
+                        }
                         free[o] = 0.0;
                     }
                 }
                 if t >= imp {
                     let after = (t - imp) / (1.0 - imp);
                     let sa = after * d;
-                    if tech == Technique::WallThrow && !m.block && m.evade == 0 {
+                    if toss == Some(Toss::Ground) {
+                        // Slammed flat into the floor: a bounce, a moment out on it, then up again
+                        // (or not, a K.O.)
+                        let lx = x[o] + face * 0.85;
+                        x[o] = lx;
+                        let bounce = (1.0 - sa / 0.35).max(0.0) * (sa / 0.35 * PI).sin().max(0.0) * 0.22;
+                        if m.ko {
+                            let since = self.clock as f32 - imp * d;
+                            let (p, slide) = knockdown(since.max(0.0), (m.dmg as f32 / 35.0).clamp(0.3, 1.0), &pose_of("ko"));
+                            pose[o] = p;
+                            pose[o][Y] += bounce;
+                            x[o] += face * slide * 0.3;
+                        } else {
+                            let up = ease(((after - 0.45) / 0.5).clamp(0.0, 1.0));
+                            pose[o] = mix(&pose_of("ko"), so, up);
+                            pose[o][FALL] = -1.5 * (1.0 - up);
+                            pose[o][Y] = bounce * (1.0 - up);
+                            x[o] = lx + (x0[o] - lx) * up * 0.6;
+                        }
+                        if sa < 0.7 {
+                            floor_hit = Some((lx, z[o], sa / 0.7, w));
+                        }
+                        shake = (1.0 - after * 3.0).max(0.0) * 0.26;
+                        light = (1.0 - after * 5.0).max(0.0) * 0.9;
+                        punch = (1.0 - after * 2.5).max(0.0) * 0.35;
+                        flash[o] = (1.0 - after * 4.0).max(0.0) * 1.5;
+                        cheer = (1.0 - after).max(0.0);
+                    } else if toss == Some(Toss::Camera) {
+                        // Smack into the lens: splayed on it a moment, sliding down it to the floor,
+                        // then back to the fight (or left lying there, a K.O.)
+                        let since = (self.clock as f32 - imp * d).max(0.0);
+                        let (lx, lz, ly) = (lens[0], lens[2], lens[1] - 1.25);
+                        let stuck = 0.3;
+                        let slide = ease(((since - stuck) / 0.45).clamp(0.0, 1.0));
+                        x[o] = lx;
+                        z[o] = lz;
+                        pose[o] = mix(&pose_of("wall_splat"), &pose_of("ko"), slide);
+                        pose[o][Y] = ly * (1.0 - slide) + (since * 40.0).sin() * 0.012 * (1.0 - since / stuck).max(0.0);
+                        pose[o][FALL] = 0.15 * (1.0 - slide) - 1.3 * slide;
+                        spin_yaw[o] = face * FRAC_PI_2 * (1.0 - slide * 0.6);
+                        if !m.ko {
+                            // (and back, as the move ends)
+                            let back = ease(((after - 0.6) / 0.4).clamp(0.0, 1.0));
+                            x[o] = lx + (x0[o] - lx) * back;
+                            z[o] = lz + (z0[o] - lz) * back;
+                            pose[o] = mix(&pose[o], so, back);
+                            spin_yaw[o] *= 1.0 - back;
+                            if let Some(c) = &mut cam_x {
+                                c[o] += (x[o] - c[o]) * back;
+                            }
+                        }
+                        lens_hit = Some(since);
+                        shake = (1.0 - since * 2.2).max(0.0) * 0.35;
+                        light = (1.0 - since * 6.0).max(0.0) * 1.4;
+                        flash[o] = (1.0 - since * 4.0).max(0.0) * 1.2;
+                        cheer = (1.0 - after).max(0.0);
+                    } else if tech == Technique::WallThrow && !m.block && m.evade == 0 {
                         // Victim slams into the back wall, splats, peels down to the floor, and recovers (or KOs)!
                         let wall_z = room_wall_z(self.room);
                         let splat_end = 0.28;
@@ -4895,9 +5238,10 @@ impl Game {
             }
         }
 
-        // the camera: low, following the fighters, shaking on hits
-        let mid = (x[0] + x[1]) / 2.0;
-        let span = (x[1] - x[0]).abs();
+        // the camera: low, following the fighters, shaking on hits (not after one thrown at it)
+        let xc = cam_x.unwrap_or(x);
+        let mid = (xc[0] + xc[1]) / 2.0;
+        let span = (xc[1] - xc[0]).abs();
         let mut want = (4.6 + span * 1.05).max(if arena { 8.4 } else { 5.8 }) - punch * 1.6;
         if let Some((_, k)) = focus {
             // (in closer; in the ring, not so close the ropes cross the picture)
@@ -4964,11 +5308,75 @@ impl Game {
         }
         let d = (self.dist - near).max(2.6);
         let eye = [at_[0] + yaw.sin() * d, at_[1] + lift, at_[2] + yaw.cos() * d];
-        let (view, right, up) = look_at(eye, at_);
         let fov = if asp < 1.0 { 0.9 } else { 0.62 };
+        // an instant replay, slowed: the camera cinematic, on the fighters' faces. Before a blow
+        // lands, close on the face of the one throwing it as they let it go; as it lands, cut to the face taking it, pushing
+        // in; a throw, following the face of the one thrown (thrown at the camera, the camera holds
+        // still and they come at it); between blows, a slow low orbit at their faces' height.
+        // Everything nearer or farther than the face it's on is blurred.
+        let mut dof = [0.0f32; 4];
+        let (eye, at_, fov) = match (&mv, self.replay) {
+            (Some(m), Some(_)) if self.speed < 0.99 && !arena => {
+                let (w, o) = (m.w.min(1), 1 - m.w.min(1));
+                let face = if w == 0 { 1.0 } else { -1.0 };
+                let head_of = |k: usize| {
+                    let kk = lanes[k];
+                    let h = if self.looks[kk].elite { 1.05 } else { self.looks[kk].height };
+                    world(&world_bones(&spots[kk], &rpose[kk], time + kk as f32 * 1.7, h)[B_HEAD], [0.0, 0.07, 0.0])
+                };
+                let (hw, ho) = (head_of(w), head_of(o));
+                let side = if hash(m.commit ^ 0x51DE) < 0.5 { 1.0 } else { -1.0 };
+                let mix3 = |a: V3, b: V3, k: f32| -> V3 { [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k] };
+                let toss = self.toss(m);
+                let imp_s = m.kind.impact().map(|imp| (imp * m.kind.dur()) as f32);
+                // (shots: 0 orbit, 2 the thrower's face, 3 the face hit, 4 following
+                // the one thrown, 5 held, the one thrown coming at it)
+                let (shot, e2, a2, f2) = match (imp_s, toss) {
+                    (Some(_), Some(Toss::Camera)) => {
+                        // (where it stands: in front of them, a little up, looking back at the face)
+                        (5u32, [ho[0] - face * 0.8, ho[1] + 0.3, ho[2] + 3.6], ho, 0.6)
+                    }
+                    (Some(ti), Some(_)) if s > ti * 0.3 => {
+                        // (beside them as they go, a little behind, on their face)
+                        (4u32, [ho[0] - face * 0.7, ho[1] + 0.35, ho[2] + side * 2.8], ho, 0.55)
+                    }
+                    (Some(ti), _) if s < ti - 0.05 => (2u32, [hw[0] + face * 1.5, hw[1] + 0.08, hw[2] + side * 1.4], hw, 0.5),
+                    (Some(ti), _) => {
+                        let since = s - ti;
+                        let back = 2.3 - (since * 0.5).min(0.35);
+                        (3u32, [ho[0] - face * back * 0.75, ho[1] + 0.05, ho[2] + side * back * 0.66], ho, 0.5)
+                    }
+                    (None, _) => {
+                        let c = mix3(hw, ho, 0.5);
+                        let a = time * 0.35 + side;
+                        (0u32, [c[0] + a.sin() * 3.4, c[1] - 0.25, c[2] + a.cos() * 3.4], c, 0.55)
+                    }
+                };
+                // (each shot follows smoothly, a held one only turning; a new shot is a cut)
+                let key = (self.cur as u32) * 8 + shot;
+                let (e3, a3) = match self.rcam {
+                    Some((k, pe, pa)) if k == key => {
+                        let f = 1.0 - (-dt * 8.0).exp();
+                        (if shot == 5 { pe } else { mix3(pe, e2, f) }, mix3(pa, a2, f))
+                    }
+                    _ => (e2, a2),
+                };
+                self.rcam = Some((key, e3, a3));
+                let a4 = [a3[0] + (time * 90.0).sin() * shake * 0.5, a3[1] + (time * 77.0).cos() * shake * 0.5, a3[2]];
+                let focus = ((a3[0] - e3[0]).powi(2) + (a3[1] - e3[1]).powi(2) + (a3[2] - e3[2]).powi(2)).sqrt();
+                dof = [focus, if shot == 0 { 9.0 } else { 14.0 }, 14.0, 0.0];
+                (e3, a4, if asp < 1.0 { f2 * 1.45 } else { f2 })
+            }
+            _ => {
+                self.rcam = None;
+                (eye, at_, fov)
+            }
+        };
+        let (view, right, up) = look_at(eye, at_);
         let sc_ = &mut self.scene;
         sc_.vp = mul(&persp(fov, asp, 0.1, 200.0), &view);
         sc_.eye = eye;
+        sc_.dof = dof;
         // (the winner turns to the camera as it comes round to them: celebrating to us, the crowd,
         // not to the one they beat)
         if let Some((wi, k)) = focus {
@@ -5294,6 +5702,32 @@ impl Game {
                 sc_.lit(CUBE, sc(&m, sz, sz * 0.8, sz), [0.35, 0.34, 0.36], 0.0, 0.3);
             }
         }
+        if let Some((fx, fz, a, w)) = floor_hit {
+            // Slammed into the floor: a flash and a shockwave ring flat on it, dust and chips flying
+            let c = LOOKS[w].accent;
+            let fade = (1.0 - a).max(0.0);
+            sc_.glow([fx, 0.25, fz], 0.8 + a * 2.0, [1.0, 0.95, 0.85], fade * 0.8);
+            sc_.glow([fx, 0.2, fz], 0.5 + a * 2.6, c, fade * 0.4);
+            let r = 0.3 + a * 2.2;
+            for i in 0..20 {
+                let ang = i as f32 / 20.0 * std::f32::consts::TAU;
+                sc_.glow([fx + ang.cos() * r, 0.06, fz + ang.sin() * r * 0.8], 0.15 * fade + 0.04, [1.0, 0.85, 0.55], fade * 0.8);
+            }
+            for i in 0..10u32 {
+                let ang = hash(i + 900) * std::f32::consts::TAU;
+                let spd = 0.8 + hash(i + 901) * 1.8;
+                let up = 2.0 + hash(i + 902) * 2.2;
+                let py = (up * a - 4.9 * a * a).max(0.03);
+                let m = rz(&rx(&at(fx + ang.cos() * spd * a, py, fz + ang.sin() * spd * a), a * 9.0), a * 5.0);
+                let sz = 0.03 + hash(i + 903) * 0.05;
+                sc_.lit(CUBE, sc(&m, sz, sz * 0.7, sz), [0.4, 0.37, 0.33], 0.0, 0.2);
+            }
+            for i in 0..6u32 {
+                let ang = hash(i + 950) * std::f32::consts::TAU;
+                let rr = 0.3 + a * (0.8 + hash(i + 951) * 0.8);
+                sc_.puff([fx + ang.cos() * rr, 0.15 + a * 0.5, fz + ang.sin() * rr * 0.6], 0.5 + a, [0.55, 0.5, 0.45], fade * 0.35);
+            }
+        }
         if let Some((sx, sy, sz, p, w)) = spin_arc {
             // Aerial spin-kick / helicopter-kick motion ribbon arcing around the spinning foot!
             let c = LOOKS[w].accent;
@@ -5336,6 +5770,14 @@ impl Game {
             dmg[1] = cy / cw;
         }
         sc_.dmg = dmg;
+        // (someone thrown into the camera: its lens cracked till the round's over)
+        sc_.lens = match lens_crack {
+            Some((since, seed)) => {
+                let r = |k: u32| hash(seed ^ k.wrapping_mul(0x632B_E5AB));
+                [(r(1) - 0.5) * asp.min(2.0) * 0.8, (r(2) - 0.5) * 0.7, since.min(lens_hit.unwrap_or(since)), 0.05 + 0.95 * r(3)]
+            }
+            None => [0.0; 4],
+        };
         sc_.finish();
     }
 }
@@ -7914,6 +8356,125 @@ mod tests {
                 g.build(16.0 / 9.0);
                 assert!(g.scene.parts.iter().all(|p| p.m.iter().all(|v| v.is_finite())));
             }
+        }
+    }
+
+    #[test]
+    fn squash_throws_hit_the_wall_the_floor_or_the_camera() {
+        let mut g = Game::new();
+        let files: Vec<String> = (0..40).map(|i| format!("f{i}.rs")).collect();
+        let all: Vec<(&str, u8)> = files.iter().map(|f| (f.as_str(), 0)).collect();
+        g.add_commit_full(0.0, "alice", "init", false, &all);
+        g.add_commit_full(1e5, "bob", "init", false, &files.iter().skip(20).map(|f| (f.as_str(), 0)).collect::<Vec<_>>());
+        for k in 0..160 {
+            let who = if k % 2 == 0 { "bob" } else { "alice" };
+            let n = 2 + (k * 7) % 5;
+            let touched: Vec<(&str, u8)> = (0..n).map(|j| (files[(k * 3 + j) % 40].as_str(), 1)).collect();
+            g.add_commit_full(2e5 + k as f64 * 3e4, who, "change", false, &touched);
+        }
+        assert!(g.start("alice", "bob"));
+        g.set_done(true);
+        g.looks[0].style = FightStyle::Brawler;
+        g.looks[1].style = FightStyle::Brawler;
+        let moves = g.fight.as_ref().unwrap().moves.clone();
+        let tosses: Vec<(usize, Toss)> = moves.iter().enumerate().filter_map(|(i, m)| g.toss(m).map(|t| (i, t))).collect();
+        for want in [Toss::Wall, Toss::Ground, Toss::Camera] {
+            assert!(tosses.iter().any(|&(_, t)| t == want), "no {want:?} throw in {} throws", tosses.len());
+        }
+        // (each builds cleanly, all the way through)
+        for &(i, _) in &tosses {
+            g.seek(i);
+            for _ in 0..50 {
+                g.advance(0.05);
+                g.build(16.0 / 9.0);
+                assert!(g.scene.parts.iter().all(|p| p.m.iter().all(|v| v.is_finite())));
+            }
+        }
+        // (into the camera: the lens cracks as it lands, and stays cracked till the next round)
+        let (ci, _) = *tosses.iter().find(|&&(_, t)| t == Toss::Camera).unwrap();
+        g.seek(ci);
+        assert!(g.lens_crack().is_none(), "cracked before the throw lands");
+        g.playing = true;
+        for _ in 0..30 {
+            g.advance(0.05);
+        }
+        let cracked = |g: &mut Game| {
+            g.build(16.0 / 9.0);
+            g.scene.lens[3] > 0.0
+        };
+        assert!(g.lens_crack().is_some());
+        assert!(cracked(&mut g), "no cracks on the lens");
+        // (as it lands, the one thrown is right in front of the lens, in the picture)
+        g.seek(ci);
+        let m = &moves[ci];
+        let hit = m.kind.impact().unwrap() * m.kind.dur();
+        for _ in 0..4 {
+            g.build(16.0 / 9.0);
+        }
+        g.clock = hit + 0.05;
+        for _ in 0..3 {
+            g.build(16.0 / 9.0);
+        }
+        let e = g.scene.eye;
+        let near = g.scene.skins.iter().map(|(_, p)| ((p.m[12] - e[0]).powi(2) + (p.m[14] - e[2]).powi(2)).sqrt()).fold(f32::MAX, f32::min);
+        eprintln!("thrown one, as they hit the lens: {near:.2} m from it (along the floor)");
+        assert!(near < 1.6, "the one thrown is {near} m from the camera");
+        if let Some(next) = (ci + 1..moves.len()).find(|&j| moves[j].kind != Kind::Round) {
+            if moves[ci + 1..=next].iter().all(|m| m.kind != Kind::Round) {
+                g.seek(next);
+                assert!(g.lens_crack().is_some(), "the crack went before the round's over");
+            }
+        }
+        // (replaying a best moment: cracked by a throw in it, whole again after it, and not by one
+        // before it)
+        g.replay = Some((ci.saturating_sub(1), ci));
+        g.seek_at(ci, 10.0);
+        assert!(g.lens_crack().is_some());
+        if ci + 1 < moves.len() {
+            g.seek(ci + 1);
+            assert!(g.lens_crack().is_none(), "the crack outlasted the replay");
+            g.replay = Some((ci + 1, ci + 1));
+            assert!(g.lens_crack().is_none(), "cracked by a throw before the replay");
+        }
+        g.replay = None;
+        if let Some(r) = (ci + 1..moves.len()).find(|&j| moves[j].kind == Kind::Round) {
+            g.seek(r);
+            assert!(g.lens_crack().is_none());
+            assert!(!cracked(&mut g), "the lens is still cracked in the next round");
+        }
+    }
+
+    #[test]
+    fn best_moments_are_busy_runs_in_one_round() {
+        let mut g = Game::new();
+        let files: Vec<String> = (0..40).map(|i| format!("f{i}.rs")).collect();
+        let all: Vec<(&str, u8)> = files.iter().map(|f| (f.as_str(), 0)).collect();
+        g.add_commit_full(0.0, "alice", "init", false, &all);
+        g.add_commit_full(1e5, "bob", "init", false, &files.iter().skip(20).map(|f| (f.as_str(), 0)).collect::<Vec<_>>());
+        for k in 0..120 {
+            let who = if k % 3 == 0 { "alice" } else { "bob" };
+            let touched: Vec<(&str, u8)> = (0..2 + (k * 5) % 6).map(|j| (files[(k * 3 + j) % 40].as_str(), 1)).collect();
+            g.add_commit_full(2e5 + k as f64 * 3e4, who, "change", false, &touched);
+        }
+        assert!(g.start("alice", "bob"));
+        g.set_done(true);
+        let json = g.highlights(3);
+        let moves = &g.fight.as_ref().unwrap().moves;
+        let num = |s: &str, k: &str| -> Vec<usize> { s.match_indices(&format!("\"{k}\":")).map(|(p, _)| s[p + k.len() + 3..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()).collect() };
+        let (from, to) = (num(&json, "from"), num(&json, "to"));
+        eprintln!("{json}");
+        assert!(!from.is_empty() && from.len() <= 3);
+        for (k, (&a, &b)) in from.iter().zip(&to).enumerate() {
+            assert!(b >= a + 2 && b - a < 7, "{a}..{b}");
+            assert!(moves[a..=b].iter().all(|m| !matches!(m.kind, Kind::Round | Kind::Final)), "a highlight crosses a round");
+            if k > 0 {
+                assert!(a > to[k - 1] + 2, "highlights overlap, touch or are out of order");
+            }
+        }
+        // (not all the same: each leads with something different, as far as the fight allows)
+        let leads: Vec<&str> = json.split("\"tags\":[").skip(1).map(|t| t.split(['"', ']']).nth(1).unwrap_or("")).collect();
+        if leads.len() == 3 {
+            assert!(leads[0] != leads[1] || leads[1] != leads[2], "every highlight is {:?}", leads[0]);
         }
     }
 

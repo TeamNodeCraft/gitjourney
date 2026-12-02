@@ -1,16 +1,18 @@
 // gitFighter's sound: everything synthesised live with the Web Audio API (no files to download).
 //
 // - Fight sounds, from the moment the HUD reports: whooshes, punches, kicks, a sweep's slide,
-//   charge-ups and energy blasts, blocks and hits that land on flesh (on a robot, metal: a tink, a clang), the
-//   K.O., the round bell, a victory fanfare; an announcer through the browser's speech, if it has one
+//   charge-ups and energy blasts, blocks and hits that land on flesh (on a robot, metal: a tink, a clang), a body slammed into the
+//   floor, the camera's lens cracking, the
+//   K.O., the round bell, a victory fanfare and the crowd cheering as the confetti falls; an announcer (a voice made in Rust, core/src/voice.rs, the same everywhere)
 //   (its words, in git's language, are www/fighter-calls.js: the banner shows the same).
 // - Each room's own ambience, quiet under the fight: the server room's air conditioning, hard drives
 //   and UPS beep; the basement's echoing drips, furnace and pipes; the café's grinder, steam wand,
 //   till and door bell; a clock, crickets and a passing car at 3 a.m.; the gaming rig's fans, coil
 //   whine, clicky keys and chat pings; gulls, a breeze and a far foghorn on the rooftop. (The café
 //   cheers the big hits.)
-// - Music: a loop made from a chord progression, with a style for each room (techno, dark, lo-fi,
-//   synthwave, an arcade fight theme), scheduled a little ahead on the audio clock.
+// - Music: a tune for each room in its own style (techno, dark, lo-fi, synthwave, an arcade fight
+//   theme), 32 bars in sections over two chord progressions, with now and then a frill of saw
+//   chip arpeggio (as Martin Galway's C64 tunes had), scheduled a little ahead on the audio clock.
 //
 // Nothing plays until the visitor clicks (browsers need a gesture), and both can be switched off.
 
@@ -23,9 +25,13 @@ const KO_EXTRA = 1.8;
 
 let ctx = null, master = null, sfxBus = null, ambBus = null, musicBus = null, noise = null;
 let soundOn = true, musicOn = true, room = 0, active = false, unlockArmed = false;
+// (an instant replay's slow motion: the fight's sounds slowed with it, lower and longer; no announcer)
+let slow = 1;
 let ambience = null; // the running room ambience: { stop() }
 let seq = null; // the music sequencer's state
-const st = { idx: -1, impact: false, ko: false, fight: false, lastSfx: 0 };
+const st = { idx: -1, impact: false, ko: false, fight: false, confetti: false, lastSfx: 0 };
+// (when in the final scene the confetti starts coming down: core/src/fighter.rs, the final scene)
+const CONFETTI_AT = 1.4;
 
 function load(key, dflt) {
   try { const v = localStorage.getItem(key); return v == null ? dflt : v === '1'; } catch { return dflt; }
@@ -97,7 +103,7 @@ export function setSound(on) {
   soundOn = on;
   save('gitfighter-sound', on);
   if (!on) {
-    if (window.speechSynthesis) speechSynthesis.cancel();
+    try { voiceSrc?.stop(); } catch { /* (already over) */ }
     if (sfxBus) sfxBus.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
     if (ambBus) ambBus.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
     if (!musicOn && ctx) ctx.suspend();
@@ -142,6 +148,7 @@ function gain(v, to) {
 
 /** An oscillator note: frequency (gliding to `to`), shape, start, length, peak, attack. */
 function tone(freq, type, t, dur, peak, out, { to = null, attack = 0.005, detune = 0 } = {}) {
+  if (out === sfxBus && slow < 1) { freq *= slow; if (to) to *= slow; dur /= slow; attack /= slow; }
   const o = ctx.createOscillator();
   o.type = type;
   o.frequency.setValueAtTime(freq, t);
@@ -159,9 +166,10 @@ function tone(freq, type, t, dur, peak, out, { to = null, attack = 0.005, detune
 
 /** A burst of filtered noise: filter type, its frequency (gliding to `to`), Q. */
 function hiss(t, dur, peak, out, { type = 'bandpass', freq = 1000, to = null, q = 1, attack = 0.003 } = {}) {
+  if (out === sfxBus && slow < 1) { freq *= slow; if (to) to *= slow; dur /= slow; attack /= slow; }
   const src = ctx.createBufferSource();
   src.buffer = noise;
-  src.playbackRate.value = 0.8 + Math.random() * 0.4;
+  src.playbackRate.value = (0.8 + Math.random() * 0.4) * (out === sfxBus ? slow : 1);
   const f = ctx.createBiquadFilter();
   f.type = type;
   f.frequency.setValueAtTime(freq, t);
@@ -221,6 +229,22 @@ const sfx = {
     hiss(t, 0.06, 0.5, sfxBus, { type: 'lowpass', freq: 1400, to: 250 });
     hiss(t, 0.03, 0.25, sfxBus, { freq: 900, q: 0.8 });
   },
+  slam(t, dmg) {
+    // (thrown down flat on the floor: a deep body-thud with the boards rattling)
+    sfx.kick(t, dmg + 8);
+    tone(60, 'sine', t, 0.45, 1.0, sfxBus, { to: 28 });
+    hiss(t + 0.02, 0.35, 0.5, sfxBus, { type: 'lowpass', freq: 900, to: 120 });
+  },
+  glass(t) {
+    // (into the camera: a thud on the lens, then it cracking, shards tinkling down)
+    tone(110, 'sine', t, 0.2, 0.8, sfxBus, { to: 50 });
+    hiss(t, 0.05, 0.9, sfxBus, { type: 'highpass', freq: 3000 });
+    hiss(t + 0.01, 0.4, 0.5, sfxBus, { freq: 5200, to: 2600, q: 1.5 });
+    for (let i = 0; i < 9; i++) {
+      const at = t + 0.04 + i * 0.035 + Math.random() * 0.05;
+      tone(2600 + Math.random() * 3800, 'sine', at, 0.12, 0.05 + Math.random() * 0.05, sfxBus, { attack: 0.001 });
+    }
+  },
   clang(t) {
     // (metal: inharmonic partials ringing)
     for (const [f, a] of [[523, 0.25], [1397, 0.15], [2093, 0.1], [3100, 0.06]]) tone(f, 'sine', t, 0.6, a, sfxBus, { attack: 0.001 });
@@ -269,27 +293,138 @@ const sfx = {
   },
 };
 
-/** A crowd's reaction (the rooftop, the coffee shop): a swell of voices. */
+/** The crowd going up as the confetti comes down for the winner (in every room): voices yelling and
+ *  screaming, applause, the roar of the room (made in Rust, two takes kept, played in turn). */
+const crowds = [];
+let crowdTake = 0;
+function crowdBuffer(k) {
+  if (!synth) return null;
+  crowds[k] ??= buffer(synth.crowd(6, 0x51A5 + k * 977));
+  return crowds[k];
+}
+function crowd(t, size = 1, secs = 6) {
+  const b = crowdBuffer(crowdTake++ % 2);
+  if (!b) return;
+  const src = ctx.createBufferSource();
+  src.buffer = b;
+  src.playbackRate.value = slow;
+  if (slow < 1) secs /= slow;
+  const g = gain(0, sfxBus);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.linearRampToValueAtTime(0.75 * size, t + 0.05);
+  // (a short one fades out early)
+  if (secs < 6) { g.gain.setValueAtTime(0.75 * size, t + secs * 0.6); g.gain.linearRampToValueAtTime(0.0001, t + secs); }
+  src.connect(g);
+  src.start(t);
+  src.stop(t + secs);
+}
+/** The coffee shop cheering a big hit: a short burst of the crowd. */
 function cheer(t, size = 1) {
   if (room !== 2) return;
-  const peak = 0.08 * size;
-  for (const f of [500, 900, 1500]) hiss(t, 1.4 * size, peak / 2, sfxBus, { freq: f, q: 0.8, attack: 0.15 });
+  crowd(t, 0.35 * size, 1.2 + size);
 }
 
-let voices = null;
-function say(text) {
-  if (!soundOn || !window.speechSynthesis) return;
+
+/** The voice and the crowd, made in Rust (core/src/voice.rs, through the wasm module): the same on
+ *  every machine, unlike the browser's speech. Given by www/fighter.js once the module's loaded. */
+let synth = null; // { speak(text) -> Float32Array, crowd(secs, seed) -> Float32Array, voice_rate() }
+export function setVoice(v) { synth = v; }
+let voiceBus = null, voiceSrc = null;
+/** Samples as a buffer, ready to play. */
+function buffer(pcm) {
+  const b = ctx.createBuffer(1, pcm.length, synth.voice_rate());
+  b.copyToChannel(pcm, 0);
+  return b;
+}
+/** The announcer: Kokoro's voice made in Rust in a worker (www/voice-worker.js), each line asked for
+ *  ahead (a fight's likely calls, as it starts: audioPrepare) and kept; until the model's ready, or if
+ *  it can't be had, the small Rust formant voice. Over the arena's PA (compressed, in a big hall),
+ *  one call at a time. */
+let voiceWorker = null, voiceReady = false, voiceFailed = false, voiceRate = 24000;
+const lines = new Map(); // text -> AudioBuffer, or 'asked'
+let wanted = null; // { text, at }: a call waiting for its line
+function startVoice() {
+  if (voiceWorker || voiceFailed) return;
   try {
-    speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    voices ??= speechSynthesis.getVoices();
-    const v = voices.find((x) => /en[-_](US|GB)/i.test(x.lang) && /male|daniel|alex|fred|google uk english male/i.test(x.name)) ?? voices.find((x) => /^en/i.test(x.lang));
-    if (v) u.voice = v;
-    u.pitch = 0.5;
-    u.rate = 0.85;
-    u.volume = 0.9;
-    speechSynthesis.speak(u);
-  } catch { /* (no speech: just the sounds) */ }
+    voiceWorker = new Worker(new URL('./voice-worker.js', import.meta.url), { type: 'module' });
+  } catch { voiceFailed = true; return; }
+  voiceWorker.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'ready') { voiceReady = true; voiceRate = m.rate; }
+    else if (m.type === 'error') { voiceFailed = true; console.warn('gitFighter: the announcer voice is unavailable:', m.message); }
+    else if (m.type === 'said' && ctx) {
+      const b = ctx.createBuffer(1, m.pcm.length, voiceRate);
+      b.copyToChannel(m.pcm, 0);
+      lines.set(m.text, b);
+      // (the call it was wanted for, if it's still just now)
+      if (wanted && wanted.text === m.text && ctx.currentTime - wanted.at < 2.0) { wanted = null; play(b); }
+    } else if (m.type === 'failed') lines.delete(m.text);
+  };
+  voiceWorker.onerror = () => { voiceFailed = true; };
+}
+function ask(text) {
+  if (!voiceWorker || lines.has(text)) return;
+  lines.set(text, 'asked');
+  voiceWorker.postMessage({ text });
+}
+/** A fight's likely calls, asked for now so they're ready when it comes to them. */
+export function audioPrepare(texts) {
+  if (!soundOn) return;
+  startVoice();
+  for (const t of texts) ask(t);
+}
+function play(buffer) {
+  if (!voiceBus) {
+    voiceBus = ctx.createDynamicsCompressor();
+    voiceBus.threshold.value = -20;
+    voiceBus.knee.value = 8;
+    voiceBus.ratio.value = 4;
+    voiceBus.attack.value = 0.004;
+    voiceBus.release.value = 0.18;
+    voiceBus.connect(gain(1.15, sfxBus));
+    const len = Math.floor(ctx.sampleRate * 1.6);
+    const ir = ctx.createBuffer(2, len, ctx.sampleRate);
+    for (let c = 0; c < 2; c++) {
+      const d = ir.getChannelData(c);
+      let lp = 0;
+      for (let i = 0; i < len; i++) {
+        const t = i / ctx.sampleRate;
+        const env = t < 0.025 ? 0 : Math.exp(-(t - 0.025) / 0.38);
+        lp += ((Math.random() * 2 - 1) - lp) * (0.55 - 0.4 * Math.min(1, t / 1.2));
+        d[i] = lp * env;
+      }
+    }
+    const hall = ctx.createConvolver();
+    hall.buffer = ir;
+    voiceBus.connect(hall);
+    hall.connect(gain(0.22, sfxBus));
+  }
+  try { voiceSrc?.stop(); } catch { /* (already over) */ }
+  const src = ctx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(voiceBus);
+  src.start();
+  voiceSrc = src;
+}
+function say(text) {
+  if (!soundOn || !ctx || slow < 1) return;
+  startVoice();
+  const b = lines.get(text);
+  if (b instanceof AudioBuffer) { play(b); return; }
+  if (voiceReady) {
+    // (not made yet: it's played when it comes, if that's soon)
+    wanted = { text, at: ctx.currentTime };
+    ask(text);
+    return;
+  }
+  // (still loading the model, or it can't be had: the formant voice, this once)
+  if (!voiceFailed) ask(text);
+  // (no Kokoro: the formant voice)
+  if (!synth) return;
+  try {
+    const pcm = synth.speak(text);
+    if (pcm.length) play(buffer(pcm));
+  } catch { /* (no voice: just the sounds) */ }
 }
 
 /**
@@ -297,22 +432,22 @@ function say(text) {
  * two fighters, `robot(name)` whether a fighter is a robot.
  * Moving along by one move plays its sounds; a jump (the scrubber) plays nothing.
  */
-export function audioFrame(h, names, robot, playing) {
+export function audioFrame(h, names, robot, playing, speed = 1) {
   if (!ctx || !soundOn || !active) return;
+  slow = speed;
   const [i, , s, dur, kindN, w, , dmg, block, ko, perfect, round, winner] = h;
   const kind = KIND[kindN];
   const t = ctx.currentTime;
   if (i !== st.idx) {
     const next = i === st.idx + 1;
     st.idx = i;
-    st.impact = st.ko = st.fight = false;
-    if (!next || !playing) { st.impact = st.ko = st.fight = true; return; }
+    st.impact = st.ko = st.fight = st.confetti = false;
+    if (!next || !playing) { st.impact = st.ko = st.fight = st.confetti = true; return; }
     if (kind === 'round') {
       sfx.bell(t);
       say(((h[36] ?? 2) > 2 ? CALLS.royal() : CALLS.round(round)).say);
     } else if (kind === 'final') {
       sfx.fanfare(t);
-      cheer(t, 1.4);
       say((winner < 0 ? CALLS.draw() : CALLS.winner(names[winner])).say);
     } else if (kind === 'charge') {
       if (Math.random() < 0.6) sfx.charge(t);
@@ -335,10 +470,15 @@ export function audioFrame(h, names, robot, playing) {
       sfx.slip(t + 0.1);
       say(CALLS.fumble().say);
     } else if (kind in DUR) {
-      sfx.whoosh(t + DUR[kind] * IMPACT[kind] * 0.4, kind === 'kick' ? 1.3 : 1);
+      sfx.whoosh(t + DUR[kind] * IMPACT[kind] * 0.4 / slow, kind === 'kick' ? 1.3 : 1);
     }
   }
   if (!playing) return;
+  // (the crowd going up as the confetti comes down)
+  if (kind === 'final' && !st.confetti && s >= CONFETTI_AT) {
+    st.confetti = true;
+    crowd(t);
+  }
   if (kind === 'round' && !st.fight && s >= 1.1) {
     st.fight = true;
     sfx.stab(t);
@@ -354,6 +494,8 @@ export function audioFrame(h, names, robot, playing) {
     const metal = robot(foe);
     if (block && h[31] > 0) sfx.whoosh(t - 0.05, 1.2);
     else if (block) sfx.block(t, metal);
+    else if (h[66] === 3) { sfx.punch(t, dmg); sfx.glass(t); }
+    else if (h[66] === 2) sfx.slam(t, dmg);
     else if (kind === 'punch') sfx.punch(t, dmg);
     else if (kind === 'kick') sfx.kick(t, dmg);
     else if (kind === 'sweep') sfx.sweep(t, dmg);
@@ -540,14 +682,18 @@ function startRoom() {
 const MINOR = [[0, 'm'], [8, 'M'], [3, 'M'], [10, 'M']]; // i VI III VII
 const MAJOR = [[0, 'M7'], [9, 'm7'], [2, 'm7'], [7, '7']]; // Imaj7 vi7 ii7 V7
 const TONES = { m: [0, 3, 7, 10], M: [0, 4, 7, 12], M7: [0, 4, 7, 11], m7: [0, 3, 7, 10], 7: [0, 4, 7, 10] };
-// the rooms' styles: key (MIDI of the root), tempo, progression, swing, instruments
+// the second progression, for the middle of each tune
+const MINOR_B = [[5, 'm'], [8, 'M'], [10, 'M'], [0, 'm']]; // iv VI VII i
+const MAJOR_B = [[5, 'M7'], [4, 'm7'], [2, 'm7'], [7, '7']]; // IVmaj7 iii7 ii7 V7
+// the rooms' styles: key (MIDI of the root), tempo, progression, swing, instruments; and the saw
+// frills' voice: how loud, how bright, how much vibrato, which octave (0: two above the key)
 const STYLES = [
-  { key: 45, bpm: 128, prog: MINOR, swing: 0, bass: 'square', arp: 'sawtooth', lead: false, four: true, pad: false, hats: 16 }, // techno
-  { key: 40, bpm: 96, prog: MINOR, swing: 0, bass: 'sine', arp: 'triangle', lead: false, four: false, pad: true, hats: 8, sparse: true }, // dark
-  { key: 53, bpm: 82, prog: MAJOR, swing: 0.62, bass: 'triangle', arp: 'triangle', lead: false, four: false, pad: true, hats: 8, soft: true }, // lo-fi
-  { key: 50, bpm: 76, prog: MAJOR, swing: 0.62, bass: 'sine', arp: 'sine', lead: false, four: false, pad: true, hats: 8, soft: true }, // lo-fi, later
-  { key: 48, bpm: 110, prog: MINOR, swing: 0, bass: 'sawtooth', arp: 'sawtooth', lead: true, four: false, pad: true, hats: 16 }, // synthwave
-  { key: 50, bpm: 150, prog: MINOR, swing: 0, bass: 'square', arp: 'square', lead: true, four: false, pad: false, hats: 8 }, // arcade (the rooftop)
+  { key: 45, bpm: 128, prog: MINOR, swing: 0, bass: 'square', arp: 'sawtooth', four: true, pad: false, hats: 16, lead: { peak: 0.081, bright: 1, vib: 1, oct: 0 } }, // techno
+  { key: 40, bpm: 96, prog: MINOR, swing: 0, bass: 'sine', arp: 'triangle', four: false, pad: true, hats: 8, sparse: true, lead: { peak: 0.072, bright: 0.7, vib: 1.4, oct: 0 } }, // dark
+  { key: 53, bpm: 82, prog: MAJOR, swing: 0.62, bass: 'triangle', arp: 'triangle', four: false, pad: true, hats: 8, soft: true, lead: { peak: 0.058, bright: 0.55, vib: 0.8, oct: -1 } }, // lo-fi
+  { key: 50, bpm: 76, prog: MAJOR, swing: 0.62, bass: 'sine', arp: 'sine', four: false, pad: true, hats: 8, soft: true, lead: { peak: 0.054, bright: 0.5, vib: 0.8, oct: -1 } }, // lo-fi, later
+  { key: 48, bpm: 110, prog: MINOR, swing: 0, bass: 'sawtooth', arp: 'sawtooth', four: false, pad: true, hats: 16, lead: { peak: 0.090, bright: 1.1, vib: 1.1, oct: 0 } }, // synthwave
+  { key: 50, bpm: 150, prog: MINOR, swing: 0, bass: 'square', arp: 'square', four: false, pad: false, hats: 8, lead: { peak: 0.090, bright: 1.2, vib: 1, oct: 0 } }, // arcade (the rooftop)
 ];
 const hz = (midi) => 440 * 2 ** ((midi - 69) / 12);
 
@@ -558,38 +704,132 @@ function drum(kind, t, soft) {
   else hiss(t, 0.035, 0.12 * k, musicBus, { type: 'highpass', freq: 7000 });
 }
 
+// ---- the tune: each room's own, the same each time, 32 bars in sections: intro (4: drums light),
+//   A (8), B (8: the other progression), breakdown (4: no kick, a pad), A again (8: a tone
+//   higher). A drum fill ends each section. Over it, now and then, a frill: a held saw note
+//   played as a fast chip arpeggio of its chord, as the C64 tunes did (Martin Galway's), at the
+//   ends of phrases, and more of them in B.
+function compose(style, seed) {
+  let r = seed;
+  const rnd = () => { r ^= r << 13; r ^= r >>> 17; r ^= r << 5; return ((r >>> 0) % 10000) / 10000; };
+  const progB = style.prog === MINOR ? MINOR_B : MAJOR_B;
+  const base = style.key + 24 + 12 * (style.lead.oct ?? 0);
+  const song = [];
+  const sec = (prog, n, opt) => { for (let i = 0; i < n; i++) song.push({ chord: prog[i % 4], ...opt, fill: false, lead: [] }); };
+  sec(style.prog, 4, { drums: 'light', tr: 0 });
+  sec(style.prog, 8, { drums: 'full', tr: 0, frills: true });
+  sec(progB, 8, { drums: 'full', tr: 0, frills: true, chip: true });
+  sec(progB, 4, { drums: 'none', tr: 0 });
+  sec(style.prog, 8, { drums: 'full', tr: 2, frills: true });
+  for (const k of [3, 11, 19, 23, 31]) song[k].fill = true;
+  song.forEach((b, i) => {
+    if (!b.frills) return;
+    const end = i % 4 === 3;
+    if (!(end ? rnd() < 0.8 : b.chip && i % 2 === 1 && rnd() < 0.5)) return;
+    const [root, q] = b.chord;
+    const minor3 = TONES[q][1] === 3;
+    const arp = rnd() < 0.5 ? (minor3 ? [0, 3, 7, 12] : [0, 4, 7, 12]) : (minor3 ? [0, 7, 3, 12, 7, 3] : [0, 7, 4, 12, 7, 4]);
+    // (on the chord, as high up as the lead's octave puts it; half a bar, or a whole one to end a section)
+    const len = b.fill ? 12 : 8;
+    b.lead.push({ pos: 16 - len, len, midi: base + root + (rnd() < 0.3 ? 12 : 0), glide: null, arp });
+  });
+  return song;
+}
+
+/** The saw lead, a note: two saws a little apart; a scoop up into it, or a glide from the note
+ *  before; vibrato coming in once it's held; its filter closing as it sounds; a chip arpeggio
+ *  (the chord's notes, a 32nd each) if it has one. */
+function leadNote(t, midi, dur, out, { glide = null, arp = null, vib = 1, bright = 1, peak = 0.045 } = {}) {
+  const f = hz(midi);
+  const oscs = [0, 9].map((det) => {
+    const o = ctx.createOscillator();
+    o.type = 'sawtooth';
+    o.detune.value = det;
+    if (glide != null) {
+      o.frequency.setValueAtTime(hz(glide), t);
+      o.frequency.exponentialRampToValueAtTime(f, t + 0.06);
+    } else {
+      o.frequency.setValueAtTime(f * 0.96, t);
+      o.frequency.exponentialRampToValueAtTime(f, t + 0.03);
+    }
+    if (arp) {
+      const step = 0.042;
+      for (let k = 0, at = t + 0.03; at < t + dur * 0.85; k++, at += step) o.frequency.setValueAtTime(f * 2 ** (arp[k % arp.length] / 12), at);
+      o.frequency.setValueAtTime(f, t + dur * 0.85);
+    }
+    return o;
+  });
+  const lfo = ctx.createOscillator();
+  lfo.frequency.value = 5.6;
+  const depth = ctx.createGain();
+  const late = Math.min(0.2, dur * 0.45);
+  depth.gain.setValueAtTime(0, t);
+  depth.gain.setValueAtTime(0, t + late);
+  depth.gain.linearRampToValueAtTime(26 * vib, t + late + 0.25);
+  lfo.connect(depth);
+  const lp = ctx.createBiquadFilter();
+  lp.type = 'lowpass';
+  lp.Q.value = 3;
+  lp.frequency.setValueAtTime(5500 * bright, t);
+  lp.frequency.exponentialRampToValueAtTime(1500 * bright + 400, t + Math.min(dur, 0.5));
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(peak, t + 0.006);
+  g.gain.setTargetAtTime(peak * 0.72, t + 0.01, 0.09);
+  g.gain.setTargetAtTime(0, t + dur * 0.92, 0.03);
+  g.connect(out);
+  lp.connect(g);
+  for (const o of oscs) { depth.connect(o.detune); o.connect(lp); o.start(t); o.stop(t + dur + 0.25); }
+  lfo.start(t);
+  lfo.stop(t + dur + 0.25);
+}
+
 function startMusic() {
-  if (seq) clearInterval(seq.timer);
+  if (seq) { clearInterval(seq.timer); seq.stopEcho?.(); }
   const style = STYLES[room] ?? STYLES[0];
-  // (a melody for the room, the same each time: a seeded walk through the chord tones)
-  let r = 1234567 + room * 7919;
-  const rnd = () => { r ^= r << 13; r ^= r >>> 17; r ^= r << 5; return ((r >>> 0) % 1000) / 1000; };
-  const melody = Array.from({ length: 32 }, (_, i) => (i % 2 === 0 && rnd() < 0.7) || rnd() < 0.2 ? Math.floor(rnd() * 4) + (rnd() < 0.3 ? 4 : 0) : -1);
-  seq = { step: 0, next: ctx.currentTime + 0.1, style, melody, timer: 0 };
+  const song = compose(style, 1234567 + room * 7919);
+  const sixteenth = 60 / style.bpm / 4;
+  // (the lead's bus, and its echo: a dotted eighth, fading, darker each time round)
+  const lead = gain(1, musicBus);
+  const d = ctx.createDelay(1);
+  d.delayTime.value = sixteenth * 3;
+  const fb = gain(0.32);
+  const dark = ctx.createBiquadFilter();
+  dark.type = 'lowpass';
+  dark.frequency.value = 2400;
+  const wet = gain(0.3, musicBus);
+  lead.connect(d);
+  d.connect(dark);
+  dark.connect(fb);
+  fb.connect(d);
+  dark.connect(wet);
+  const stopEcho = () => { for (const n of [lead, d, fb, dark, wet]) n.disconnect(); };
+  seq = { step: 0, next: ctx.currentTime + 0.1, style, song, lead, stopEcho, timer: 0 };
   seq.timer = setInterval(schedule, 25);
 }
 
 function schedule() {
   if (!ctx || !seq || ctx.state !== 'running') return;
   if (seq.next < ctx.currentTime - 0.2) seq.next = ctx.currentTime + 0.05;
-  const { style } = seq;
+  const { style, song } = seq;
   const sixteenth = 60 / style.bpm / 4;
   while (seq.next < ctx.currentTime + 0.35) {
     const s = seq.step;
-    const bar = Math.floor(s / 16) % 4;
+    const b = song[Math.floor(s / 16) % song.length];
     const pos = s % 16;
     // (swing: the off sixteenths late)
     const t = seq.next + (pos % 2 === 1 && style.swing ? (style.swing - 0.5) * sixteenth * 2 : 0);
-    const [root, q] = style.prog[bar];
-    const chord = TONES[q].map((x) => style.key + root + x);
-    // drums
-    if (style.four ? pos % 4 === 0 : pos === 0 || pos === 10 || (style.sparse ? false : pos === 8 && bar % 2 === 1)) drum('kick', t, style.soft);
-    if (pos === 4 || pos === 12) drum('snare', t, style.soft);
-    if (style.hats === 16 || pos % 2 === 0) if (!style.sparse || pos % 4 === 2) drum('hat', t, style.soft);
+    const [root, q] = b.chord;
+    const chord = TONES[q].map((x) => style.key + b.tr + root + x);
+    // drums: all of them, light (no snare), or only the hats; a fill to end a section
+    if (b.drums !== 'none' && (style.four ? pos % 4 === 0 : pos === 0 || pos === 10 || (style.sparse ? false : pos === 8 && s % 32 >= 16))) drum('kick', t, style.soft);
+    if (b.drums === 'full' && (pos === 4 || pos === 12) && !(b.fill && pos === 12)) drum('snare', t, style.soft);
+    if (b.fill && pos >= 12 && (style.bpm > 100 || pos % 2 === 0)) drum('snare', t, true);
+    if (style.hats === 16 || pos % 2 === 0) if (!style.sparse || pos % 4 === 2) drum('hat', t, style.soft || b.drums === 'none');
     // bass
-    if (style.sparse ? pos % 8 === 0 : style.bpm > 120 ? pos % 2 === 0 : pos % 4 === 0 || pos === 14) {
+    if (style.sparse || b.drums === 'none' ? pos % 8 === 0 : style.bpm > 120 ? pos % 2 === 0 : pos % 4 === 0 || pos === 14) {
       const n = chord[0] - 12 + (pos === 14 || pos === 6 && !style.sparse ? 7 : 0);
-      tone(hz(n), style.bass, t, sixteenth * (style.sparse ? 6 : 1.8), style.soft ? 0.25 : 0.2, musicBus, { attack: 0.01 });
+      tone(hz(n), style.bass, t, sixteenth * (style.sparse || b.drums === 'none' ? 6 : 1.8), style.soft ? 0.25 : 0.2, musicBus, { attack: 0.01 });
     }
     // the arpeggio
     if (!style.sparse || pos % 4 === 0) {
@@ -597,11 +837,12 @@ function schedule() {
       tone(hz(n), style.arp, t, sixteenth * 1.5, style.soft ? 0.05 : 0.035, musicBus, { attack: 0.004 });
     }
     // a pad at each chord change
-    if (style.pad && pos === 0) for (const n of chord.slice(0, 3)) for (const d of [-7, 7]) tone(hz(n), 'sawtooth', t, sixteenth * 15, style.soft ? 0.02 : 0.015, musicBus, { attack: sixteenth * 4, detune: d });
-    // the lead melody
-    if (style.lead) {
-      const m = seq.melody[s % 32];
-      if (m >= 0) tone(hz(chord[m % 4] + 24 + (m >= 4 ? 12 : 0)), 'square', t, sixteenth * 1.8, 0.04, musicBus, { attack: 0.005 });
+    if ((style.pad || b.drums === 'none') && pos === 0) for (const n of chord.slice(0, 3)) for (const d of [-7, 7]) tone(hz(n), 'sawtooth', t, sixteenth * 15, style.soft ? 0.02 : 0.015, musicBus, { attack: sixteenth * 4, detune: d });
+    // the lead
+    for (const n of b.lead) {
+      if (n.pos !== pos) continue;
+      const L = style.lead;
+      leadNote(t, n.midi + b.tr, n.len * sixteenth * 0.96, seq.lead, { arp: n.arp, vib: L.vib, bright: L.bright, peak: L.peak * 0.75 });
     }
     seq.step++;
     seq.next += sixteenth;

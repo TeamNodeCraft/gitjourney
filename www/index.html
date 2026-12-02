@@ -646,9 +646,16 @@
     #fight-panel .chart-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     #gf-stage::after { content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 1;
       background: radial-gradient(ellipse at 50% 55%, transparent 55%, rgb(0 0 0 / .5)); }
-    .gf-hud, #gf-announce, #gf-dmg, #gf-wait, #gf-caption, #gf-card, #gf-next { z-index: 2; }
+    .gf-hud, #gf-announce, #gf-dmg, #gf-wait, #gf-caption, #gf-card, #gf-end, #gf-slowmo { z-index: 2; }
     /* the next fight, counting down (Netflix style): bottom left, over the floor */
-    #gf-next { position: absolute; left: 3%; bottom: calc(var(--gf-dock, 44px) + 48px); width: min(360px, 44%); color: #fff; padding: .8em 1em; font-size: clamp(10px, min(1.5cqw, 2.3cqh), 14px);
+    /* the fight's end, on the right (where its numbers once were): its best moments up top, the
+       next fight counting down at the bottom */
+    #gf-end { position: absolute; right: 3%; top: 21%; bottom: calc(var(--gf-dock, 44px) + 20px); width: min(380px, 44%); display: flex; flex-direction: column; gap: 10px; pointer-events: none; font-size: clamp(10px, min(1.5cqw, 2.3cqh), 14px); }
+    #gf-end > #gf-next { margin-top: auto; flex: none; }
+    #gf-end > #gf-best { min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+    #gf-end > * { pointer-events: auto; }
+    #gf-end > [hidden] { display: none; }
+    #gf-next { color: #fff; padding: .8em 1em;
       background: linear-gradient(180deg, rgb(14 10 28 / .9), rgb(8 6 16 / .94)); border: 2px solid #f4f4f4; box-shadow: 0 3px 0 #000, 0 14px 40px rgb(0 0 0 / .6);
       animation: gf-next-in .4s cubic-bezier(.2,1.3,.4,1) both; --left: 1; }
     @keyframes gf-next-in { from { transform: translateY(16px); opacity: 0; } }
@@ -665,13 +672,49 @@
     .gf-next-buttons button { font: inherit; font-weight: 800; padding: .45em .9em; border: 2px solid #f4f4f4; background: #1a1022; color: #fff; cursor: pointer; box-shadow: 0 2px 0 #000; }
     .gf-next-buttons #gf-next-play { background: #ffd23f; color: #1a1022; }
     .gf-next-buttons button:hover, .gf-next-buttons button:focus-visible { outline: 2px solid #ffd23f; outline-offset: 2px; }
-    @container (max-width: 600px) { #gf-next { left: 4%; right: 4%; width: auto; bottom: calc(var(--gf-dock, 44px) + 50px); } #gf-stage.gf-next-on #gf-card { display: none; } }
+    /* the best moments: each a button, when in the fight, what's in it; it plays slowed down */
+    #gf-best { color: #fff; padding: .7em 1em .6em; background: linear-gradient(180deg, rgb(14 10 28 / .9), rgb(8 6 16 / .94)); border: 2px solid #f4f4f4;
+      box-shadow: 0 3px 0 #000, 0 14px 40px rgb(0 0 0 / .6); animation: gf-next-in .4s .1s cubic-bezier(.2,1.3,.4,1) both; }
+    .gf-best-head { font-weight: 800; letter-spacing: .14em; color: #ffd23f; font-style: italic; font-size: .9em; text-shadow: 0 2px 0 #b3260f; }
+    .gf-best-head span { color: #5ee0ff; text-shadow: none; font-style: normal; letter-spacing: .1em; }
+    /* the replays: three boxes side by side, each a picture of it (a play mark on it), and under it
+       when, the round, what's in it, how many moves */
+    .gf-best-list { list-style: none; margin: .55em 0 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    .gf-best-list button { width: 100%; height: 100%; display: flex; flex-direction: column; gap: .2em; text-align: left; font: inherit; color: #fff; cursor: pointer;
+      padding: .35em .35em .45em; background: rgb(255 255 255 / .05); border: 1px solid rgb(255 255 255 / .18); }
+    .gf-best-list button:hover, .gf-best-list button:focus-visible { background: rgb(255 210 63 / .14); border-color: #ffd23f; outline: none; }
+    .gf-best-list .shot { position: relative; width: 100%; aspect-ratio: 1; overflow: hidden; border: 2px solid #f4f4f4; box-shadow: 0 2px 0 #000; margin-bottom: .2em;
+      background: radial-gradient(circle at 50% 40%, #3a2a55, #0d0a18); }
+    .gf-best-list .shot img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .25s; }
+    .gf-best-list .shot::after { content: '▶'; position: absolute; inset: 0; display: grid; place-items: center; color: #fff; font-size: 1.5em; text-shadow: 0 1px 4px #000, 0 0 2px #000;
+      background: rgb(0 0 0 / .18); transition: background .2s, color .2s; }
+    .gf-best-list button:hover .shot img, .gf-best-list button:focus-visible .shot img { transform: scale(1.08); }
+    .gf-best-list button:hover .shot::after, .gf-best-list button:focus-visible .shot::after { background: rgb(0 0 0 / .05); color: #ffd23f; }
+    @media (prefers-reduced-motion: reduce) { .gf-best-list .shot img { transition: none; } }
+    .gf-best-list .when { font-weight: 800; font-size: .9em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .gf-best-list .when i { font-style: normal; color: #9aa0b4; font-weight: 600; }
+    .gf-best-list .what { color: #cfd3dc; font-size: .78em; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .gf-best-list .many { color: #5ee0ff; font-size: .75em; font-weight: 700; letter-spacing: .04em; margin-top: auto; }
+    /* while a best moment plays: slowed, letterboxed, a label up top */
+    #gf-slowmo { position: absolute; left: 50%; top: 13%; transform: translateX(-50%); color: #fff; font-weight: 800; letter-spacing: .12em; font-size: clamp(10px, min(1.5cqw, 2.3cqh), 14px);
+      padding: .35em .5em .35em 1em; background: rgb(8 6 16 / .8); border: 2px solid #f4f4f4; box-shadow: 0 3px 0 #000; white-space: nowrap; display: flex; align-items: center; gap: .4em; }
+    #gf-slowmo[hidden] { display: none; }
+    #gf-slowmo span { color: #5ee0ff; font-style: italic; animation: gf-slowmo-pulse 1.6s ease-in-out infinite; }
+    #gf-slowmo b { color: #ffd23f; font-weight: 700; letter-spacing: .04em; max-width: 40cqw; overflow: hidden; text-overflow: ellipsis; }
+    #gf-slowmo button { font: inherit; color: #fff; background: none; border: 0; cursor: pointer; padding: 0 .3em; margin-left: .3em; }
+    #gf-slowmo button:hover, #gf-slowmo button:focus-visible { color: #ffd23f; outline: none; }
+    @keyframes gf-slowmo-pulse { 50% { opacity: .45; } }
+    @media (prefers-reduced-motion: reduce) { #gf-slowmo span { animation: none; } }
+    #gf-stage.gf-slow::before { content: ''; position: absolute; inset: 0; z-index: 1; pointer-events: none; background: linear-gradient(#000 0 7%, transparent 7% 93%, #000 93%); }
+    @container (max-width: 600px) { #gf-end { left: 4%; right: 4%; width: auto; top: auto; bottom: calc(var(--gf-dock, 44px) + 50px); } #gf-end > #gf-next { margin-top: 0; } }
     /* the final scene: the winner's name goes up top, the fight's numbers come in under it */
     #gf-announce.win.top { top: 11%; font-size: clamp(22px, 5.5cqw, 52px); transition: top .5s, font-size .5s; }
     #gf-card { position: absolute; right: 3%; top: 21%; width: min(420px, 46%); max-height: calc(79% - var(--gf-dock, 44px) - 20px); overflow: hidden; pointer-events: none;
       background: linear-gradient(180deg, rgb(14 10 28 / .86), rgb(8 6 16 / .9)); border: 2px solid #f4f4f4; box-shadow: 0 3px 0 #000, 0 0 0 2px #000 inset, 0 14px 40px rgb(0 0 0 / .6);
       color: #fff; font-size: clamp(10px, min(1.6cqw, 2.4cqh), 15px); padding: .7em 1em .6em; animation: gf-card-in .45s cubic-bezier(.2,1.4,.4,1) both; }
     @keyframes gf-card-in { from { transform: translateX(24px) scale(.94); opacity: 0; } }
+    /* after its few seconds, the card slides out as the instant replays come in */
+    #gf-card.leaving { opacity: 0; transform: translateX(24px) scale(.96); transition: opacity .3s, transform .3s; }
     #gf-card h4 { margin: 0 0 6px; text-align: center; font-style: italic; letter-spacing: .14em; color: #ffd23f; font-size: 1.05em; text-shadow: 0 2px 0 #b3260f; }
     #gf-card .gf-row { display: grid; grid-template-columns: 1fr minmax(8em, auto) 1fr; gap: 10px; align-items: center; padding: 2px 0; border-top: 1px solid rgb(255 255 255 / .08);
       opacity: 0; transform: translateY(6px); transition: opacity .25s, transform .25s; }
@@ -934,6 +977,13 @@
           <div id="gf-roster" hidden></div>
           <div id="gf-announce"></div>
           <div id="gf-card" hidden></div>
+          <!-- at the fight's end, on the right: its best moments (each with a picture) to see again in
+               slow motion, and under them the next fight -->
+          <div id="gf-end">
+          <div id="gf-best" hidden role="group" aria-label="Instant replays, in slow motion">
+            <div class="gf-best-head">INSTANT REPLAY <span>· SLOW-MO</span></div>
+            <ol class="gf-best-list"></ol>
+          </div>
           <div id="gf-next" hidden role="dialog" aria-label="Next fight">
             <div class="gf-next-head">NEXT FIGHT IN <span class="gf-next-count">10</span><span class="gf-next-why"></span></div>
             <div class="gf-next-vs"><b class="p1"></b><span class="vs"> vs </span><b class="p2"></b></div>
@@ -942,6 +992,8 @@
             <div class="gf-next-bar"><i></i></div>
             <div class="gf-next-buttons"><button type="button" id="gf-next-play">▶ Play now</button><button type="button" id="gf-next-cancel">Cancel</button></div>
           </div>
+          </div>
+          <div id="gf-slowmo" hidden><span>SLOW-MO</span> · <b></b><button type="button" id="gf-slowmo-stop" aria-label="Stop the slow motion">✕</button></div>
           <div id="gf-dmg" hidden></div>
           <div id="gf-wait" hidden>Waiting for more history…</div>
           <div id="gf-caption"></div>
@@ -1105,7 +1157,7 @@
   <footer>
     <p class="foot-lead">gitJourney · data from the public GitHub API, processed in this tab: Rust compiled to WebAssembly, the playback drawn with wgpu.</p>
     <div class="foot-cols">
-      <p><b>Your data stays with you.</b> Everything runs in your browser: there is no gitJourney server, no account, no tracking, and nothing is uploaded. The only requests go to GitHub’s API; a local repository you open is read on your computer and asks nothing of anyone. A token, if you add one, stays in this browser and is sent only to GitHub.</p>
+      <p><b>Your data stays with you.</b> Everything runs in your browser: there is no gitJourney server, no account, no tracking, and nothing is uploaded. The only requests go to GitHub’s API, and, with gitFighter’s sound on, to Hugging Face once for its announcer’s voice (the Kokoro model, about 90 MB, kept in your browser after); a local repository you open is read on your computer and asks nothing of anyone. A token, if you add one, stays in this browser and is sent only to GitHub.</p>
       <p><b>What you export is yours.</b> Text, CSV and images made here are free to use, share and publish however you like. Avatars and names in them belong to the people they show.</p>
       <p><b>The projects belong to their owners.</b> Repositories shown here are their owners’ work, under their own licences; gitJourney only reads public data about them. gitJourney is not affiliated with GitHub or with the projects it shows.</p>
     </div>

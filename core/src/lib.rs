@@ -7,3 +7,4 @@ pub mod fighter;
 pub mod history;
 pub mod journeyview;
 pub mod timeline;
+pub mod voice;

@@ -7,7 +7,7 @@
 
 import { fightHistory, ensureHistory, historyCost, loadViz } from './history.js';
 import { CALLS } from './fighter-calls.js';
-import { audioStart, audioPause, audioFrame, audioReset, setRoom as audioRoom, setSound, setMusic, soundEnabled, musicEnabled } from './fighter-audio.js';
+import { audioStart, audioPause, audioFrame, audioReset, setRoom as audioRoom, setSound, setMusic, soundEnabled, musicEnabled, setVoice, audioPrepare } from './fighter-audio.js';
 
 const fmt = new Intl.NumberFormat();
 const el = (id) => document.getElementById(id);
@@ -22,8 +22,9 @@ const ROOM_NAMES = [
 ];
 const KIND = ['round', 'charge', 'punch', 'kick', 'sweep', 'special', 'super', 'final', 'rebase', 'forcepush', 'revert', 'undo', 'hotfix', 'fumble'];
 const KO_EXTRA = 1.8;
-/** When in the final scene (seconds) the end card comes up, and how its rows follow. */
-const CARD_AT = 3.8, ROW_EVERY = 0.16, COUNT_S = 0.7;
+/** When in the final scene (seconds) the end card comes up, how its rows follow, how long it's
+ *  up before the instant replays and the next fight take its place. */
+const CARD_AT = 3.8, ROW_EVERY = 0.16, COUNT_S = 0.7, STATS_S = 5, SWAP_AT = CARD_AT + STATS_S;
 
 let viz = null, arena = null, creating = null, raf = 0, lastT = 0, visible = true;
 let hist = { gen: -1, upTo: 0, done: false, total: 0, repo: '' };
@@ -48,6 +49,7 @@ async function ensureArena() {
   if (!creating) {
     creating = (async () => {
       viz = await loadViz();
+      setVoice(viz);
       // (the people's bodies: MakeHuman's, fitted to each fighter; until it's here, or if it can't
       // be had, the procedural ones)
       fetch('fighter-body.bin')
@@ -257,7 +259,7 @@ function nextFight() {
 }
 
 const NEXT_S = 10;
-let next = null; // { f, why, start, paused } while the countdown shows; 'cancelled' once dismissed
+let next = null; // { f, why, start, tick } while the countdown shows; 'cancelled' once dismissed
 function showNext(on) {
   const box = el('gf-next');
   el('gf-stage').classList.toggle('gf-next-on', on && !!next && next !== 'cancelled');
@@ -271,7 +273,7 @@ function showNext(on) {
   if (!next) {
     const pick = nextFight();
     if (!pick) return;
-    next = { ...pick, start: performance.now() };
+    next = { ...pick, start: performance.now(), tick: performance.now() };
     const f = pick.f;
     const days = Math.max(1, Math.round((f.end - f.start) / 86400));
     box.querySelector('.gf-next-vs .p1').textContent = f.arena ? castOf(f).map(label).join(' · ') : label(f.a);
@@ -282,7 +284,11 @@ function showNext(on) {
     box.querySelector('.gf-next-files').textContent = f.files.slice(0, 3).map(base).join(', ');
     box.hidden = false;
   }
-  const left = Math.max(0, NEXT_S - (performance.now() - next.start) / 1000);
+  // (held while the pointer or the keyboard is on the boxes: choosing a best moment, say)
+  const now = performance.now();
+  if (el('gf-end').matches(':hover, :focus-within')) next.start += now - next.tick;
+  next.tick = now;
+  const left = Math.max(0, NEXT_S - (now - next.start) / 1000);
   const n = String(Math.ceil(left));
   const count = box.querySelector('.gf-next-count');
   if (count.textContent !== n) count.textContent = n;
@@ -294,6 +300,150 @@ function playNext() {
   next = null;
   el('gf-next').hidden = true;
   if (f) startFight(f, true);
+}
+/** The announcer's likely calls in this fight, asked for now (in the order they'll come) so each is
+ *  ready, spoken, when the fight gets to it. */
+function prepareCalls(f) {
+  const cast = castOf(f);
+  const say = (c) => c.say;
+  const texts = [
+    f.arena ? say(CALLS.royal()) : say(CALLS.round(1)),
+    say(CALLS.fight()),
+    ...[2, 3].map((n) => say(CALLS.round(n))),
+    ...[3, 4, 5].map((n) => say(CALLS.streak(n))),
+    say(CALLS.super()), say(CALLS.forcepush()), say(CALLS.rebase()), say(CALLS.revert()),
+    say(CALLS.undo()), say(CALLS.hotfix()), say(CALLS.fumble()),
+    say(CALLS.wipeOut(false)), say(CALLS.wipeOut(true)),
+    ...(f.arena ? cast.map((n) => say(CALLS.eliminated(n))) : []),
+    ...cast.map((n) => say(CALLS.winner(n))), say(CALLS.draw()),
+  ];
+  audioPrepare([...new Set(texts)]);
+}
+
+/** The fight's best moments (the busiest runs of moves: blows, big techniques, throws, specials,
+ *  K.O.s), offered as the fight ends, each with a picture of it, to see again in slow motion. */
+const SLOW = 0.45;
+let best = null; // { key, json, list, thumbs: Map of each one's picture } for the fight shown
+let replay = null; // the best moment playing, slowed: { from, to }
+const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const tkey = (m) => `${m.from}-${m.to}`;
+const THUMB = 160;
+/** The picture as it is now: a square from its middle, small, as a JPEG. */
+function snap() {
+  const c = el('gf-canvas');
+  const t = document.createElement('canvas');
+  t.width = t.height = THUMB;
+  const side = Math.min(c.width, c.height) * 0.86;
+  try {
+    t.getContext('2d').drawImage(c, (c.width - side) / 2, (c.height - side) / 2, side, side, 0, 0, THUMB, THUMB);
+    return t.toDataURL('image/jpeg', 0.82);
+  } catch { return ''; }
+}
+/** The best moments of the fight just started, and a picture of each: drawn now, before it plays
+ *  (each at its biggest blow, the camera settled on it), then back to the start. */
+function prepareBest() {
+  let json = '[]';
+  try { json = arena.highlights(3); } catch { /* none */ }
+  let list = [];
+  try { list = JSON.parse(json); } catch { list = []; }
+  best = { key: current ? fightKey(current) : '', json, list, thumbs: new Map() };
+  el('gf-best').querySelector('.gf-best-list').textContent = '';
+  if (!list.length) return;
+  sizeCanvas();
+  const playing = arena.playing();
+  arena.set_playing(false);
+  try {
+    for (const m of list) {
+      arena.set_replay(m.from, m.to);
+      arena.seek_at(m.peak, m.peak_s);
+      for (let k = 0; k < 18; k++) arena.frame(1 / 30);
+      const pic = snap();
+      if (pic) best.thumbs.set(tkey(m), pic);
+    }
+  } finally {
+    arena.set_replay(1, 0);
+    arena.seek(0);
+    for (let k = 0; k < 4; k++) arena.frame(1 / 30);
+    arena.set_playing(playing);
+  }
+}
+function showBest(on) {
+  const box = el('gf-best');
+  if (!on || !best) { if (!box.hidden) box.hidden = true; return; }
+  const ol = box.querySelector('.gf-best-list');
+  // (the fight grown while it played, as more history came in: its moments again; any new one
+  // without a picture)
+  let json = best.json;
+  try { json = arena.highlights(3); } catch { /* as it was */ }
+  if (json !== best.json) {
+    best.json = json;
+    try { best.list = JSON.parse(json); } catch { best.list = []; }
+    ol.textContent = '';
+  }
+  if (!ol.childElementCount) {
+    for (const m of best.list) {
+      const li = document.createElement('li');
+      const b = document.createElement('button');
+      b.type = 'button';
+      const shot = document.createElement('span');
+      shot.className = 'shot';
+      const pic = best.thumbs.get(tkey(m));
+      if (pic) {
+        const img = document.createElement('img');
+        img.src = pic;
+        img.alt = '';
+        shot.append(img);
+      }
+      // (under it: when, the round; what's in it; how many moves)
+      const when = document.createElement('span');
+      when.className = 'when';
+      when.append(clock(m.at));
+      const i = document.createElement('i');
+      i.textContent = ` · round ${m.round}`;
+      when.append(i);
+      const what = document.createElement('span');
+      what.className = 'what';
+      what.textContent = m.tags.slice(0, 2).join(' · ') || 'a busy exchange';
+      const many = document.createElement('span');
+      many.className = 'many';
+      many.textContent = `${m.moves} moves`;
+      b.append(shot, when, what, many);
+      b.title = `Instant replay, in slow motion: ${m.tags.join(', ') || 'a busy exchange'} (${m.moves} moves, round ${m.round})`;
+      b.addEventListener('click', () => playBest(m));
+      li.append(b);
+      ol.append(li);
+    }
+  }
+  if (box.hidden === !!best.list.length) box.hidden = !best.list.length;
+}
+function playBest(m) {
+  if (!arena) return;
+  replay = { from: m.from, to: m.to };
+  next = null;
+  el('gf-next').hidden = true;
+  el('gf-best').hidden = true;
+  el('gf-slowmo').querySelector('b').textContent = m.tags[0] ?? `round ${m.round}`;
+  el('gf-slowmo').hidden = false;
+  el('gf-stage').classList.add('gf-slow');
+  audioReset();
+  arena.set_replay(m.from, m.to);
+  arena.seek(m.from);
+  arena.set_speed(SLOW);
+  arena.set_playing(true);
+  shownCaption = -2;
+  syncPlay();
+  el('gf-stage').focus({ preventScroll: true });
+}
+/** Back from a best moment: full speed, at the fight's end again (the boxes come back). */
+function endBest(toEnd = true) {
+  if (!replay) return;
+  replay = null;
+  arena?.set_speed(1);
+  // (a lens cracked in it is whole again)
+  arena?.set_replay(1, 0);
+  el('gf-slowmo').hidden = true;
+  el('gf-stage').classList.remove('gf-slow');
+  if (toEnd && arena) { audioReset(); arena.seek_end(); shownCaption = -2; }
 }
 function cancelNext() {
   next = 'cancelled';
@@ -367,11 +517,15 @@ function startFight(f, auto = false, forcedRoom = null) {
   audioReset();
   pull();
   if (!(f.arena ? arena.start_battle(f.i) : arena.start_fight(f.i))) return;
+  endBest(false);
   current = f;
   markSeen(f);
   next = null;
   el('gf-next').hidden = true;
+  el('gf-best').hidden = true;
   begin(castOf(f));
+  prepareCalls(f);
+  prepareBest();
 }
 
 /** Builds a shareable URL for the current repo and fight, updates the address bar, and copies it. */
@@ -440,6 +594,8 @@ function begin(cast) {
 }
 
 function backToPicker(clearUrl = true) {
+  endBest(false);
+  el('gf-best').hidden = true;
   fighting = false;
   resume = null;
   arena?.stop();
@@ -667,14 +823,17 @@ function endCard(h) {
   const box = el('gf-card');
   const ending = KIND[kind] === 'final' && s >= CARD_AT;
   el('gf-stage').classList.toggle('gf-ending', ending);
-  if (!ending) {
+  // (its numbers for STATS_S, then they go: the instant replays and the next fight take their place)
+  const swap = ending && s >= SWAP_AT;
+  box.classList.toggle('leaving', ending && s >= SWAP_AT - 0.35);
+  if (!ending || swap) {
     if (!box.hidden) { box.hidden = true; box.replaceChildren(); card = null; }
-    return;
+    return swap;
   }
   if (!card || card.index !== i) {
     let stats;
     try { stats = JSON.parse(arena.final_stats()); } catch { stats = []; }
-    if (stats.length < 2) return;
+    if (stats.length < 2) return false;
     // (rows with nothing on any side are left out: no rebases, no row)
     const rows = CARD_ROWS.filter(([, get, , , minor]) => !minor || stats.some((x) => get(x)));
     box.replaceChildren();
@@ -766,6 +925,7 @@ function endCard(h) {
     // (counts count up; a time is shown as it is)
     cells.forEach(({ b }, n) => { const shown = show ? (t >= at ? show(Number.isFinite(v[n]) ? v[n] : -1) : '') : fmt.format(Math.round(v[n] * e)); if (b.textContent !== shown) b.textContent = shown; });
   });
+  return false;
 }
 
 /** One frame of the arena and its HUD. An error in it is reported once and the next frame still
@@ -793,21 +953,25 @@ function frameBody(now) {
   try { arena.frame(dt); } catch (e) { el('gf-status').textContent = `gitFighter stopped: ${e?.message ?? e}`; return; }
   const h = arena.hud();
   showHud(h);
-  audioFrame(h, names, (n) => !!n && !!viz?.is_bot(n), fighting && arena.playing());
+  audioFrame(h, names, (n) => !!n && !!viz?.is_bot(n), fighting && arena.playing(), replay ? SLOW : 1);
   if (fighting) {
     const [i, count, , , , , , , , , , round, , , , ts, over, waiting] = h;
+    // (a best moment played out, or scrubbed away from: back to full speed, and the end)
+    if (replay && (i > replay.to || i < replay.from || (i === replay.to && h[2] >= h[3] - 0.02))) endBest(i >= replay.to);
     const slider = el('gf-scrub');
     slider.max = String(Math.max(0, count - 1));
-    if (document.activeElement !== slider) slider.value = String(i);
+    // (it follows the fight, except while it's held: focus alone, after a click, mustn't stop it)
+    if (!scrubbing) slider.value = String(i);
     // (the gauge's gold fill, up to where the fight is)
     slider.style.setProperty('--p', `${count > 1 ? (+slider.value / (count - 1)) * 100 : 0}%`);
     if (Number.isFinite(ts)) el('gf-date').textContent = fmtDay(ts);
     el('gf-round').textContent = `ROUND ${h[18 + 8] ?? round}`;
     if (shownCaption !== i) { shownCaption = i; showCaption(h); }
     announce(h);
-    endCard(h);
-    // (at the final bell's end: the next fight counts down, Netflix style)
-    showNext(over && i === count - 1 && h[2] >= h[3] - 0.05 && !waiting);
+    const swapped = endCard(h);
+    showBest(swapped && !replay);
+    // (once the stats have gone, or at the final bell's end: the next fight counts down, Netflix style)
+    showNext(over && i === count - 1 && (swapped || h[2] >= h[3] - 0.05) && !waiting);
     el('gf-wait').hidden = !waiting;
     if (over && !arena.playing()) syncPlay();
   }
@@ -936,11 +1100,16 @@ export function initFighter() {
   el('gf-mode-pair').addEventListener('click', () => setMode('pair'));
   el('gf-mode-arena').addEventListener('click', () => setMode('arena'));
   el('gf-next-cancel').addEventListener('click', cancelNext);
+  el('gf-slowmo-stop').addEventListener('click', () => endBest());
   el('gf-who').addEventListener('change', () => { syncVs(); renderFights(); });
   for (const id of ['gf-vs', 'gf-sort']) el(id).addEventListener('change', renderFights);
   el('gf-file').addEventListener('input', renderFights);
   el('gf-play').addEventListener('click', () => { if (arena && fighting) { arena.set_playing(!arena.playing()); syncPlay(); } });
   el('gf-scrub').addEventListener('input', (e) => { arena?.seek(+e.target.value); shownCaption = -2; });
+  el('gf-scrub').addEventListener('pointerdown', () => { scrubbing = true; });
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture', 'blur']) el('gf-scrub').addEventListener(ev, () => { scrubbing = false; });
+  // (let go somewhere else)
+  window.addEventListener('pointerup', () => { scrubbing = false; }, true);
   el('gf-new').addEventListener('click', backToPicker);
   el('gf-share')?.addEventListener('click', shareFight);
   initFullscreen();
@@ -982,6 +1151,9 @@ function toggleFullscreen() {
 }
 
 /** One move along (or back) through the fight, paused there. */
+/** The scrub bar held by the pointer: it isn't moved to follow the fight meanwhile. */
+let scrubbing = false;
+
 function stepMove(d) {
   if (!arena || !fighting) return;
   if (arena.playing()) { arena.set_playing(false); syncPlay(); }

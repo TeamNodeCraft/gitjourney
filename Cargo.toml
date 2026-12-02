@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "web", "viz"]
+members = ["core", "web", "viz", "voice"]
 # (relax, the dev JIT, is a submodule with its own workspace: scripts/relax.sh builds it)
 exclude = ["vendor"]
 
@@ -11,3 +11,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# (the announcer's voice is all arithmetic: fast, not small)
+[profile.release.package.gitjourney-voice]
+opt-level = 3
