@@ -55,6 +55,14 @@ for g in ('female', 'male'):
         for h in ('min', 'max'):
             TARGETS.append((f'{g}-{a}-{h}height', f'{g}-{a}-averagemuscle-averageweight-{h}height'))
 
+# the face's targets (fetched into targets/face/, see scripts/makehuman_face_targets.txt), each
+# fighter's own face mixed from them (fighter_mh.rs's `face_mix`); named face/<group>/<target>
+FACE_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'makehuman_face_targets.txt')
+if os.path.exists(FACE_LIST):
+    for f in open(FACE_LIST).read().split():
+        if os.path.exists(os.path.join(SRC, 'targets', 'face', f + '.target')):
+            TARGETS.append(('face/' + f, 'face/' + f))
+
 JOINTS = []
 for side in 'LR':
     JOINTS += [

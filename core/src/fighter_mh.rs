@@ -76,11 +76,15 @@ pub struct BodyShape {
     pub african: f32,
     pub asian: f32,
     pub caucasian: f32,
+    /// the face: a seed for its own mix of MakeHuman's face targets (the nose, the mouth, the chin,
+    /// the eyes, the ears, the cheeks, the brows, the head's shape; see `face_mix`); 0 none,
+    /// MakeHuman's average face
+    pub face: u32,
 }
 
 impl Default for BodyShape {
     fn default() -> Self {
-        BodyShape { age: 25.0, gender: 0.5, muscle: 0.5, weight: 0.5, height: 0.5, african: 1.0 / 3.0, asian: 1.0 / 3.0, caucasian: 1.0 / 3.0 }
+        BodyShape { age: 25.0, gender: 0.5, muscle: 0.5, weight: 0.5, height: 0.5, african: 1.0 / 3.0, asian: 1.0 / 3.0, caucasian: 1.0 / 3.0, face: 0 }
     }
 }
 
@@ -277,7 +281,8 @@ fn mh_open_palms(verts: &mut [V3], raw_bones: &[RawBone], raw_bi: &[[u8; 4]], ra
     }
 }
 
-/// Maps one raw MakeHuman bone name to our 22-bone fighter rig.
+/// Maps one raw MakeHuman bone name to our fighter rig's: its spine (pelvis, the lumbar spine onto
+/// the abdomen, the thoracic onto the chest) and neck as a body's.
 fn mh_fold_bone(bone: &str) -> [(usize, f32); 2] {
     let side = if bone.ends_with(".L") { 0 } else { 1 };
     let name = bone.split('.').next().unwrap_or(bone);
@@ -285,7 +290,19 @@ fn mh_fold_bone(bone: &str) -> [(usize, f32); 2] {
         return [(B_HIP, 1.0), (0, 0.0)];
     }
     if bone == "spine04" {
-        return [(B_HIP, 0.5), (B_TORSO, 0.5)];
+        return [(B_BELLY, 0.65), (B_HIP, 0.35)];
+    }
+    if bone == "spine03" {
+        return [(B_BELLY, 1.0), (0, 0.0)];
+    }
+    if bone == "spine02" {
+        return [(B_TORSO, 0.6), (B_BELLY, 0.4)];
+    }
+    if bone == "neck01" {
+        return [(B_NECK, 0.5), (B_TORSO, 0.5)];
+    }
+    if bone == "neck03" {
+        return [(B_NECK, 0.5), (B_HEAD, 0.5)];
     }
     if name == "clavicle" {
         return [(B_CLAV[side], 1.0), (0, 0.0)];
@@ -293,11 +310,11 @@ fn mh_fold_bone(bone: &str) -> [(usize, f32); 2] {
     if name == "shoulder01" {
         return [(B_SCAP[side], 1.0), (0, 0.0)];
     }
-    if matches!(bone, "spine03" | "spine02" | "spine01" | "neck01") || name == "breast" {
+    if bone == "spine01" || name == "breast" {
         return [(B_TORSO, 1.0), (0, 0.0)];
     }
     if bone == "neck02" {
-        return [(B_TORSO, 0.5), (B_HEAD, 0.5)];
+        return [(B_NECK, 1.0), (0, 0.0)];
     }
     if name.starts_with("upperleg") {
         return [(B_THIGH[side], 1.0), (0, 0.0)];
@@ -764,10 +781,78 @@ fn mh_mix(mh: &MhBody, b: &BodyShape) -> Vec<(usize, f32)> {
             }
         }
     }
-    want.into_iter()
+    let mut mix: Vec<(usize, f32)> = want
+        .into_iter()
         .filter(|(_, w)| *w > 1e-4)
         .filter_map(|(name, w)| mh.targets.iter().position(|t| t.name == name).map(|k| (k, w)))
-        .collect()
+        .collect();
+    mix.extend(face_mix(mh, b.face));
+    mix
+}
+
+/// A face of its own, from `seed` (0: none): MakeHuman's face modifiers, each a set of targets
+/// (`face/<part>/<what>-<option>`: a nose's width narrower or wider, a chin's prominence, the head
+/// oval or square…), each set given one of its options, or none, by a small amount, most small,
+/// a few marked (a strong nose, wide-set eyes): everyone's features their own, none grotesque. The
+/// two sides alike (a left eye's modifier the same as the right's), a little apart, as faces are.
+fn face_mix(mh: &MhBody, seed: u32) -> Vec<(usize, f32)> {
+    if seed == 0 {
+        return Vec::new();
+    }
+    // (each modifier's options, by its name less the last part: "nose-width-decr", "nose-width-incr")
+    let mut sets: Vec<(String, Vec<usize>)> = Vec::new();
+    for (k, t) in mh.targets.iter().enumerate() {
+        let Some(rest) = t.name.strip_prefix("face/") else { continue };
+        let set = rest.rsplit_once('-').map_or(rest, |(a, _)| a).to_string();
+        match sets.iter_mut().find(|(n, _)| *n == set) {
+            Some((_, v)) => v.push(k),
+            None => sets.push((set, vec![k])),
+        }
+    }
+    let h = |s: &str, i: u32| {
+        let mut x = seed ^ 0x9E37_79B9;
+        for b in s.bytes() {
+            x = (x ^ b as u32).wrapping_mul(0x0100_0193);
+        }
+        hash(x ^ i.wrapping_mul(0x27D4_EB2F))
+    };
+    // (one or two features that make the face: a big nose, a heavy jaw, wide-set eyes, a
+    // prominent chin, full lips, strong cheekbones; a little more than the rest)
+    const DEFINING: [&str; 12] = ["nose/nose-scale", "nose/nose-nostrils-width", "nose/nose-hump", "chin/chin-prominent", "chin/chin-width", "chin/chin-bones", "mouth/mouth-lowerlip-volume", "mouth/mouth-upperlip-volume", "cheek/l-cheek-bones", "nose/nose-curve", "eyes/l-eye-eyefold-angle", "cheek/l-cheek-volume"];
+    let defining = [DEFINING[(h("defining", 1) * 12.0) as usize % 12], DEFINING[(h("defining", 2) * 12.0) as usize % 12]];
+    let mut out = Vec::new();
+    for (set, opts) in &sets {
+        // (a side's modifier given its other side's value: "eyes/r-eye-height" as "eyes/l-eye-height")
+        let both = set.replace("/r-", "/l-");
+        // (not the eyes moved or scaled in their sockets: the eyeballs are their own, and the lids
+        // would leave them)
+        if ["eyes/l-eye-trans", "eyes/l-eye-scale", "eyes/l-eye-push"].iter().any(|e| both.starts_with(e)) {
+            continue;
+        }
+        // (nor the head's own shape, size, age or place, nor the forehead's height: the skull's
+        // the body's; a face is its features. Grown, aged or reshaped, a head looks a child's or a
+        // caricature's, not another man's)
+        if ["head/", "forehead/forehead-scale-vert", "forehead/forehead-nubian"].iter().any(|e| both.starts_with(e)) {
+            continue;
+        }
+        let marked = defining.iter().any(|d| both.starts_with(d));
+        if !marked && h(&both, 1) < 0.4 {
+            continue;
+        }
+        // (how much: a little, a defining feature a little more; the head's shape barely (pushed, it's a caricature);
+        // a side a touch off the other)
+        let u = h(&both, 2);
+        let mut amount = if marked { 0.45 + 0.1 * u } else { 0.15 + 0.25 * u };
+        if both.starts_with("head/") {
+            amount = amount.min(0.2);
+        }
+        if set.contains("/r-") {
+            amount *= 0.92 + 0.16 * h(set, 4);
+        }
+        let opt = opts[(h(&both, 5) * opts.len() as f32) as usize % opts.len()];
+        out.push((opt, amount.min(1.0)));
+    }
+    out
 }
 
 /// A body's joints, its targets mixed in (see `mh_mix`).
@@ -903,6 +988,10 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
     }
     let joints = mh_joints(mh, &mix);
     let joint = |j: usize| joints[j];
+    // (the head sized by the body's own joints, without the face's: a face changes its shape, never
+    // the head's size, as moving its eyes or its crown would by the head's fit)
+    let plain = mh_joints(mh, &mh_mix(mh, &BodyShape { face: 0, ..look.body }));
+    let fat = mh_fat(mh, look);
 
     // the rig's joints, in the bind pose
     let o = |m: &M4| world(m, [0.0; 3]);
@@ -919,10 +1008,10 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
         let half = (joint(MJ_SHOULDER[0])[0] - joint(MJ_SHOULDER[1])[0]).abs() * 0.5 * s;
         let rig_half = (o(&bind[B_UPPER[0]])[2] - o(&bind[B_UPPER[1]])[2]).abs() * 0.5;
         // (the head by its eyes, onto the rig's: as tall from them to the crown as the rig's head)
-        let eyes = mid3(joint(MJ_EYE[0]), joint(MJ_EYE[1]));
+        let eyes = mid3(plain[MJ_EYE[0]], plain[MJ_EYE[1]]);
         let rig_eyes = world(&bind[B_HEAD], [0.083, 0.01, 0.0]);
         let rig_crown = world(&bind[B_HEAD], [0.0, 0.14, 0.0]);
-        let head = Fit::Head { from: eyes, to: rig_eyes, s: (rig_crown[1] - rig_eyes[1]) / (joint(MJ_CROWN)[1] - eyes[1]) };
+        let head = Fit::Head { from: eyes, to: rig_eyes, s: (rig_crown[1] - rig_eyes[1]) / (plain[MJ_CROWN][1] - eyes[1]) };
         // Align Fit::Trunk's neck seamlessly with Fit::Head at MJ_HEAD so there is zero step/overhang at the back of the head!
         let mh_head_j = joint(MJ_HEAD);
         let raw_trunk = Fit::Trunk { from: hips, to: rig_hips, s, up, wide: (rig_half / half).max(1.0), waist: joint(MJ_WAIST)[1], shoulder: shoulders[1], neck: joint(MJ_NECK)[1], head_y: mh_head_j[1], neck_dx: 0.0, neck_dy: 0.0 };
@@ -967,8 +1056,13 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
         fits.extend((0..4).map(|_| chest.clone()));
         let head = fits[B_HEAD].clone();
         fits.extend((0..5).map(|_| head.clone()));
+        // (the abdomen and the neck: placed as the trunk's, which blends into the head's up the
+        // neck already)
+        fits.extend((0..2).map(|_| chest.clone()));
         // (in the rig's bone order: hip, torso, head, then each leg's thigh, shin, foot, then each
-        // arm's upper and fore, then the collarbones, then the shoulder blades)
+        // arm's upper and fore, then the collarbones, then the shoulder blades, the face's bones,
+        // the abdomen, the neck)
+        debug_assert_eq!(fits.len(), BONES);
         fits
     };
     let fit_of = |bone: usize| -> &Fit { &fits[bone] };
@@ -985,7 +1079,7 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
                     pos = add3(pos, mul3(fit_of(bs[k] as usize).apply(p), ws[k] as f32 / 255.0));
                 }
             }
-            SkinVert { pos, nor: [0.0; 3], col: [0.0; 4], bones: bs.map(|b| b as f32), weights: ws.map(|w| w as f32 / 255.0), corr: NO_CORR }
+            SkinVert { pos, nor: [0.0; 3], col: [0.0; 4], bones: bs.map(|b| b as f32), weights: ws.map(|w| w as f32 / 255.0), corr: NO_CORR, fold: [fat[i], 0.0, 0.0, 0.0] }
         })
         .collect();
 
@@ -1047,7 +1141,7 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
         let musc = look.body.muscle.clamp(0.3, 1.0);
         for v in out.iter_mut() {
             let tw = (0..4)
-                .filter(|&k| matches!(v.bones[k] as usize, B_TORSO | B_HIP | 13 | 14 | 15 | 16))
+                .filter(|&k| matches!(v.bones[k] as usize, B_TORSO | B_BELLY | B_HIP | 13 | 14 | 15 | 16))
                 .map(|k| v.weights[k])
                 .sum::<f32>();
             if tw < 0.5 {
@@ -1179,7 +1273,7 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
                     .map(|k| v.weights[k])
                     .sum();
                 let wt: f32 = (0..4)
-                    .filter(|&k| v.bones[k] as usize == B_TORSO || B_SCAP.contains(&(v.bones[k] as usize)) || B_CLAV.contains(&(v.bones[k] as usize)))
+                    .filter(|&k| matches!(v.bones[k] as usize, B_TORSO | B_BELLY) || B_SCAP.contains(&(v.bones[k] as usize)) || B_CLAV.contains(&(v.bones[k] as usize)))
                     .map(|k| v.weights[k])
                     .sum();
                 if wu > 0.05 && wt > 0.05 { (wu.min(wt) * 2.0).clamp(0.0, 1.0) } else { 0.0 }
@@ -1353,6 +1447,8 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
                     bones: bs.map(|b| b as f32),
                     weights: ws.map(|ww| ww as f32 / 255.0),
                     corr: NO_CORR,
+                    // (the cloth over the body moves with its flesh: its fat, the body's under it)
+                    fold: [(0..3).map(|m| fat[r[m] as usize] * w[m]).sum::<f32>().max(0.0), 0.0, 0.0, 0.0],
                 });
             }
             let mut pidx: Vec<u32> = Vec::with_capacity(px.tris.len() * 3);
@@ -1470,7 +1566,7 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
                     c = c.map(|v| (v * 1.9).min(0.8));
                 }
             }
-            mouth.0.push(SkinVert { pos, nor: [0.0; 3], col: [c[0], c[1], c[2], M_SKIN], bones: [bone as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0], corr: NO_CORR });
+            mouth.0.push(SkinVert { pos, nor: [0.0; 3], col: [c[0], c[1], c[2], M_SKIN], bones: [bone as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0], corr: NO_CORR, fold: NO_FOLD });
         }
         for t in &px.tris {
             let [a, b, c] = t.map(|i| first as usize + i as usize);
@@ -1568,7 +1664,7 @@ fn corrective_shapes(verts: &mut [SkinVert], bind: &[M4; BONES]) {
             }
         }
         // Torso anatomical muscle groups (in B_TORSO frame): pecs, lats, 6-pack abs, obliques, traps, breathing
-        if on(v, &[B_TORSO, B_HIP, B_CLAV[0], B_CLAV[1], B_SCAP[0], B_SCAP[1]]) > 0.55 {
+        if on(v, &[B_TORSO, B_BELLY, B_HIP, B_CLAV[0], B_CLAV[1], B_SCAP[0], B_SCAP[1]]) > 0.55 {
             let qt = world(&inv[B_TORSO], v.pos);
             let az = qt[2].abs();
             let side_i = if qt[2] < 0.0 { 0usize } else { 1usize };
@@ -1752,6 +1848,7 @@ fn mh_generate_hair(
             bones: head_bones,
             weights: head_weights,
             corr: NO_CORR,
+            fold: NO_FOLD,
         });
     }
     for t in indices.chunks(3) {
@@ -1810,6 +1907,7 @@ fn mh_generate_hair(
                     bones: head_bones,
                     weights: head_weights,
                     corr: NO_CORR,
+                    fold: NO_FOLD,
                 });
             }
         }
@@ -1935,9 +2033,25 @@ fn mh_generate_hair(
                 let side = az.sin().signum();
                 let el = 0.45 + 0.55 * (i % 2) as f32;
                 let p0 = skull_pt(az, el, 0.004);
-                let drop = 0.14 + 0.07 * (1.0 - az.cos().max(0.0));
+                let front = az.cos();
+                if front > 0.35 {
+                    // (over the forehead: a fringe swept aside from the parting, over the temple,
+                    // never down over the eyes; it ends above the brows)
+                    let p1 = add3(skull_pt(az + side * 0.45, (el - 0.12).max(0.3), 0.016), [0.0, -0.01, side * 0.012]);
+                    let p2 = add3(skull_pt(az + side * 0.95, 0.28, 0.02), [-0.01, -0.012, side * 0.02]);
+                    let p2 = [p2[0], p2[1].max(0.078), p2[2]];
+                    push_lock(p0, p1, p2, 0.021 + 0.005 * hval(i * 5), 0.012, 0.85 + 0.25 * hval(i * 11));
+                    continue;
+                }
+                let drop = 0.14 + 0.07 * (1.0 - front.max(0.0));
                 let p1 = add3(skull_pt(az, (el - 0.35).max(-0.1), 0.022), [-0.018, -drop * 0.35, side * 0.015]);
-                let p2 = add3(p1, [-0.028, -drop * 0.72, side * 0.012 + (hval(i * 7) - 0.5) * 0.018]);
+                // (the locks by the temples hang outside the face, whatever its width: out past the
+                // cheeks, and back of the eyes)
+                let mut p2 = add3(p1, [-0.028, -drop * 0.72, side * 0.012 + (hval(i * 7) - 0.5) * 0.018]);
+                if front > -0.3 {
+                    p2[2] = side * p2[2].abs().max(0.092 * skull_k[2]);
+                    p2[0] = p2[0].min(0.035);
+                }
                 push_lock(p0, p1, p2, 0.023 + 0.006 * hval(i * 5), 0.011, 0.85 + 0.25 * hval(i * 11));
             }
         }
@@ -2168,7 +2282,7 @@ fn drape_solve(verts: &mut [SkinVert], at: &[u32], tris: &[[u32; 3]], edge: &[bo
         // the pecs as the arms come up, and in the guard a top grew little breasts)
         let main = v.bones[0] as usize;
         let shoulder = (1.5..=3.5).contains(&v.corr[3]);
-        if !(0.0..=7.5).contains(&v.corr[3]) || (shoulder && (main == B_TORSO || main == B_HIP)) {
+        if !(0.0..=7.5).contains(&v.corr[3]) || (shoulder && matches!(main, B_TORSO | B_BELLY | B_HIP)) {
             v.corr = NO_CORR;
         }
     }
@@ -2239,7 +2353,7 @@ fn mh_mouth(verts: &mut Vec<SkinVert>, indices: &mut Vec<u32>, marks: &[u8], bar
         } else {
             ([B_HEAD as f32, B_JAW as f32, 0.0, 0.0], [1.0 - jaw, jaw, 0.0, 0.0])
         };
-        verts.push(SkinVert { pos: to_rig(q), nor: dir(n), col: [col[0], col[1], col[2], M_SKIN + 0.5 * (1.0 - ao).clamp(0.0, 0.98)], bones, weights, corr: NO_CORR });
+        verts.push(SkinVert { pos: to_rig(q), nor: dir(n), col: [col[0], col[1], col[2], M_SKIN + 0.5 * (1.0 - ao).clamp(0.0, 0.98)], bones, weights, corr: NO_CORR, fold: NO_FOLD });
         (verts.len() - 1) as u32
     };
     let quad = |indices: &mut Vec<u32>, a: u32, b: u32, c: u32, d: u32| indices.extend_from_slice(&[a, b, c, a, c, d]);
@@ -2295,7 +2409,7 @@ fn mh_mouth(verts: &mut Vec<SkinVert>, indices: &mut Vec<u32>, marks: &[u8], bar
         for v in &verts[..bare] {
             let q = world(&head_inv, v.pos);
             if q[0] > 0.03 && q[1] > -0.11 && q[1] < -0.03 && q[2].abs() < 0.05 {
-                let torso: f32 = (0..4).filter(|&k| v.bones[k] as usize == B_TORSO).map(|k| v.weights[k]).sum();
+                let torso: f32 = (0..4).filter(|&k| matches!(v.bones[k] as usize, B_TORSO | B_BELLY)).map(|k| v.weights[k]).sum();
                 let key = format!("torso {:.1}, x {:.2}", torso, (q[0] * 50.0).round() / 50.0);
                 *skin_by.entry(key).or_default() += 1;
             }
@@ -2313,11 +2427,85 @@ fn mh_mouth(verts: &mut Vec<SkinVert>, indices: &mut Vec<u32>, marks: &[u8], bar
     indices.extend(mi.into_iter().map(|i| first + i));
 }
 
+/// How much fat each of MakeHuman's vertices carries on this body (0..1): where its heavier body
+/// (its maximum weight's target, for their gender) puts on the most, by how much it's put on there
+/// (the most anywhere: 1), times how heavy they are (their weight slider: a lean fighter's little).
+fn mh_fat(mh: &MhBody, look: &Look) -> Vec<f32> {
+    let mut fat = vec![0.0f32; mh.verts.len()];
+    let g = if look.body.gender >= 0.5 { "male" } else { "female" };
+    let name = format!("universal-{g}-young-averagemuscle-maxweight");
+    let Some(t) = mh.targets.iter().find(|t| t.name == name) else { return fat };
+    let mut most = 0.0f32;
+    for &(i, d) in &t.moves {
+        let l = len3(d);
+        fat[i as usize] = l;
+        most = most.max(l);
+    }
+    // (a lean fighter, 0.36 on the slider, a little; an average one, 0.5, a fair amount; heavy, all)
+    let heavy = (0.25 + 2.0 * (look.body.weight - 0.4)).clamp(0.08, 1.0);
+    let k = heavy / most.max(1e-6);
+    for f in &mut fat {
+        *f = (*f * k).min(1.0);
+    }
+    fat
+}
+
+/// Each vertex's crease (see SkinVert's `fold`): the nearest of the joints whose bend folds skin the
+/// correctives don't (the belly bent forward or arched back, the chin down or the head back), or
+/// that rolls fat out either side of its crease (the elbows, the knees, the groin): which joint,
+/// how far along from its crease, and how far on the bend's inside (the side it closes on).
+fn fold_shapes(verts: &mut [SkinVert], bind: &[M4; BONES]) {
+    let o = |m: &M4, p: V3| world(m, p);
+    // (code, the bones it's between, the crease's point, the way along (from the crease towards
+    // the far bone), the bend's inside, how far it reaches)
+    let mut joints: Vec<(f32, Vec<usize>, V3, V3, V3, f32)> = vec![
+        (1.0, vec![B_HIP, B_BELLY, B_TORSO], o(&bind[B_BELLY], [0.0, 0.12, 0.0]), [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 0.16),
+        (2.0, vec![B_NECK, B_TORSO, B_HEAD], o(&bind[B_NECK], [0.03, SKULL - 0.04, 0.0]), [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 0.07),
+    ];
+    for i in 0..2 {
+        joints.push((3.0 + i as f32, vec![B_UPPER[i], B_FORE[i]], o(&bind[B_FORE[i]], [0.0; 3]), [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], 0.12));
+        joints.push((5.0 + i as f32, vec![B_THIGH[i], B_SHIN[i]], o(&bind[B_SHIN[i]], [0.0; 3]), [0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], 0.12));
+        joints.push((7.0 + i as f32, vec![B_HIP, B_BELLY, B_THIGH[i]], o(&bind[B_THIGH[i]], [0.0, -0.02, 0.0]), [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], 0.12));
+    }
+    for v in verts.iter_mut() {
+        let on = |bones: &[usize]| (0..4).filter(|&k| bones.contains(&(v.bones[k] as usize))).map(|k| v.weights[k]).sum::<f32>();
+        let mut best: Option<(f32, f32, f32, f32)> = None;
+        for (code, bones, at, along, inside, reach) in &joints {
+            if on(bones) < 0.6 {
+                continue;
+            }
+            // (the neck's only for the neck, not the face; the groin's only its own side)
+            if *code == 2.0 && on(&[B_NECK]) < 0.15 {
+                continue;
+            }
+            if (*code == 7.0 || *code == 8.0) && on(&[B_THIGH[(*code as usize - 7) % 2]]) < 0.05 {
+                continue;
+            }
+            let d = sub(v.pos, *at);
+            let z = dot3(d, *along);
+            if z.abs() > *reach {
+                continue;
+            }
+            // (how far round on the inside: its normal towards the inside, and it isn't off to the
+            // side of the joint, as the arm is beside the belly)
+            let side = (dot3(v.nor, *inside) * 1.6).clamp(-1.0, 1.0);
+            if best.is_none_or(|b| z.abs() < b.2.abs()) {
+                best = Some((v.fold[0], *code, z, side));
+            }
+        }
+        if let Some((f, code, z, side)) = best {
+            v.fold = [f, code, z, side];
+        }
+    }
+}
+
 fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], hair: Parts, prim: &dyn Fn((usize, Shape, V3, f32)) -> Prim) -> SkinMesh {
     let (mut skin, indices, neck, mouth, mut gi_proxies) = mh_skin(mh, look, bind);
     corrective_shapes(&mut skin, bind);
+    fold_shapes(&mut skin, bind);
     for (gv, _) in &mut gi_proxies {
         corrective_shapes(gv, bind);
+        fold_shapes(gv, bind);
     }
     let use_cc0_gi = matches!(if look.agent { 99 } else { look.outfit }, 0 | 1) && !gi_proxies.is_empty();
     let o = |m: &M4| world(m, [0.0; 3]);
@@ -2356,7 +2544,7 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
             .iter()
             .map(|v| {
                 let main = v.bones[0] as usize;
-                let legs = main == B_HIP || B_THIGH.contains(&main) || B_SHIN.contains(&main) || (main == B_TORSO && v.pos[1] < waist_top);
+                let legs = main == B_HIP || B_THIGH.contains(&main) || B_SHIN.contains(&main) || (matches!(main, B_TORSO | B_BELLY) && v.pos[1] < waist_top);
                 if !legs || v.pos[1] >= waist_top || v.pos[1] <= b.hem || B_FOOT.contains(&main) {
                     return None;
                 }
@@ -2388,7 +2576,7 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
             .map(|v| {
                 let main = v.bones[0] as usize;
                 let arm = (0..4).filter(|&k| B_UPPER.contains(&(v.bones[k] as usize)) || B_FORE.contains(&(v.bones[k] as usize))).map(|k| v.weights[k]).sum::<f32>();
-                let body = matches!(main, B_HIP | B_TORSO) || B_UPPER.contains(&main) || B_FORE.contains(&main) || B_CLAV.contains(&main) || B_SCAP.contains(&main);
+                let body = matches!(main, B_HIP | B_TORSO | B_BELLY | B_NECK) || B_UPPER.contains(&main) || B_FORE.contains(&main) || B_CLAV.contains(&main) || B_SCAP.contains(&main);
                 // Measure distance down the arm in the arm's own A-pose bone frame (-y runs down the arm)
                 let side_i = if v.pos[2] < 0.0 { 0usize } else { 1usize };
                 let arm_q = world(&up_inv[side_i], v.pos);
@@ -2451,7 +2639,7 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
             let in_shoe = shod && (B_FOOT.contains(&main) || (B_SHIN.contains(&main) && v.pos[1] < ankle + 0.025));
             let in_cc0_gi = if use_cc0_gi {
                 let is_leg = main == B_HIP || B_THIGH.contains(&main) || (B_SHIN.contains(&main) && v.pos[1] > ankle + 0.08);
-                let is_torso = (main == B_TORSO || B_CLAV.contains(&main) || B_SCAP.contains(&main)) && v.pos[1] < neck[1] - 0.015;
+                let is_torso = (matches!(main, B_TORSO | B_BELLY | B_NECK) || B_CLAV.contains(&main) || B_SCAP.contains(&main)) && v.pos[1] < neck[1] - 0.015;
                 let is_arm = if B_UPPER.contains(&main) || B_FORE.contains(&main) {
                     let side_i = if v.pos[2] < 0.0 { 0usize } else { 1usize };
                     -world(&up_inv_cc0[side_i], v.pos)[1] < if outfit == 0 { GI_SHORT_SLEEVE - 0.03 } else { 0.50 }
@@ -2714,7 +2902,7 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                 let sign = if agree < 0.0 { -1.0 } else { 1.0 };
                 let torso_only = |i: usize| {
                     let v = &out.verts[i];
-                    (0..4).filter(|&k| { let b = v.bones[k] as usize; b == B_TORSO || b == B_HIP }).map(|k| v.weights[k]).sum::<f32>() > 0.92
+                    (0..4).filter(|&k| { let b = v.bones[k] as usize; b == B_TORSO || b == B_BELLY || b == B_HIP }).map(|k| v.weights[k]).sum::<f32>() > 0.92
                 };
                 let lift: Vec<usize> = (0..bare).filter(|&i| at[i] != u32::MAX && !edge[i] && !near[i].is_empty() && torso_only(i)).collect();
                 let dir: Vec<V3> = (0..bare).map(|i| mul3(norm(n0[i]), sign)).collect();
@@ -2915,6 +3103,7 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                         bones: src.bones,
                         weights: src.weights,
                         corr: src.corr,
+                        fold: src.fold,
                     });
                 }
             }

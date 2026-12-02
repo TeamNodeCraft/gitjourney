@@ -30,6 +30,12 @@ for g in female male; do
     done
   done
 done
+# the face's targets (nose, mouth, chin, eyes, ears, cheeks, brows, forehead, head shape), each
+# fighter's own face mixed from them: the list from MakeHuman's modeling_modifiers.json
+while read -r f; do
+  mkdir -p "$D/targets/face/$(dirname "$f")"
+  get "makehuman/data/targets/$f.target" "$D/targets/face/$f.target"
+done < scripts/makehuman_face_targets.txt
 get LICENSE.md "$D/LICENSE.md"
 # MakeHuman's own teeth and tongue (CC0), from its system assets pack: just their files, read out of
 # the 281 MB zip by range requests (their textures are read only by the bake, for the vertices'

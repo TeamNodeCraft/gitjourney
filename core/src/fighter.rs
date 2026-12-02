@@ -2692,7 +2692,7 @@ pub struct Look {
 /// A fighter's body on MakeHuman's sliders, before their own age, muscle, weight and height: the
 /// gender slider at male for everyone (one build for all: no one's gender is guessed from their name),
 /// muscle and weight above average, MakeHuman's own ethnic mix.
-pub const FIGHTER_BODY: BodyShape = BodyShape { age: 25.0, gender: 1.0, muscle: 0.9, weight: 0.6, height: 0.5, african: 1.0 / 3.0, asian: 1.0 / 3.0, caucasian: 1.0 / 3.0 };
+pub const FIGHTER_BODY: BodyShape = BodyShape { age: 25.0, gender: 1.0, muscle: 0.9, weight: 0.6, height: 0.5, african: 1.0 / 3.0, asian: 1.0 / 3.0, caucasian: 1.0 / 3.0, face: 0 };
 
 /// the slots' own colours, for the headbands, gloves and effects: Player 1 blue, Player 2 orange
 const ACCENTS: [V3; 2] = [[0.2, 0.55, 1.0], [1.0, 0.42, 0.08]];
@@ -2863,6 +2863,13 @@ pub fn look_for(name: &str, slot: usize) -> Look {
             muscle: 0.88 + pick(26) * 0.12,
             weight: 0.36 + ((bulk - 0.86) / 0.3).clamp(0.0, 1.0) * 0.32,
             height: 0.3 + ((height - 0.91) / 0.17).clamp(0.0, 1.0) * 0.4,
+            // (each face its own: MakeHuman's ethnic mix at random, not from the name's look or
+            // the skin's colour, and a mix of its face modifiers, see `face_mix`)
+            // (one of them usually leading: an even mix of the three is everyone's average face)
+            african: 0.2 + pick(31).powf(1.5),
+            asian: 0.2 + pick(32).powf(1.5),
+            caucasian: 0.2 + pick(33).powf(1.5),
+            face: 1 + (h ^ 0x5EED_FACE) % 0xFFFF_FFFE,
             ..FIGHTER_BODY
         },
         moves: choose(28, MOVES as usize) as u8,
@@ -2888,6 +2895,74 @@ struct Opts {
     mirror: bool,
     /// 0 = closed fist, 1 = open splayed hands with palms facing forward (Force Push / energy blasts)
     palm: f32,
+    /// the fat's jiggle, each region's offset in its bone's own frame (the belly's, then each
+    /// thigh's; see `Jiggle`)
+    jiggle: [V3; 3],
+}
+
+/// Fat jiggling: a region's flesh (the belly, a thigh) on a damped spring to the bone it rides on,
+/// lagging as the body speeds up, stops and lands, swinging back and settling: how far it's off
+/// now (in the world), how fast it's going, and where the bone's point was and how fast it went
+/// last frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Jiggle {
+    off: V3,
+    vel: V3,
+    last: Option<(V3, V3)>,
+}
+
+impl Jiggle {
+    /// A frame of `dt` with the bone's point now at `at`: its spring (`hz`, `damp` of critical)
+    /// pulled by how the point sped up. A jump (the scrubber, a cut) starts it still.
+    fn step(&mut self, at: V3, dt: f32, hz: f32, damp: f32) -> V3 {
+        if dt <= 0.0 {
+            return self.off;
+        }
+        let Some((p0, v0)) = self.last else {
+            self.last = Some((at, [0.0; 3]));
+            return self.off;
+        };
+        let v = mul3(sub(at, p0), 1.0 / dt);
+        if len3(v) > 12.0 {
+            *self = Jiggle { last: Some((at, [0.0; 3])), ..Default::default() };
+            return self.off;
+        }
+        let acc = mul3(sub(v, v0), 1.0 / dt);
+        self.last = Some((at, v));
+        let w = 2.0 * PI * hz;
+        // (a few small steps: stiff springs and a long frame)
+        let n = (dt / (1.0 / 240.0)).ceil().clamp(1.0, 8.0) as usize;
+        let h = dt / n as f32;
+        for _ in 0..n {
+            let a = sub(sub(mul3(self.off, -w * w), mul3(self.vel, 2.0 * damp * w)), acc);
+            self.vel = add3(self.vel, mul3(a, h));
+            self.off = add3(self.off, mul3(self.vel, h));
+        }
+        // (flesh only goes so far)
+        let l = len3(self.off);
+        if l > 0.04 {
+            self.off = mul3(self.off, 0.04 / l);
+            self.vel = mul3(self.vel, 0.5);
+        }
+        self.off
+    }
+}
+
+/// The flesh's activations, sent in the fighter's FLESH_SLOT: 0 the belly bent forward (leaning in,
+/// crouching), 1 the back arched (leaning back), 2 the chin down, 3 the head back; then the fat's
+/// jiggle, each region's offset in its bone's frame (4-6 the belly's, 8-10 the left thigh's, 12-14
+/// the right's).
+fn flesh(p: &Pose, jiggle: &[V3; 3]) -> M4 {
+    let c = |v: f32| v.clamp(0.0, 1.0);
+    let mut d = [0.0f32; 16];
+    d[0] = c(p[LEAN] * 1.5 + p[CROUCH] * 0.9);
+    d[1] = c(-p[LEAN] * 1.8);
+    d[2] = c(-p[NOD] * 2.2);
+    d[3] = c(p[NOD] * 2.2);
+    for (k, j) in jiggle.iter().enumerate() {
+        d[4 + 4 * k..7 + 4 * k].copy_from_slice(j);
+    }
+    d
 }
 
 /// A fighter's skeleton in the pose: the frames the body parts hang from (in the world). Each limb
@@ -2918,6 +2993,16 @@ struct Rig {
 /// as an athletic person's are).
 pub const SHOULDER: f32 = 0.25;
 
+/// Where the chest bends on the abdomen (above the hip, the bottom of the ribs), and how much of a
+/// lean and of a twist the abdomen takes
+const RIBS: f32 = 0.2;
+const BELLY_SHARE: f32 = 0.45;
+const BELLY_TWIST: f32 = 0.4;
+/// Where the head nods on the neck (above the hip: the base of the skull), and how much of a nod,
+/// turn or tilt the neck takes
+const SKULL: f32 = NECK + 0.08;
+const NECK_SHARE: f32 = 0.4;
+
 fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
     let alive = 1.0 - pose[FALL].abs().min(1.0);
     let bob = ((rig_time * 2.1).sin() * 0.011 + (rig_time * 4.2 + 0.7).sin() * 0.005) * alive;
@@ -2932,12 +3017,20 @@ fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
     let hip = tr(&root, 0.0, hip_y, 0.0);
     // Subtle organic breathing lift + pelvic counter-tilt into torso
     let breath = (rig_time * 1.85).sin() * 0.012 * alive;
-    let torso = ry(&rz(&hip, -pose[LEAN] - breath), pose[TWIST]);
+    // (the spine bends through the back: the abdomen, at the pelvis, takes part of the lean and the
+    // twist; the chest, at the bottom of the ribs, the rest)
+    let (lean, twist) = (-pose[LEAN] - breath, pose[TWIST]);
+    let belly = ry(&rz(&hip, lean * BELLY_SHARE), twist * BELLY_TWIST);
+    let torso = tr(&ry(&rz(&tr(&belly, 0.0, RIBS, 0.0), lean * (1.0 - BELLY_SHARE)), twist * (1.0 - BELLY_TWIST)), 0.0, -RIBS, 0.0);
     let mut b = [I4; BONES];
     b[B_HIP] = hip;
+    b[B_BELLY] = belly;
     b[B_TORSO] = torso;
-    // (the head turns, nods and tilts at the neck, a little below it)
-    let head = tr(&rx(&rz(&ry(&tr(&torso, 0.0, NECK, 0.0), pose[TURN]), pose[NOD]), -pose[TILT]), 0.03, 0.84 - NECK, 0.0);
+    // (the head turns, nods and tilts through the neck: the neck, at its base, takes part; the
+    // head, at the top of it, the rest)
+    let neck = tr(&rx(&rz(&ry(&tr(&torso, 0.0, NECK, 0.0), pose[TURN] * NECK_SHARE), pose[NOD] * NECK_SHARE), -pose[TILT] * NECK_SHARE), 0.0, -NECK, 0.0);
+    b[B_NECK] = neck;
+    let head = tr(&rx(&rz(&ry(&tr(&neck, 0.0, SKULL, 0.0), pose[TURN] * (1.0 - NECK_SHARE)), pose[NOD] * (1.0 - NECK_SHARE)), -pose[TILT] * (1.0 - NECK_SHARE)), 0.03, 0.84 - SKULL, 0.0);
     b[B_HEAD] = head;
     // (the face: the jaw dropping about its hinge, below the ears; the mouth's corners up and back
     // (a smile) or down and out (a grimace); the brows up, or down and in (knitted))
@@ -3249,6 +3342,8 @@ fn draw_fighter(s: &mut Scene, k: usize, spot: &Spot, pose: &Pose, o: &Opts, loo
             }
             // (and how far each joint/muscle group that drives a GPU blend shape is active)
             s.bones[k * BONE_SLOTS + CORR_SLOT] = drivers(pose, o.palm, o.time);
+            // (and the flesh: the folds the correctives don't make, and the fat's jiggle)
+            s.bones[k * BONE_SLOTS + FLESH_SLOT] = flesh(pose, &o.jiggle);
             s.skins.push((k, Part { m: r.place, color: [dim, dim, dim, 1.0], p: [o.glow + o.flash, 0.0, 0.0, (k * BONE_SLOTS) as f32] }));
         }
     }
@@ -4292,6 +4387,8 @@ pub struct Game {
     head: [(f32, f32); MAX_FIGHTERS],
     /// each fighter's face now (the jaw, the smile, the brows), easing towards how they feel
     face: [[f32; 3]; MAX_FIGHTERS],
+    /// each fighter's fat, jiggling: the belly and each thigh, a spring each (see `Jiggle`)
+    jiggle: [[Jiggle; 3]; MAX_FIGHTERS],
     /// the cinematic camera now (its turn round, its height, how much nearer, where along the line
     /// it looks), easing from shot to shot; and when someone last turned the camera themselves
     cine: [f32; 4],
@@ -4349,7 +4446,7 @@ pub struct Hud<'a> {
 
 impl Game {
     pub fn new() -> Game {
-        Game { hist: History::default(), body_shapes: HashMap::new(), look_names: Default::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, replay: None, rcam: None, intro: false, intro_t: 0.0, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0), (0.0, ROPES[0][0], 0.0), (0.0, ROPES[1][0], 0.0)], last_z: [0.0, 0.0, ROPES[0][1], ROPES[1][1]], head: [(0.0, 0.0); MAX_FIGHTERS], face: [[0.0; 3]; MAX_FIGHTERS], cine: [0.0; 4], user_at: f64::NEG_INFINITY, last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: [LOOKS[0], LOOKS[1], LOOKS[0], LOOKS[1]], bodies: Vec::new(), cloth: Default::default(), battles: Vec::new(), battles_at: usize::MAX, lanes: [0, 1], anchor: START_ANCHORS, anchor_at: usize::MAX, scene: Scene::default() }
+        Game { hist: History::default(), body_shapes: HashMap::new(), look_names: Default::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, replay: None, rcam: None, intro: false, intro_t: 0.0, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0), (0.0, ROPES[0][0], 0.0), (0.0, ROPES[1][0], 0.0)], last_z: [0.0, 0.0, ROPES[0][1], ROPES[1][1]], head: [(0.0, 0.0); MAX_FIGHTERS], face: [[0.0; 3]; MAX_FIGHTERS], jiggle: Default::default(), cine: [0.0; 4], user_at: f64::NEG_INFINITY, last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: [LOOKS[0], LOOKS[1], LOOKS[0], LOOKS[1]], bodies: Vec::new(), cloth: Default::default(), battles: Vec::new(), battles_at: usize::MAX, lanes: [0, 1], anchor: START_ANCHORS, anchor_at: usize::MAX, scene: Scene::default() }
     }
 
     pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
@@ -4471,7 +4568,8 @@ impl Game {
     pub fn look_of(&self, name: &str, slot: usize) -> Look {
         let mut l = look_for(name, slot);
         if let Some(b) = self.body_shapes.get(&name.trim().to_lowercase()) {
-            l.body = *b;
+            // (the sliders set; the face still their own)
+            l.body = BodyShape { face: l.body.face, ..*b };
         }
         if let Some(i) = self.hist.author_index(name) {
             l.style = self.hist.style_of(i);
@@ -6059,7 +6157,22 @@ impl Game {
         }
         sc_.env.ground[3] = time;
         for k in (0..MAX_FIGHTERS).filter(|&k| shown[k]) {
-            let o = Opts { glow: rglow[k], flash: rflash[k], time: time + k as f32 * 1.7, mirror: false, palm: rpalm[k] };
+            // (the fat's jiggle: each region's spring pulled by how its bone's point moves in the
+            // world, then put in the bone's own frame for the GPU; slowed with the replay)
+            let o = Opts { glow: rglow[k], flash: rflash[k], time: time + k as f32 * 1.7, mirror: false, palm: rpalm[k], jiggle: [[0.0; 3]; 3] };
+            let look = &self.looks[k];
+            let r = rig(&spots[k], &rpose[k], &o, if look.elite { 1.05 } else { look.height });
+            let jdt = self.last_dt.max(0.0) * self.speed as f32;
+            let regions = [(B_BELLY, [0.09, 0.1, 0.0], 3.2, 0.22), (B_THIGH[0], [0.02, -0.16, 0.0], 4.5, 0.3), (B_THIGH[1], [0.02, -0.16, 0.0], 4.5, 0.3)];
+            let mut jiggle = [[0.0f32; 3]; 3];
+            for (j, &(bone, pt, hz, damp)) in regions.iter().enumerate() {
+                let m = mul(&r.place, &r.local[bone]);
+                let at = world(&m, pt);
+                let off = self.jiggle[k][j].step(at, jdt, hz, damp);
+                let inv = invert(&m);
+                jiggle[j] = sub(world(&inv, add3(at, off)), world(&inv, at));
+            }
+            let o = Opts { jiggle, ..o };
             draw_fighter(sc_, k, &spots[k], &rpose[k], &o, &self.looks[k]);
             draw_fighter(sc_, k, &spots[k], &rpose[k], &Opts { mirror: true, ..o }, &self.looks[k]);
         }
@@ -7233,6 +7346,136 @@ include!("fighter_mh.rs");
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_spine_bends_through_the_back_and_the_neck() {
+        with_makehuman();
+        let mut look = look_for("Ann Lee", 0);
+        look.robot = false;
+        look.elite = false;
+        let m = human_mesh(&look);
+        let on = |bone: usize| m.verts.iter().filter(|v| (0..4).any(|k| v.bones[k] as usize == bone && v.weights[k] > 0.3)).count();
+        assert!(on(B_BELLY) > 300, "the abdomen carries its skin: {}", on(B_BELLY));
+        assert!(on(B_NECK) > 100, "the neck carries its skin: {}", on(B_NECK));
+        // (a lean forward: the abdomen turns part way, the chest the rest; the head's top the same
+        // place as one hinge would put it, near enough)
+        let mut p = STANCE;
+        p[LEAN] = 0.6;
+        let b = rig_bones(&p, 0.0, 1.0);
+        let ang = |m: &M4| m[1].atan2(m[0]);
+        let (belly, chest) = (ang(&b[B_BELLY]), ang(&b[B_TORSO]));
+        assert!(belly.abs() > 0.1 && chest.abs() > belly.abs(), "the bend shared: abdomen {belly}, chest {chest}");
+        // (a nod: the neck takes part, the head more)
+        let mut p = STANCE;
+        p[NOD] = 0.5;
+        let b = rig_bones(&p, 0.0, 1.0);
+        let r = rig_bones(&STANCE, 0.0, 1.0);
+        let turned = |a: &M4, z: &M4| (ang(a) - ang(z)).abs();
+        assert!(turned(&b[B_NECK], &r[B_NECK]) > 0.05 && turned(&b[B_HEAD], &r[B_HEAD]) > turned(&b[B_NECK], &r[B_NECK]));
+    }
+
+    #[test]
+    fn flesh_folds_carries_fat_and_jiggles() {
+        with_makehuman();
+        let mut look = look_for("Ann Lee", 0);
+        look.robot = false;
+        look.elite = false;
+        let lean = human_mesh(&Look { body: BodyShape { weight: 0.36, ..look.body }, ..look });
+        let heavy = human_mesh(&Look { body: BodyShape { weight: 0.95, ..look.body }, ..look });
+        let fat = |m: &SkinMesh| m.verts.iter().map(|v| v.fold[0]).sum::<f32>() / m.verts.len() as f32;
+        assert!(fat(&heavy) > 2.0 * fat(&lean), "a heavy body carries more fat: {} vs {}", fat(&heavy), fat(&lean));
+        assert!(heavy.verts.iter().all(|v| (0.0..=1.0).contains(&v.fold[0])));
+        // (every crease has skin on it: the belly, the neck, each elbow, knee and groin)
+        for code in 1..=8 {
+            let n = heavy.verts.iter().filter(|v| v.fold[1] as i32 == code).count();
+            assert!(n > 20, "crease {code} has {n} vertices");
+        }
+        // (the inside of a bend: the elbow's at the front, the knee's at the back)
+        let inside = |code: i32| {
+            let vs: Vec<_> = heavy.verts.iter().filter(|v| v.fold[1] as i32 == code && v.fold[2].abs() < 0.03).collect();
+            vs.iter().map(|v| v.fold[3]).sum::<f32>() / vs.len().max(1) as f32
+        };
+        assert!(inside(3).abs() < 0.6, "elbow creases both sides about evenly {}", inside(3));
+        // (a jiggle: a sudden stop throws the belly on, it swings back and settles)
+        let mut j = Jiggle::default();
+        let dt = 1.0 / 60.0;
+        let mut x = 0.0f32;
+        let mut most = 0.0f32;
+        for f in 0..240 {
+            if f < 30 {
+                x += 2.0 * dt;
+            }
+            let o = j.step([x, 1.0, 0.0], dt, 3.2, 0.22);
+            most = most.max(o[0].abs());
+        }
+        assert!(most > 0.003 && most <= 0.04, "the belly swung {most}");
+        assert!(len3(j.off) < 0.002, "and settled: {:?}", j.off);
+        // (the flesh slot: the belly bent forward leaning in, the chin down nodding)
+        let mut p = STANCE;
+        p[LEAN] = 0.5;
+        p[NOD] = -0.3;
+        let f = flesh(&p, &[[0.0; 3]; 3]);
+        assert!(f[0] > 0.5 && f[1] == 0.0 && f[2] > 0.5 && f[3] == 0.0, "{f:?}");
+    }
+
+    #[test]
+    fn every_face_is_its_own() {
+        with_makehuman();
+        let mh = MH_BODY.with(|b| b.borrow().clone()).unwrap();
+        let faces = mh.targets.iter().filter(|t| t.name.starts_with("face/")).count();
+        assert!(faces > 200, "the face's targets baked: {faces}");
+        let (a, b) = (face_mix(&mh, 7), face_mix(&mh, 8));
+        assert!(a.len() > 30 && b.len() > 30, "most modifiers used: {} {}", a.len(), b.len());
+        assert_ne!(a, b, "two faces differ");
+        assert!(a.iter().all(|(_, w)| *w > 0.0 && *w <= 1.0), "none past MakeHuman's own range");
+        // (a left eye's modifier picks the same option as the right's)
+        let name = |k: usize| mh.targets[k].name.clone();
+        for (k, _) in &a {
+            let n = name(*k);
+            if n.contains("/r-") {
+                let other = n.replace("/r-", "/l-");
+                assert!(a.iter().any(|(j, _)| name(*j) == other), "{n} has its other side");
+            }
+        }
+        assert!(face_mix(&mh, 0).is_empty(), "no seed, MakeHuman's own face");
+        // (two people's heads are visibly apart: their faces' vertices a few millimetres on average)
+        if std::env::var("FACE_PROBE").is_ok() {
+            let mut look = look_for("Ann Lee", 0);
+            look.robot = false;
+            look.elite = false;
+            let head = |seed: u32, masc: bool| {
+                let mut l = look;
+                l.body.face = seed;
+                if !masc {
+                    l.body.gender = 0.35;
+                }
+                let m = human_mesh(&l);
+                m.verts.iter().filter(|v| v.bones[0] as usize == B_HEAD && v.weights[0] > 0.9 && v.col[3].floor() as i32 == 1).map(|v| v.pos).collect::<Vec<_>>()
+            };
+            for masc in [true, false] {
+                let (a, b, z) = (head(7, masc), head(8, masc), head(0, masc));
+                let d = |x: &Vec<V3>, y: &Vec<V3>| x.iter().zip(y).map(|(p, q)| len3(sub(*p, *q))).sum::<f32>() / x.len().max(1) as f32 * 1000.0;
+                eprintln!("masc {masc}: {} head verts; face 7 vs 8: {:.2} mm, 7 vs none: {:.2} mm", a.len(), d(&a, &b), d(&a, &z));
+            }
+        }
+        // (a face never changes the head's size: its crown as high above the eyes, near enough,
+        // whoever's face it is; the chin is the face's own)
+        let mut look = look_for("Ann Lee", 0);
+        (look.robot, look.elite, look.agent) = (false, false, false);
+        let tall = |seed: u32| {
+            let mut l = look;
+            l.body.face = seed;
+            let m = human_mesh(&l);
+            let inv = invert(&bind_pose_of(&l)[B_HEAD]);
+            let ys: Vec<f32> = m.verts.iter().filter(|v| v.bones[0] as usize == B_HEAD && v.weights[0] > 0.9 && v.col[3].floor() as i32 == 1).map(|v| world(&inv, v.pos)[1]).collect();
+            ys.iter().cloned().fold(f32::MIN, f32::max)
+        };
+        let sizes: Vec<f32> = (1..9u32).map(|k| tall(k * 7919)).collect();
+        let (lo, hi) = (sizes.iter().cloned().fold(f32::MAX, f32::min), sizes.iter().cloned().fold(f32::MIN, f32::max));
+        assert!(hi / lo < 1.04, "crowns within 4% of each other's height: {sizes:?}");
+        // (everyone gets one)
+        assert!(look_for("Ann Lee", 0).body.face != 0 && look_for("Ann Lee", 0).body.face != look_for("Bob Stone", 1).body.face);
+    }
+
+    #[test]
     fn a_fighters_background_is_what_came_before() {
         let mut h = History::default();
         let day = 86400.0;
@@ -7943,7 +8186,7 @@ mod tests {
         let mh = MH_BODY.with(|b| b.borrow().clone()).unwrap();
         // (every target the mixing asks for is in the file: all but young, average, average,
         // which is the base itself)
-        let all = BodyShape { age: 57.0, gender: 0.5, muscle: 0.3, weight: 0.7, height: 0.2, african: 1.0, asian: 1.0, caucasian: 1.0 };
+        let all = BodyShape { age: 57.0, gender: 0.5, muscle: 0.3, weight: 0.7, height: 0.2, african: 1.0, asian: 1.0, caucasian: 1.0, face: 0 };
         let mix = mh_mix(&mh, &all);
         // (muscle and weight between two levels each: four of the nine, but the base; three ethnic
         // targets, one height; for each gender and age)
@@ -7986,8 +8229,10 @@ mod tests {
         let own = g.looks[0].body;
         let shape = BodyShape { age: 70.0, ..FIGHTER_BODY };
         g.set_body_shape("ann", Some(shape));
-        assert_eq!(g.looks[0].body, shape);
-        assert_eq!(g.look_of("Ann", 1).body, shape);
+        // (the sliders the page's; the face still their own)
+        let set = BodyShape { face: own.face, ..shape };
+        assert_eq!(g.looks[0].body, set);
+        assert_eq!(g.look_of("Ann", 1).body, set);
         g.set_body_shape("Ann", None);
         assert_eq!(g.looks[0].body, own);
     }
@@ -8398,6 +8643,52 @@ mod tests {
                 assert!(s.rest[0][0] < 0.05, "style {style}: a root at {:?}", s.rest[0]);
                 let fall = sub(*s.rest.last().unwrap(), s.rest[0]);
                 assert!(fall[0] < 0.02, "style {style}: falling forward {fall:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_hair_never_hangs_over_the_eyes() {
+        with_makehuman();
+        for name in ["Ann", "Mia Chen", "Priya Nair", "Omar Haddad", "Ken Ito", "Lena Fischer"] {
+            let mut look = look_for(name, 0);
+            (look.robot, look.agent, look.elite, look.hair_style, look.headwear, look.facial) = (false, false, false, 6, 0, 0);
+            let m = human_mesh(&look);
+            let inv = invert(&bind_pose_of(&look)[B_HEAD]);
+            // (in the head's frame: in front of the face, from the chin up to the tops of the eyes,
+            // between their outer corners; a fringe down to the brows is hair, not in the eyes)
+            let over: Vec<V3> = m
+                .verts
+                .iter()
+                .filter(|v| v.col[3].floor() as i32 == M_HAIR as i32)
+                .map(|v| world(&inv, v.pos))
+                .filter(|q| q[0] > 0.055 && q[1] > -0.07 && q[1] < 0.035 && q[2].abs() < 0.055)
+                .collect();
+            assert!(over.is_empty(), "{name}: {} hair vertices over the face, e.g. {:?}", over.len(), over.first());
+        }
+    }
+
+    #[test]
+    fn long_hair_falls_off_the_face_with_the_head_thrown_back() {
+        // (the head thrown back, face up: no lock of long hair lies over the face)
+        let mut look = look_for("Ann", 0);
+        (look.robot, look.agent, look.elite, look.hair_style) = (false, false, false, 6);
+        let mut c = cloth_for(&look);
+        let mut p = STANCE;
+        p[NOD] = 1.0;
+        p[LEAN] = -0.6;
+        let spot = Spot::lane(0, 0.0);
+        let bones = world_bones(&spot, &p, 0.0, look.height);
+        for _ in 0..240 {
+            c.step(&bones, &look, 1.0 / 60.0);
+        }
+        let inv = invert(&bones[B_HEAD]);
+        for s in c.strands.iter().filter(|s| s.bone == B_HEAD) {
+            for (i, q) in s.pts.iter().map(|w| world(&inv, *w)).enumerate() {
+                // (in front of the face, across it: in the head's frame forward of the eyes, between
+                // the chin and the brow, between the cheeks)
+                let over = q[0] > 0.06 && q[1] > -0.09 && q[1] < 0.06 && q[2].abs() < 0.06;
+                assert!(!over, "a lock's point {i} over the face at {q:?}");
             }
         }
     }

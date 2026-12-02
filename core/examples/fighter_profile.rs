@@ -97,6 +97,14 @@ fn main() {
 
     let t = Instant::now();
     let c = gitjourney_core::voice::crowd(6.0, 0x51A5);
+    for (name, slot) in [("Ann Lee", 0usize), ("Bob Stone", 1)] {
+        let mut look = gitjourney_core::fighter::look_for(name, slot);
+        look.robot = false;
+        look.elite = false;
+        let t = Instant::now();
+        let m = gitjourney_core::fighter::human_mesh(&look);
+        println!("{name}'s body: {} vertices, {} triangles, made in {:.1} ms", m.verts.len(), m.indices.len() / 3, t.elapsed().as_secs_f64() * 1e3);
+    }
     println!("crowd, 6 s ({} samples) made in {:.1} ms", c.len(), t.elapsed().as_secs_f64() * 1e3);
     println!("frames:");
     g.intro = true;

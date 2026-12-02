@@ -15,7 +15,7 @@
 // the chest; the GPU deforms it from the same bones the IK and the poses drive. Hard things
 // (shoes, gloves, belts, glasses, headwear, hair spikes; robots altogether) stay rigid parts.
 
-pub const BONES: usize = 22;
+pub const BONES: usize = 24;
 const B_HIP: usize = 0;
 const B_TORSO: usize = 1;
 const B_HEAD: usize = 2;
@@ -35,8 +35,16 @@ const B_SCAP: [usize; 2] = [15, 16];
 const B_JAW: usize = 17;
 const B_MOUTH: [usize; 2] = [18, 19];
 const B_BROW: [usize; 2] = [20, 21];
-/// each fighter's room in the scene's list of bone matrices
-pub const BONE_SLOTS: usize = 23;
+/// the spine and the neck, as a body's: the abdomen (the lumbar spine, from the pelvis up to the
+/// bottom of the ribs) takes part of a lean or a twist, the chest (B_TORSO) the rest, so a body
+/// bends through its back rather than at one hinge; the neck takes part of a nod, a turn or a tilt,
+/// the head the rest, so it nods through its neck. Each pivots at its own joint, and in the bind
+/// pose is where B_TORSO and B_HEAD always were (their offsets measured as before)
+const B_BELLY: usize = 22;
+const B_NECK: usize = 23;
+/// each fighter's room in the scene's list of bone matrices: its bones, its corrective shapes'
+/// activations (CORR_SLOT), its flesh's (FLESH_SLOT)
+pub const BONE_SLOTS: usize = 26;
 
 /// A vertex of a skinned body: where it is in the bind pose, its normal, its colour (alpha: the
 /// material, see M_), the bones it follows and how much, and its corrective blend shape (see
@@ -51,7 +59,14 @@ pub struct SkinVert {
     pub bones: [f32; 4],
     pub weights: [f32; 4],
     pub corr: [f32; 4],
+    /// its flesh (see fighter_mh.rs's `flesh_of`): how much fat it carries (x, 0..1), the joint whose
+    /// bend creases it (y: a FOLD_ joint, 0 none), how far along from that joint's crease it is (z,
+    /// m: negative towards the body), and how far it's on the bend's inside (w, -1..1)
+    pub fold: [f32; 4],
 }
+
+/// No flesh to speak of: no fat, no crease.
+pub const NO_FOLD: [f32; 4] = [0.0; 4];
 
 /// No corrective shape.
 pub const NO_CORR: [f32; 4] = [0.0, 0.0, 0.0, -1.0];
@@ -59,7 +74,11 @@ pub const NO_CORR: [f32; 4] = [0.0, 0.0, 0.0, -1.0];
 /// left one first), and the fighter's bone slot their activations are sent in (one matrix's 16
 /// floats, the first 8 used; the rig uses the slots before it).
 pub const DRIVERS: usize = 8;
-pub const CORR_SLOT: usize = 22;
+pub const CORR_SLOT: usize = 24;
+/// The fighter's slot the flesh's activations are sent in (see `flesh`): the folds of the bends the
+/// correctives don't drive (the belly crunched, the back arched, the chin down), and the fat's
+/// jiggle, each region's offset.
+pub const FLESH_SLOT: usize = 25;
 
 /// A body: its vertices and triangles, and the inverse of each bone in the pose it was made in.
 pub struct SkinMesh {
@@ -381,7 +400,7 @@ impl SkinMeshBuilder {
             bones[i] = b as f32;
             weights[i] = x / total.max(1e-9);
         }
-        self.verts.push(SkinVert { pos: p, nor, col: [best.1[0], best.1[1], best.1[2], best.2], bones, weights, corr: NO_CORR });
+        self.verts.push(SkinVert { pos: p, nor, col: [best.1[0], best.1[1], best.1[2], best.2], bones, weights, corr: NO_CORR, fold: NO_FOLD });
     }
 }
 
@@ -704,7 +723,7 @@ fn look_key(look: &Look) -> u64 {
     for x in [
         look.height, look.bulk, look.sway, look.tempo,
         look.body.age, look.body.gender, look.body.muscle, look.body.weight,
-        look.body.height, look.body.african, look.body.asian, look.body.caucasian,
+        look.body.height, look.body.african, look.body.asian, look.body.caucasian, f32::from_bits(look.body.face),
     ] {
         mix(&x.to_bits().to_le_bytes());
     }

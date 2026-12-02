@@ -147,9 +147,11 @@ fn vs(i: VI) -> VO {
 }
 
 // the skinned bodies: each vertex follows up to four bones (their pose × their bind pose⁻¹)
-@group(1) @binding(0) var<uniform> bones: array<mat4x4<f32>, 96>;
+@group(1) @binding(0) var<uniform> bones: array<mat4x4<f32>, 128>;
 // (the fighter's slot its corrective shapes' activations come in: core's CORR_SLOT)
-const CORR_SLOT: i32 = 22;
+const CORR_SLOT: i32 = 24;
+// (and the flesh's: core's FLESH_SLOT)
+const FLESH_SLOT: i32 = 25;
 
 struct SI {
     @location(0) pos: vec3<f32>,
@@ -164,6 +166,7 @@ struct SI {
     @location(9) color: vec4<f32>,
     @location(10) p: vec4<f32>,
     @location(11) corr: vec4<f32>,
+    @location(12) fold: vec4<f32>,
 };
 
 @vertex
@@ -175,7 +178,50 @@ fn vs_skin(i: SI) -> VO {
     let dr = i32(floor(i.corr.w + 0.5));
     var a = 0.0;
     if (dr >= 0 && dr < 16) { a = act[u32(dr) / 4u][u32(dr) % 4u]; }
-    let p0 = i.pos + i.corr.xyz * a;
+    var p0 = i.pos + i.corr.xyz * a;
+    // the flesh (its fold, see core's SkinVert; how far each bend is gone, its FLESH_SLOT and the
+    // correctives' drivers): the bend's inside creased in, the flesh either side of the crease
+    // rolled out against it, the fatter the more and the wider; then the fat jiggling, the belly's
+    // and each thigh's, as much as it carries
+    let fl = bones[base + FLESH_SLOT];
+    let fat = i.fold.x;
+    let fcode = i32(floor(i.fold.y + 0.5));
+    var crease = 0.0;
+    if (fcode > 0) {
+        var a_in = 0.0;
+        var a_out = 0.0;
+        if (fcode == 1) { a_in = fl[0][0]; a_out = fl[0][1]; }
+        else if (fcode == 2) { a_in = fl[0][2]; a_out = fl[0][3]; }
+        else if (fcode == 3) { a_in = act[0][0]; }
+        else if (fcode == 4) { a_in = act[0][1]; }
+        else if (fcode == 5) { a_in = act[1][0]; }
+        else if (fcode == 6) { a_in = act[1][1]; }
+        else if (fcode == 7) { a_in = act[1][2]; }
+        else if (fcode == 8) { a_in = act[1][3]; }
+        let side = i.fold.w;
+        let bent = select(a_out * max(-side, 0.0), a_in * max(side, 0.0), side >= 0.0);
+        let z = i.fold.z;
+        let cw = 0.012 + 0.012 * fat;
+        crease = exp(-(z * z) / (cw * cw)) * bent;
+        let rz = abs(z) - (0.028 + 0.03 * fat);
+        let rw = 0.02 + 0.022 * fat;
+        let roll = exp(-(rz * rz) / (rw * rw)) * bent * (0.003 + 0.026 * fat);
+        p0 = p0 + i.nor * (roll - crease * (0.004 + 0.012 * fat));
+    }
+    if (fat > 0.001) {
+        var wb = 0.0;
+        var wl = 0.0;
+        var wr = 0.0;
+        let ids = array<f32, 4>(i.bi.x, i.bi.y, i.bi.z, i.bi.w);
+        let ws = array<f32, 4>(i.bw.x, i.bw.y, i.bw.z, i.bw.w);
+        for (var k = 0; k < 4; k++) {
+            let b = i32(ids[k] + 0.5);
+            if (b == 0 || b == 1 || b == 22) { wb += ws[k]; }
+            else if (b == 3) { wl += ws[k]; }
+            else if (b == 6) { wr += ws[k]; }
+        }
+        p0 = p0 + (fl[1].xyz * wb + fl[2].xyz * wl + fl[3].xyz * wr) * fat;
+    }
     // dual-quaternion skinning: the bones' rotations blended as rotations (each bone's unit dual
     // quaternion, core's dual_quat; each taken the same way round as the first), so a joint turned
     // far keeps its volume; then the fighter's scale
@@ -207,7 +253,7 @@ fn vs_skin(i: SI) -> VO {
     o.color = vec4<f32>(i.col.rgb * i.color.rgb, 1.0);
     // (the vertex's material: cloth, skin, hair, shiny cloth, wool; its occlusion in the fraction)
     let code = floor(i.col.a + 0.001);
-    o.ao = 1.0 - clamp((i.col.a - code) * 2.0, 0.0, 1.0);
+    o.ao = (1.0 - clamp((i.col.a - code) * 2.0, 0.0, 1.0)) * (1.0 - 0.45 * clamp(crease, 0.0, 1.0));
     var mode = 0.0;
     var spec = 0.06;
     if (code > 0.5 && code < 1.5) { mode = 6.0; spec = 0.4; }
@@ -1428,10 +1474,10 @@ pub struct Arena {
 /// The skinned draws a frame: each fighter's body and cloth, each drawn and reflected.
 const SKIN_DRAWS: usize = 4 * MAX_FIGHTERS;
 /// The bones the shader's array holds (BONE_TOTAL of them used; a round size).
-const BONES_IN_SHADER: usize = 96;
+const BONES_IN_SHADER: usize = 128;
 const _: () = assert!(BONE_TOTAL <= BONES_IN_SHADER);
 // (the shader's CORR_SLOT)
-const _: () = assert!(gitjourney_core::fighter::CORR_SLOT == 22);
+const _: () = assert!(gitjourney_core::fighter::CORR_SLOT == 24 && gitjourney_core::fighter::FLESH_SLOT == 25);
 
 fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
@@ -1591,7 +1637,7 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
     });
     let bones_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("bones"), layout: &bones_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: bones.as_entire_binding() }] });
     let skin_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("skin"), bind_group_layouts: &[&layout, &bones_layout], push_constant_ranges: &[] });
-    let skin_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 11 => Float32x4];
+    let skin_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 11 => Float32x4, 12 => Float32x4];
     let skin_part_attrs = wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4];
     let skin_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("skin"),
@@ -1854,7 +1900,7 @@ impl Arena {
     /// and height (0..1, 0.5 average), and the ethnic mix's shares (African, Asian, Caucasian).
     #[allow(clippy::too_many_arguments)]
     pub fn set_body_shape(&mut self, name: &str, age: f32, gender: f32, muscle: f32, weight: f32, height: f32, african: f32, asian: f32, caucasian: f32) {
-        let shape = gitjourney_core::fighter::BodyShape { age, gender, muscle, weight, height, african, asian, caucasian };
+        let shape = gitjourney_core::fighter::BodyShape { age, gender, muscle, weight, height, african, asian, caucasian, face: 0 };
         self.game.set_body_shape(name, Some(shape));
     }
     /// Makes `name`'s body for slot `k` ahead of their fight (see Game::prepare_body).

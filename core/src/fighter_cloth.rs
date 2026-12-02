@@ -214,7 +214,7 @@ fn cloth_for(look: &Look) -> Cloth {
         for i in 0..13 {
             // (round the back of the head, ear to ear: the middle strand at the back (-x), the
             // last ones by the ears; never over the face)
-            let a = -2.1 + i as f32 / 12.0 * 4.2;
+            let a = -1.85 + i as f32 / 12.0 * 3.7;
             let root = [-0.02 - a.cos() * 0.095, 0.05 - (a.cos() * 0.5 + 0.5) * 0.02, a.sin() * 0.1];
             let out = [-a.cos() * 0.6 - 0.3, -0.8, a.sin() * 0.6];
             c.strands.push(strand(hd, root, out, 6, 0.05, 0.75, (0.05, 0.025, 0.45), look.hair, 8.0));
@@ -327,6 +327,8 @@ impl Cloth {
         let hk = if self.head == [0.0; 3] { 1.0 } else { self.head.iter().cloned().fold(0f32, f32::max) };
         let colliders = [
             Collider { a: at(B_HEAD, [-0.01, 0.03, 0.0]), b: at(B_HEAD, [0.03, -0.05, 0.0]), r: 0.11 * hk },
+            // (the face, kept clear: hair falling over it rests a little off it, not through it)
+            Collider { a: at(B_HEAD, [0.065, 0.05, 0.0]), b: at(B_HEAD, [0.075, -0.07, 0.0]), r: 0.085 * hk },
             Collider { a: at(B_HIP, [0.0, 0.0, 0.0]), b: at(B_TORSO, [-0.01, 0.5, 0.0]), r: 0.19 * b },
             Collider { a: at(B_TORSO, [0.0, 0.58, -0.26 * b]), b: at(B_TORSO, [0.0, 0.58, 0.26 * b]), r: 0.1 * b },
             Collider { a: at(B_THIGH[0], [0.0, 0.0, 0.0]), b: at(B_THIGH[0], [0.0, -0.4, 0.0]), r: 0.13 * b },
@@ -360,7 +362,18 @@ impl Cloth {
                         // (the rest shape near the root, falling off to the tip)
                         let k = s.hold * (1.0 - i as f32 / n as f32).powi(2) * 0.5;
                         if k > 0.0 {
-                            let target = at(s.bone, s.rest[i]);
+                            // (its styled shape, given up for simply hanging the further that shape
+                            // has turned from down: the head thrown back, long hair falls behind it,
+                            // not forward over the face, where the head's own "down" now points)
+                            let root = at(s.bone, s.rest[0]);
+                            let mut target = at(s.bone, s.rest[i]);
+                            let off = sub(target, root);
+                            let l = len3(off);
+                            if l > 1e-5 {
+                                let up = (0.5 + 0.5 * off[1] / l).clamp(0.0, 1.0);
+                                let hang = add3(root, [0.0, -l, 0.0]);
+                                target = add3(target, scale3(sub(hang, target), up * up));
+                            }
                             s.pts[i] = add3(s.pts[i], scale3(sub(target, s.pts[i]), k));
                         }
                         let d = sub(s.pts[i], s.pts[i - 1]);
@@ -407,7 +420,7 @@ impl Cloth {
                             let k = 0.16 / (row as f32).powf(1.35);
                             sh.pts[i] = add3(sh.pts[i], scale3(sub(target, sh.pts[i]), k));
                             // Collide with head & upper torso so the hood never clips into the neck or back
-                            for c in &colliders[..3] {
+                            for c in [&colliders[0], &colliders[2], &colliders[3]] {
                                 sh.pts[i] = c.push(sh.pts[i]);
                             }
                         } else {
@@ -485,7 +498,7 @@ fn draw_cloth(s: &mut Scene, k: usize, cloth: &Cloth, spot: &Spot, glow: f32) {
                 // (the normal into the fighter's space too: turned back, and flipped if they are)
                 let u = &unplace;
                 let ln = norm([u[0] * nrm[0] + u[4] * nrm[1] + u[8] * nrm[2], u[1] * nrm[0] + u[5] * nrm[1] + u[9] * nrm[2], u[2] * nrm[0] + u[6] * nrm[1] + u[10] * nrm[2]]);
-                verts.push(SkinVert { pos: lp, nor: ln, col: [sh.col[0], sh.col[1], sh.col[2], sh.mat], bones: [IDENTITY_BONE as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0], corr: NO_CORR });
+                verts.push(SkinVert { pos: lp, nor: ln, col: [sh.col[0], sh.col[1], sh.col[2], sh.mat], bones: [IDENTITY_BONE as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0], corr: NO_CORR, fold: NO_FOLD });
             }
         }
         let cols = if sh.ring { sh.w } else { sh.w - 1 };
