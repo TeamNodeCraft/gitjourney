@@ -57,4 +57,9 @@ impl Announcer {
             Ok(js_sys::Float32Array::from(&a[..]).into())
         })
     }
+
+    /// `text`, said all on the CPU even with a GPU: to check the two against each other.
+    pub fn say_on_cpu(&self, text: String) -> js_sys::Float32Array {
+        js_sys::Float32Array::from(&announcer::say(&self.inner.k, &self.inner.voice, &text)[..])
+    }
 }

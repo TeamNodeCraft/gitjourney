@@ -1,17 +1,20 @@
-//! The announcer: Kokoro's am_michael at 1.5×, excited (its exclamations doubled, the last stressed
-//! vowel before each held), from text. (A broadcast chain, `broadcast`, is here too, unused: the
-//! plain sound was the one liked.)
+//! The announcer: an excited sports presenter, Kokoro's am_fenrir at 1.25×, from text: its
+//! exclamations doubled and the last stressed vowel before each held; the vocoder's ring notched
+//! out; then over the PA: rumble off, chest and presence up, the top rolled off, compressed hard,
+//! driven into a slight distortion.
 
 use crate::g2p;
 use crate::kokoro::Kokoro;
 use std::f32::consts::PI;
 
-pub const SPEED: f32 = 1.5;
+pub const SPEED: f32 = 1.25;
 pub const RATE: u32 = crate::kokoro::SAMPLE_RATE;
 
 /// An exclamation, said as a presenter does: "!" doubled, its last stressed vowel held.
 pub fn excite(phonemes: &str) -> String {
-    let chars: Vec<char> = phonemes.chars().collect();
+    // (every sentence an exclamation: a full stop becomes "!", an ellipsis stays)
+    let p = phonemes.replace("...", "\u{1}").replace('.', "!").replace('\u{1}', "...");
+    let chars: Vec<char> = p.chars().collect();
     let mut out: Vec<char> = Vec::with_capacity(chars.len() + 8);
     let vowels = "ɑæʌəɔWIɛɜAɪiOYʊu";
     for (i, &c) in chars.iter().enumerate() {
@@ -20,7 +23,8 @@ pub fn excite(phonemes: &str) -> String {
             let start = out.iter().rposition(|&x| matches!(x, '.' | '!' | '?' | ',' | ';' | ':')).map_or(0, |p| p + 1);
             if let Some(m) = out[start..].iter().rposition(|&x| x == 'ˈ').map(|p| start + p) {
                 if let Some(v) = (m + 1..out.len()).find(|&j| vowels.contains(out[j])) {
-                    if out.get(v + 1) != Some(&'ː') {
+                    // (not the short ɪ of "git": held, it drifts to "geet" or "get")
+                    if out.get(v + 1) != Some(&'ː') && out[v] != 'ɪ' {
                         out.insert(v + 1, 'ː');
                     }
                 }
@@ -73,19 +77,19 @@ impl Bq {
 }
 
 /// The broadcast chain, in place.
-#[allow(dead_code)]
 pub fn broadcast(v: &mut [f32]) {
     if v.is_empty() {
         return;
     }
-    for mut f in [Bq::new("hp", 90.0, 0.7, 0.0), Bq::new("shelf", 180.0, 0.7, 4.0), Bq::new("peak", 2900.0, 0.9, 5.0), Bq::new("peak", 6750.0, 4.0, -10.0), Bq::new("lp", 8500.0, 0.7, 0.0)] {
+    for mut f in [Bq::new("hp", 90.0, 0.7, 0.0), Bq::new("shelf", 180.0, 0.7, 4.0), Bq::new("peak", 2900.0, 0.9, 5.0), Bq::new("lp", 8500.0, 0.7, 0.0)] {
         f.run(v);
     }
     let peak = v.iter().fold(1e-6f32, |m, x| m.max(x.abs()));
     v.iter_mut().for_each(|s| *s /= peak);
     let fs = RATE as f32;
-    let (att, rel) = ((-1.0 / (0.003 * fs)).exp(), (-1.0 / (0.12 * fs)).exp());
-    let (thr, ratio) = (10f32.powf(-18.0 / 20.0), 4.0);
+    // (compressed hard: 6 to 1 above -22 dB, quick to catch the shouts)
+    let (att, rel) = ((-1.0 / (0.002 * fs)).exp(), (-1.0 / (0.1 * fs)).exp());
+    let (thr, ratio) = (10f32.powf(-22.0 / 20.0), 6.0);
     let mut env = 0.0f32;
     for s in v.iter_mut() {
         let a = s.abs();
@@ -95,8 +99,17 @@ pub fn broadcast(v: &mut [f32]) {
         }
     }
     let peak = v.iter().fold(1e-6f32, |m, x| m.max(x.abs()));
-    let k = 1.6f32;
-    v.iter_mut().for_each(|s| *s = (*s / peak * k).tanh() / k.tanh() * 0.95);
+    // (and driven into a slight distortion, a PA pushed a little: soft clipping, and a touch of the
+    // asymmetric kind that gives it grit)
+    let k = 2.2f32;
+    v.iter_mut().for_each(|s| {
+        let x = *s / peak * k;
+        let y = x.tanh() + 0.06 * (x * x).tanh();
+        *s = y / (k.tanh() + 0.06) * 0.95;
+    });
+    // (no DC from the asymmetry)
+    let mean = v.iter().sum::<f32>() / v.len() as f32;
+    v.iter_mut().for_each(|s| *s -= mean);
 }
 
 /// What the model's given for `text` with this voice: its ids, and the voice's style for that many
@@ -108,11 +121,71 @@ pub fn prepare(text: &str, voice: &[f32]) -> (Vec<i64>, Vec<f32>) {
     (ids, voice[n * 256..(n + 1) * 256].to_vec())
 }
 
-/// The announcer saying `text` (on the CPU): 24 kHz samples.
+/// A laugh (gitjourney-core's, at its rate) at the announcer's rate, about as loud as speech at `peak`.
+fn laugh_at(seed: u32, peak: f32) -> Vec<f32> {
+    let src = gitjourney_core::voice::laugh(seed);
+    let ratio = gitjourney_core::voice::RATE / RATE as f32;
+    let n = (src.len() as f32 / ratio) as usize;
+    let mut out: Vec<f32> = (0..n)
+        .map(|i| {
+            let x = i as f32 * ratio;
+            let j = x as usize;
+            let f = x - j as f32;
+            src[j.min(src.len() - 1)] * (1.0 - f) + src[(j + 1).min(src.len() - 1)] * f
+        })
+        .collect();
+    let m = out.iter().fold(1e-6f32, |a, v| a.max(v.abs()));
+    out.iter_mut().for_each(|v| *v *= 0.8 * peak / m);
+    out
+}
+
+fn seed_of(text: &str, k: usize) -> u32 {
+    text.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) ^ (k as u32).wrapping_mul(0x9E37_79B9)
+}
+
+/// A line's parts: words to speak, and where it says [laugh], a laugh.
+fn parts(text: &str) -> Vec<Option<&str>> {
+    let mut out = Vec::new();
+    for (k, p) in text.split("[laugh]").enumerate() {
+        if k > 0 {
+            out.push(None);
+        }
+        if p.chars().any(|c| c.is_alphanumeric()) {
+            out.push(Some(p.trim()));
+        }
+    }
+    out
+}
+
+/// The parts made into one line: a breath between, the laughs about as loud as the words.
+fn join(text: &str, spoken: Vec<Option<Vec<f32>>>) -> Vec<f32> {
+    let peak = spoken.iter().flatten().flat_map(|a| a.iter()).fold(0.3f32, |m, v| m.max(v.abs()));
+    let gap = vec![0.0f32; (RATE as f32 * 0.06) as usize];
+    let mut out = Vec::new();
+    for (k, s) in spoken.into_iter().enumerate() {
+        if !out.is_empty() {
+            out.extend_from_slice(&gap);
+        }
+        match s {
+            Some(a) => out.extend(a),
+            None => out.extend(laugh_at(seed_of(text, k), peak)),
+        }
+    }
+    out
+}
+
+/// The announcer saying `text` (on the CPU): 24 kHz samples. `[laugh]` in it is a laugh.
 pub fn say(k: &Kokoro, voice: &[f32], text: &str) -> Vec<f32> {
-    let (ids, style) = prepare(text, voice);
-    let mut a = k.speak(&ids, &style, SPEED);
+    let spoken = parts(text)
+        .into_iter()
+        .map(|p| p.map(|t| {
+            let (ids, style) = prepare(t, voice);
+            k.speak(&ids, &style, SPEED)
+        }))
+        .collect();
+    let mut a = join(text, spoken);
     level(&mut a);
+    broadcast(&mut a);
     a
 }
 
@@ -129,9 +202,19 @@ fn level(a: &mut [f32]) {
 
 /// The same with the generator on the GPU.
 pub async fn say_gpu(k: &Kokoro, gpu: &crate::gpu::Gpu, gen: &crate::gpu::GpuGen, voice: &[f32], text: &str) -> Vec<f32> {
-    let (ids, style) = prepare(text, voice);
-    let mut a = k.speak_gpu(gpu, gen, &ids, &style, SPEED).await;
+    let mut spoken = Vec::new();
+    for p in parts(text) {
+        spoken.push(match p {
+            Some(t) => {
+                let (ids, style) = prepare(t, voice);
+                Some(k.speak_gpu(gpu, gen, &ids, &style, SPEED).await)
+            }
+            None => None,
+        });
+    }
+    let mut a = join(text, spoken);
     level(&mut a);
+    broadcast(&mut a);
     a
 }
 
@@ -140,8 +223,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn git_is_not_held_into_get() {
+        // (the short ɪ of "git" kept short, a long vowel still held)
+        let p = excite(&g2p::phonemes("Here we git!"));
+        assert!(p.contains("ɡˈɪt") && !p.contains("ɪː"), "{p}");
+        assert!(excite("ɡˈO!").contains("ˈOː"), "a long vowel's still held");
+    }
+
+    #[test]
     fn exclamations_are_excited() {
         assert_eq!(excite("fˈɔɹs pˈʊʃ!"), "fˈɔɹs pˈʊːʃ!!");
-        assert_eq!(excite("mˈɜɹʤd ˈɪntu mˈAn."), "mˈɜɹʤd ˈɪntu mˈAn.");
+        assert_eq!(excite("mˈɜɹʤd ˈɪntu mˈAn."), "mˈɜɹʤd ˈɪntu mˈAːn!!");
     }
 }

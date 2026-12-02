@@ -30,6 +30,26 @@ fn round(x: f64) -> f64 {
 
 // ------------------------------------------------------------ the history
 
+/// A fighter's background as a fight begins (see History::background).
+#[derive(Clone, Debug, Default)]
+pub struct Background {
+    /// commits before the fight, and of everyone's; on how many days
+    pub commits: u32,
+    pub total: u32,
+    pub days: u32,
+    /// their first and latest before it, and the fight's first commit's (seconds)
+    pub first_ts: f64,
+    pub last_ts: f64,
+    pub at_ts: f64,
+    /// their place by commits among everyone who'd committed (1 the most; 0 none yet), of how many
+    pub rank: u32,
+    pub authors: u32,
+    /// files they'd added; the folder (two deep) and the file they'd touched most
+    pub added: u32,
+    pub area: String,
+    pub file: String,
+}
+
 /// The history as it has come in, oldest first: authors and paths interned.
 #[derive(Default)]
 pub struct History {
@@ -102,6 +122,50 @@ impl History {
     }
     pub fn author_index(&self, name: &str) -> Option<u32> {
         self.author_ix.get(name).copied()
+    }
+    /// Who `author` was on the project before commit `before` (a fight's first): how many commits,
+    /// since when, their place among everyone who'd committed, where they mostly worked.
+    pub fn background(&self, author: u32, before: usize) -> Background {
+        let before = before.min(self.commits.len());
+        let mut counts = vec![0u32; self.authors.len()];
+        let mut b = Background { first_ts: f64::NAN, last_ts: f64::NAN, at_ts: self.commits.get(before).map_or(f64::NAN, |c| c.ts), ..Background::default() };
+        let mut days = std::collections::HashSet::new();
+        let mut dirs: HashMap<&str, u32> = HashMap::new();
+        let mut files: HashMap<u32, u32> = HashMap::new();
+        for c in &self.commits[..before] {
+            counts[c.author as usize] += 1;
+            if c.author != author {
+                continue;
+            }
+            b.commits += 1;
+            if b.first_ts.is_nan() {
+                b.first_ts = c.ts;
+            }
+            b.last_ts = c.ts;
+            days.insert((c.ts / 86400.0).floor() as i64);
+            for &(p, act) in &c.changes {
+                if act == 0 {
+                    b.added += 1;
+                }
+                *files.entry(p).or_default() += 1;
+                // (where: the first two folders of its path, or the one, or the top)
+                let path = self.path(p);
+                let parts: Vec<&str> = path.split('/').collect();
+                let dir = match parts.len() {
+                    0 | 1 => "",
+                    2 => parts[0],
+                    _ => &path[..parts[0].len() + 1 + parts[1].len()],
+                };
+                *dirs.entry(dir).or_default() += 1;
+            }
+        }
+        b.days = days.len() as u32;
+        b.authors = counts.iter().filter(|&&n| n > 0).count() as u32;
+        b.total = before as u32;
+        b.rank = if b.commits > 0 { 1 + counts.iter().filter(|&&n| n > b.commits).count() as u32 } else { 0 };
+        b.area = dirs.into_iter().max_by(|x, y| x.1.cmp(&y.1).then(y.0.cmp(x.0))).map(|(d, _)| d.to_string()).unwrap_or_default();
+        b.file = files.into_iter().max_by(|x, y| x.1.cmp(&y.1).then(y.0.cmp(&x.0))).map(|(p, _)| self.path(p).to_string()).unwrap_or_default();
+        b
     }
     /// The all-time leaderboard so far: (name, commits), most first (ties in order of appearance).
     pub fn roster(&self, limit: usize) -> Vec<(&str, u32)> {
@@ -1356,6 +1420,9 @@ pub struct Scene {
     /// it): where it was hit (x from -aspect to aspect, y -1 at the bottom to 1 at the top), seconds
     /// since, and the crack's own pattern (0..1; 0: not cracked)
     pub lens: [f32; 4],
+    /// a cross-fade: how much of the kept frame is drawn over this one (0..1), and whether to keep
+    /// this frame (1) to fade from
+    pub fade: [f32; 4],
     buckets: [[Vec<Part>; MESHES]; 3],
     /// the human fighters' skinned bodies (made for their looks), the bones that deform them
     /// (BONE_SLOTS a fighter), and their draws: (whose body, its placing, colour and glow; p.w is
@@ -1653,6 +1720,353 @@ fn toss_of(m: &Move) -> Toss {
     } else {
         Toss::Camera
     }
+}
+
+/// The intro's shots: each fighter in turn, alone in the dark, staring straight down the lens,
+/// breathing; a cross-fade to the two squared up nose to nose, the face-off; then the wide shot,
+/// circling them as each warms up their own way (the page's tale of the tape over it, from
+/// INTRO_WIDE). Each shot cross-fades into the next. Which shot at `t` (0 a stare, 1 the face-off,
+/// 2 the wide shot), and whose.
+pub const INTRO_WIDE: f32 = 7.8;
+const INTRO_CUTS: [f32; 3] = [2.6, 5.2, INTRO_WIDE];
+/// how long each cross-fade takes (s)
+const INTRO_FADE: f32 = 0.7;
+fn intro_shot(t: f32) -> (u32, usize) {
+    match t {
+        t if t < INTRO_CUTS[0] => (0, 0),
+        t if t < INTRO_CUTS[1] => (0, 1),
+        t if t < INTRO_WIDE => (1, 0),
+        _ => (2, 0),
+    }
+}
+/// How long the shot at `t` has been on (s).
+fn intro_since(t: f32) -> f32 {
+    let start = INTRO_CUTS.iter().rev().find(|&&c| t >= c).copied().unwrap_or(0.0);
+    t - start
+}
+/// The cross-fade between shots, at `t` with `dt` the frame's step: how much of the last shot's
+/// final frame is still over this one (0..1), and whether this frame is a shot's last (the
+/// renderer keeps it to fade from).
+fn intro_fade(t: f32, dt: f32) -> (f32, bool) {
+    let held = INTRO_CUTS.iter().find_map(|&c| (t >= c && t < c + INTRO_FADE).then(|| 1.0 - ease((t - c) / INTRO_FADE))).unwrap_or(0.0);
+    let last = INTRO_CUTS.iter().any(|&c| t < c && t + dt.max(1.0 / 60.0) >= c);
+    (held, last)
+}
+
+/// Breathing, at `t`: `k` how hard (1 at rest, more after effort), the chest and shoulders rising
+/// and falling, the head with them.
+fn breathe(p: &mut Pose, t: f32, k: f32) {
+    let b = (t * std::f32::consts::TAU / (3.4 / k.max(0.5))).sin();
+    p[Y] += 0.008 * k * b;
+    p[LEAN] -= 0.025 * k * b;
+    p[SHL] += 0.04 * k * b;
+    p[SHR] += 0.04 * k * b;
+    p[ABL] += 0.05 * k * b;
+    p[ABR] += 0.05 * k * b;
+    p[NOD] += 0.03 * k * b;
+    // (out through the mouth on the out-breath)
+    p[JAW] += 0.06 * k * (-b).max(0.0);
+}
+
+/// A fighter alone in the intro's dark, `t` seconds into their shot: standing square to the lens,
+/// hands low and loose, breathing slow, staring it down; the chin comes up a touch, then a slow nod
+/// of the head as if to say they're ready.
+fn intro_stare(stance: &Pose, t: f32) -> Pose {
+    let mut p = *stance;
+    p[LEAN] = 0.04;
+    p[CROUCH] = 0.02;
+    p[TWIST] = 0.03 * (t * 0.7).sin();
+    for (sh, el, ab) in [(SHL, ELL, ABL), (SHR, ELR, ABR)] {
+        p[sh] = 0.25;
+        p[el] = 0.9;
+        p[ab] = 0.12;
+    }
+    breathe(&mut p, t, 1.0);
+    // (a slow sway of the weight, foot to foot)
+    p[TILT] = 0.04 * (t * 0.9).sin();
+    p[TURN] = 0.02 * (t * 0.6).sin();
+    let chin = bump(t, 0.6, 1.1, 1.9);
+    let nod = bump(t, 1.7, 1.95, 2.3);
+    p[NOD] += 0.1 * chin - 0.16 * nod;
+    p[BROW] = -0.55 - 0.35 * chin;
+    p[SMILE] = -0.2 + 0.25 * bump(t, 1.9, 2.1, 2.6);
+    p
+}
+
+/// The face-off, `t` seconds in: squared up nose to nose, guards up, chins down, staring through
+/// their brows, breathing hard; each leaning in, once, to the other.
+fn intro_face_off(stance: &Pose, t: f32, k: usize) -> Pose {
+    let mut p = *stance;
+    // (the guard down at the chest: the faces clear, staring each other out)
+    for (sh, el, ab) in [(SHL, ELL, ABL), (SHR, ELR, ABR)] {
+        p[sh] = 0.6;
+        p[el] = 2.0;
+        p[ab] = 0.15;
+    }
+    p[NOD] = -0.18;
+    p[BROW] = -0.95;
+    p[SMILE] = -0.45;
+    p[TWIST] = 0.04 * (t * 1.3 + k as f32).sin();
+    breathe(&mut p, t + k as f32 * 0.7, 1.7);
+    let lean = bump(t, 0.5 + 0.3 * k as f32, 0.9 + 0.3 * k as f32, 1.8 + 0.2 * k as f32);
+    p[LEAN] += 0.16 * lean;
+    p[NOD] -= 0.06 * lean;
+    p[JAW] += 0.25 * lean * if k == 0 { 1.0 } else { 0.4 };
+    p
+}
+
+/// The left-handed copy of a pose (its arms and legs swapped over, its turns the other way).
+fn mirrored(p: &Pose) -> Pose {
+    let mut m = *p;
+    for (a, b) in [(SHL, SHR), (ELL, ELR), (HIPL, HIPR), (KNL, KNR), (ABL, ABR)] {
+        m[a] = p[b];
+        m[b] = p[a];
+    }
+    m[TWIST] = -p[TWIST];
+    m[TURN] = -p[TURN];
+    m[TILT] = -p[TILT];
+    m
+}
+
+/// A fighter warming up before the bell, `t` seconds in, their own way (`style`, 0..4): a routine
+/// of a few exercises, one easing into the next, round again every eight seconds.
+/// 0 the boxer: shoulder rolls, a combination shadow-boxed, the neck rolled round, on their toes all
+/// the while. 1 the stretcher: reaching up high on their toes, folding down to their toes, a quad
+/// stretch on each leg. 2 the hype: arm windmills, jumping, beating their chest and roaring, arms
+/// out wide. 3 the martial artist: torso twists with arms out, a deep squat, leg swings high, an
+/// arm stretched across the body.
+fn warm_up(stance: &Pose, t: f32, style: usize) -> Pose {
+    const PERIOD: f32 = 8.0;
+    let cycle = (t / PERIOD).rem_euclid(1.0);
+    let lt = t;
+    let tau = std::f32::consts::TAU;
+    let mut p = *stance;
+    breathe(&mut p, t, 1.3);
+    // (the exercises: each (from, to) of the cycle and the pose it moves through)
+    let mut steps: Vec<(f32, f32, Pose)> = Vec::new();
+    let base = p;
+    let down = |q: &mut Pose| {
+        for (sh, el, ab) in [(SHL, ELL, ABL), (SHR, ELR, ABR)] {
+            q[sh] = 0.1;
+            q[el] = 0.3;
+            q[ab] = 0.15;
+        }
+    };
+    match style % 4 {
+        0 => {
+            // (light on their toes throughout)
+            let bounce = (t * 7.0).sin().abs();
+            p[Y] += 0.035 * bounce;
+            p[CROUCH] += 0.05 * bounce;
+            // shoulder rolls: the arms hanging, the shoulders circling back
+            let mut q = p;
+            down(&mut q);
+            let a = lt * tau * 0.9;
+            q[SHL] += 0.25 * a.sin();
+            q[SHR] += 0.25 * (a + 0.4).sin();
+            q[ABL] += 0.2 + 0.2 * a.cos();
+            q[ABR] += 0.2 + 0.2 * (a + 0.4).cos();
+            q[NOD] -= 0.1;
+            steps.push((0.0, 0.28, q));
+            // a combination: jab, jab, cross, hook
+            let beat = ((cycle - 0.3) / 0.38 * 4.0).clamp(0.0, 3.999);
+            let ph = beat.rem_euclid(1.0);
+            let punch = pose_of("punch");
+            let jab = mirrored(&punch);
+            let mut hook = punch;
+            hook[SHR] = 1.4;
+            hook[ABR] = 1.3;
+            hook[ELR] = 1.4;
+            hook[TWIST] = -0.6;
+            let shot = match beat as i32 {
+                0 | 1 => jab,
+                2 => punch,
+                _ => hook,
+            };
+            let mut q = mix(&p, &shot, bump(ph, 0.0, 0.3, 0.7) * 0.9);
+            q[BROW] = -0.7;
+            steps.push((0.3, 0.68, q));
+            // the neck rolled right round, the hands on the hips
+            let mut q = p;
+            for (sh, el, ab) in [(SHL, ELL, ABL), (SHR, ELR, ABR)] {
+                q[sh] = -0.3;
+                q[el] = 1.9;
+                q[ab] = 0.7;
+            }
+            let a = (cycle - 0.7) / 0.28 * tau * 1.5;
+            q[NOD] += 0.4 * a.sin();
+            q[TILT] += 0.5 * a.cos();
+            q[TURN] += 0.15 * a.sin();
+            steps.push((0.7, 0.98, q));
+        }
+        1 => {
+            // reaching up high, up on their toes, fingers to the ceiling, side to side
+            let mut q = base;
+            for (sh, el, ab) in [(SHL, ELL, ABL), (SHR, ELR, ABR)] {
+                q[sh] = 0.3;
+                q[el] = 0.1;
+                q[ab] = 2.8;
+            }
+            q[Y] += 0.05;
+            q[NOD] = -0.4;
+            let side = (lt * tau * 0.35).sin();
+            q[ABL] += 0.25 * side;
+            q[ABR] -= 0.25 * side;
+            q[TWIST] += 0.15 * side;
+            q[TILT] += 0.25 * side;
+            steps.push((0.0, 0.24, q));
+            // folding down to touch the toes, legs straight
+            let mut q = base;
+            q[LEAN] = 1.25 + 0.08 * (lt * tau * 0.8).sin();
+            q[CROUCH] = 0.0;
+            q[HIPL] = 0.15;
+            q[HIPR] = 0.15;
+            q[KNL] = -0.05;
+            q[KNR] = -0.05;
+            for (sh, el, ab) in [(SHL, ELL, ABL), (SHR, ELR, ABR)] {
+                q[sh] = 0.55;
+                q[el] = 0.1;
+                q[ab] = 0.1;
+            }
+            q[NOD] = 0.3;
+            steps.push((0.26, 0.5, q));
+            // a quad stretch: one foot held up behind, the other arm out for balance; then the other
+            for (from, to, left) in [(0.52, 0.74, true), (0.76, 0.98, false)] {
+                let mut q = base;
+                q[CROUCH] = 0.0;
+                q[HIPL] = 0.05;
+                q[KNL] = -0.1;
+                q[HIPR] = -0.35;
+                q[KNR] = -2.5;
+                q[SHR] = -0.7;
+                q[ELR] = 0.4;
+                q[ABR] = 0.25;
+                q[SHL] = 0.9;
+                q[ELL] = 0.15;
+                q[ABL] = 1.2;
+                q[LEAN] = 0.05;
+                q[TILT] += 0.06 * (lt * 2.0).sin();
+                steps.push((from, to, if left { mirrored(&q) } else { q }));
+            }
+        }
+        2 => {
+            // windmills: both arms swinging right round, opposite ways
+            let mut q = base;
+            let a = lt * tau * 1.1;
+            q[SHL] = 1.4 + 1.6 * a.sin();
+            q[SHR] = 1.4 + 1.6 * (a + std::f32::consts::PI).sin();
+            q[ELL] = 0.2;
+            q[ELR] = 0.2;
+            q[ABL] = 0.4;
+            q[ABR] = 0.4;
+            q[TWIST] = 0.15 * a.sin();
+            steps.push((0.0, 0.3, q));
+            // jumping on the spot, knees up
+            let mut q = base;
+            let j = (lt * tau * 1.6).sin();
+            q[Y] += 0.1 * j.max(0.0);
+            q[CROUCH] += 0.12 * (-j).max(0.0);
+            q[HIPL] = 0.4 + 0.5 * j.max(0.0);
+            q[HIPR] = 0.4 + 0.5 * j.max(0.0);
+            q[KNL] = -0.45 - 0.7 * j.max(0.0);
+            q[KNR] = -0.45 - 0.7 * j.max(0.0);
+            q[SHL] = 0.4 + 0.4 * j;
+            q[SHR] = 0.4 + 0.4 * j;
+            q[ELL] = 1.6;
+            q[ELR] = 1.6;
+            steps.push((0.32, 0.56, q));
+            // beating their chest, roaring
+            let mut q = base;
+            let beat = (lt * tau * 2.4).sin();
+            for (sh, el, ab, ph) in [(SHL, ELL, ABL, 0.0), (SHR, ELR, ABR, 1.0)] {
+                let b = if ph == 0.0 { beat } else { -beat };
+                q[sh] = 0.55 + 0.25 * b.max(0.0);
+                q[el] = 2.3;
+                q[ab] = 0.35 + 0.3 * b.max(0.0);
+            }
+            q[LEAN] = -0.08;
+            q[NOD] = -0.3;
+            q[JAW] = 0.85;
+            q[BROW] = -1.0;
+            q[SMILE] = -0.5;
+            steps.push((0.58, 0.8, q));
+            // arms out wide, chest up, asking the crowd for more
+            let mut q = base;
+            let pump = (lt * tau * 1.2).sin().max(0.0);
+            q[ABL] = 1.5 + 0.3 * pump;
+            q[ABR] = 1.5 + 0.3 * pump;
+            q[SHL] = 0.2;
+            q[SHR] = 0.2;
+            q[ELL] = 0.5 + 0.4 * pump;
+            q[ELR] = 0.5 + 0.4 * pump;
+            q[LEAN] = -0.12;
+            q[NOD] = -0.2;
+            q[SMILE] = 0.6;
+            steps.push((0.82, 0.98, q));
+        }
+        _ => {
+            // torso twists, arms out to the sides
+            let mut q = base;
+            let a = (lt * tau * 0.6).sin();
+            q[ABL] = 1.5;
+            q[ABR] = 1.5;
+            q[SHL] = 0.1;
+            q[SHR] = 0.1;
+            q[ELL] = 0.15;
+            q[ELR] = 0.15;
+            q[TWIST] = 0.7 * a;
+            q[TURN] = 0.25 * a;
+            q[CROUCH] = 0.12;
+            steps.push((0.0, 0.26, q));
+            // a deep squat, hands together in front, down and up
+            let mut q = base;
+            let d = 0.5 - 0.5 * (lt * tau * 0.5).cos();
+            q[CROUCH] = 0.15 + 0.5 * d;
+            q[HIPL] = 0.5 + 1.0 * d;
+            q[HIPR] = 0.5 + 1.0 * d;
+            q[KNL] = -0.5 - 1.6 * d;
+            q[KNR] = -0.5 - 1.6 * d;
+            q[LEAN] = 0.15 + 0.35 * d;
+            q[SHL] = 1.3;
+            q[SHR] = 1.3;
+            q[ELL] = 1.9;
+            q[ELR] = 1.9;
+            q[ABL] = 0.1;
+            q[ABR] = 0.1;
+            steps.push((0.28, 0.52, q));
+            // leg swings: the leg straight up in front, one then the other
+            let swing = ((cycle - 0.54) / 0.24 * 4.0).clamp(0.0, 3.999);
+            let ph = swing.rem_euclid(1.0);
+            let mut kick = pose_of("kick");
+            kick[HIPR] = 1.9;
+            kick[KNR] = -0.02;
+            kick[SHL] = 0.9;
+            kick[ELL] = 1.2;
+            let leg = if (swing as i32) % 2 == 0 { kick } else { mirrored(&kick) };
+            steps.push((0.54, 0.78, mix(&base, &leg, bump(ph, 0.0, 0.45, 1.0))));
+            // an arm drawn across the body, held at the elbow by the other; then the other arm
+            for (from, to, left) in [(0.8, 0.89, false), (0.89, 0.98, true)] {
+                let mut q = base;
+                q[SHR] = 1.5;
+                q[ABR] = -0.2;
+                q[ELR] = 0.1;
+                q[SHL] = 1.2;
+                q[ELL] = 2.4;
+                q[ABL] = 0.2;
+                q[TWIST] = -0.3;
+                q[TURN] = 0.35;
+                steps.push((from, to, if left { mirrored(&q) } else { q }));
+            }
+        }
+    }
+    for (from, to, q) in steps {
+        let ramp = ((to - from) * 0.22).min(0.05);
+        let k = bump(cycle, from, from + ramp, to);
+        if k > 0.0 {
+            p = mix(&p, &q, k);
+        }
+    }
+    p
 }
 
 /// The back wall (or wrestling ring ropes) z-coordinate in each room for wall-slam throws.
@@ -3861,6 +4275,11 @@ pub struct Game {
     pub replay: Option<(usize, usize)>,
     /// an instant replay's camera: which shot (move and kind), where it is and looks
     rcam: Option<(u32, V3, V3)>,
+    /// the pre-fight intro playing (the page's tale of the tape over it): the camera circling the
+    /// two as they square up, the fight not yet begun
+    pub intro: bool,
+    /// how long the intro's been playing (its shots go by it)
+    pub intro_t: f32,
     pub speed: f64,
     time: f64,
     yaw: f32,
@@ -3930,7 +4349,7 @@ pub struct Hud<'a> {
 
 impl Game {
     pub fn new() -> Game {
-        Game { hist: History::default(), body_shapes: HashMap::new(), look_names: Default::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, replay: None, rcam: None, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0), (0.0, ROPES[0][0], 0.0), (0.0, ROPES[1][0], 0.0)], last_z: [0.0, 0.0, ROPES[0][1], ROPES[1][1]], head: [(0.0, 0.0); MAX_FIGHTERS], face: [[0.0; 3]; MAX_FIGHTERS], cine: [0.0; 4], user_at: f64::NEG_INFINITY, last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: [LOOKS[0], LOOKS[1], LOOKS[0], LOOKS[1]], bodies: Vec::new(), cloth: Default::default(), battles: Vec::new(), battles_at: usize::MAX, lanes: [0, 1], anchor: START_ANCHORS, anchor_at: usize::MAX, scene: Scene::default() }
+        Game { hist: History::default(), body_shapes: HashMap::new(), look_names: Default::default(), fight: None, done: false, cur: 0, clock: 0.0, playing: false, replay: None, rcam: None, intro: false, intro_t: 0.0, speed: 1.0, time: 0.0, yaw: 0.0, dist: 7.0, walk: [(0.0, -GAP, 0.0), (0.0, GAP, 0.0), (0.0, ROPES[0][0], 0.0), (0.0, ROPES[1][0], 0.0)], last_z: [0.0, 0.0, ROPES[0][1], ROPES[1][1]], head: [(0.0, 0.0); MAX_FIGHTERS], face: [[0.0; 3]; MAX_FIGHTERS], cine: [0.0; 4], user_at: f64::NEG_INFINITY, last_dt: 0.0, room: 0, episodes: Vec::new(), episodes_at: usize::MAX, looks: [LOOKS[0], LOOKS[1], LOOKS[0], LOOKS[1]], bodies: Vec::new(), cloth: Default::default(), battles: Vec::new(), battles_at: usize::MAX, lanes: [0, 1], anchor: START_ANCHORS, anchor_at: usize::MAX, scene: Scene::default() }
     }
 
     pub fn add_commit(&mut self, ts: f64, author: &str, changes: &[(&str, u8)]) {
@@ -3980,6 +4399,12 @@ impl Game {
             self.episodes_at = self.hist.len();
         }
         &self.episodes
+    }
+
+    /// Each fighter's background as the fight now showing began (see History::background).
+    pub fn backgrounds(&self) -> Vec<Background> {
+        let Some(f) = &self.fight else { return Vec::new() };
+        f.fighters.iter().map(|&a| self.hist.background(a, f.from)).collect()
     }
 
     /// Replays fight `i` (of `fights()`): its stretch of the history, its two authors.
@@ -4057,6 +4482,24 @@ impl Game {
             }
         }
         l
+    }
+
+    /// Makes `name`'s body (in slot `k`'s colours) now, if it isn't made: done ahead (the next
+    /// fight's two, while the last one's end card shows) so it isn't made as their fight begins,
+    /// a frame held while it is.
+    pub fn prepare_body(&mut self, name: &str, k: usize) {
+        let look = self.look_of(name, k);
+        if look.robot || look.elite {
+            return;
+        }
+        let key = look_key(&look);
+        if self.bodies.iter().any(|m| m.key == key) {
+            return;
+        }
+        if self.bodies.len() >= 12 {
+            self.bodies.remove(0);
+        }
+        self.bodies.push(std::rc::Rc::new(human_mesh(&look)));
     }
 
     /// Fighter `k`'s look: `name`'s (in their slot's colours).
@@ -4145,6 +4588,9 @@ impl Game {
     pub fn advance(&mut self, dt: f64) {
         self.time += dt;
         self.last_dt = dt as f32;
+        if self.intro {
+            self.intro_t += dt as f32;
+        }
         let Some(f) = &self.fight else { return };
         if !self.playing || f.moves.is_empty() {
             return;
@@ -4172,6 +4618,26 @@ impl Game {
         };
         let at_end = self.cur + 1 == f.moves.len() && self.clock >= m.dur();
         Hud { mv: Some(m), index: self.cur, count: f.moves.len(), s: self.clock, st: if landed { m.st } else { prev }, over: f.over, waiting: at_end && !f.over, toss: self.toss(m) }
+    }
+
+    /// Move `i` as it stands once it has landed (for seeing the whole fight ahead of time): its
+    /// state after it, the move at its end. Nothing if there's no such move.
+    pub fn hud_at(&self, i: usize) -> Hud<'_> {
+        let Some(f) = &self.fight else {
+            return Hud { mv: None, index: 0, count: 0, s: 0.0, st: State::default(), over: false, waiting: false, toss: None };
+        };
+        match f.moves.get(i) {
+            Some(m) => Hud { mv: Some(m), index: i, count: f.moves.len(), s: m.dur(), st: m.st, over: f.over, waiting: false, toss: self.toss(m) },
+            None => Hud { mv: None, index: i, count: f.moves.len(), s: 0.0, st: State::default(), over: f.over, waiting: false, toss: None },
+        }
+    }
+
+    /// How fighter `k` warms up in the intro (see warm_up): the fight's own pick, never the same
+    /// for the two.
+    fn warm_style(&self, k: usize) -> usize {
+        let seed = self.fight.as_ref().and_then(|f| f.moves.iter().find(|m| m.commit != 0)).map_or(0, |m| m.commit);
+        let first = (hash(seed ^ 0xA11CE) * 4.0) as usize % 4;
+        if k == 0 { first } else { (first + 1 + (hash(seed ^ 0xB0B) * 3.0) as usize % 3) % 4 }
     }
 
     /// Where move `m` throws the one it's at, if it's a squash throw that lands.
@@ -5020,12 +5486,39 @@ impl Game {
         let (mut rglow, mut rflash, mut rpalm) = ([0f32; MAX_FIGHTERS], [0f32; MAX_FIGHTERS], [0f32; MAX_FIGHTERS]);
         let mut shown = [false; MAX_FIGHTERS];
         if !arena {
+            if self.intro && intro_shot(self.intro_t).0 == 1 {
+                // (the face-off: the two stepped in, nose to nose)
+                let (mx, mz) = ((x[0] + x[1]) / 2.0, (z[0] + z[1]) / 2.0);
+                let (dx, dz) = (x[1] - x[0], z[1] - z[0]);
+                let n = (dx * dx + dz * dz).sqrt().max(1e-3);
+                for (k, side) in [(0, -1.0f32), (1, 1.0)] {
+                    x[k] = mx + side * 0.58 * dx / n;
+                    z[k] = mz + side * 0.58 * dz / n;
+                }
+            }
             for k in 0..2 {
                 // (facing each other, wherever they've stepped, plus any full-body spin from spin kicks/elbows/throws)
                 let o = 1 - k;
                 spots[k] = Spot::facing(x[k], z[k], x[o] - x[k], z[o] - z[k]);
                 spots[k].yaw += spin_yaw[k];
                 rpose[k] = pose[k];
+                if self.intro {
+                    // the pre-fight intro: staring the camera down, alone; the face-off, turned to
+                    // each other; each warming up their own way, turned to the camera as it circles
+                    // them (each keeping their own side, so they don't flip as it goes round)
+                    let (shot, who) = intro_shot(self.intro_t);
+                    if shot != 1 {
+                        let e = self.scene.eye;
+                        let (dx, dz) = (e[0] - x[k], e[2] - z[k]);
+                        spots[k].yaw = if spots[k].flip { dz.atan2(-dx) } else { (-dz).atan2(dx) };
+                    }
+                    let since = intro_since(self.intro_t);
+                    rpose[k] = match shot {
+                        0 if who == k => intro_stare(&base_stance[k], since),
+                        1 => intro_face_off(&base_stance[k], since, k),
+                        _ => warm_up(&base_stance[k], self.intro_t - INTRO_WIDE + k as f32 * 0.9, self.warm_style(k)),
+                    };
+                }
                 rglow[k] = glow[k];
                 rflash[k] = flash[k];
                 rpalm[k] = palm[k];
@@ -5315,7 +5808,47 @@ impl Game {
         // still and they come at it); between blows, a slow low orbit at their faces' height.
         // Everything nearer or farther than the face it's on is blurred.
         let mut dof = [0.0f32; 4];
-        let (eye, at_, fov) = match (&mv, self.replay) {
+        // the pre-fight intro: low, slowly round the two as they square up, in close, the room soft
+        // behind them
+        let (eye, at_, fov) = if self.intro && !arena && intro_shot(self.intro_t).0 < 2 {
+            // (a stare: square on to the face, head and shoulders, the camera easing in; the
+            // face-off: side on, low, between the two, their profiles either side, drifting along)
+            let (shot, who) = intro_shot(self.intro_t);
+            let since = intro_since(self.intro_t);
+            let head_of = |k: usize| {
+                let kk = lanes[k];
+                let h = if self.looks[kk].elite { 1.05 } else { self.looks[kk].height };
+                world(&world_bones(&spots[kk], &rpose[kk], time + kk as f32 * 1.7, h)[B_HEAD], [0.0, 0.05, 0.0])
+            };
+            if shot == 0 {
+                let head = head_of(who);
+                let f = spots[lanes[who]].forward();
+                let into = since * 0.09;
+                let d = 1.45 - into;
+                let at = [head[0], head[1] - 0.14, head[2]];
+                dof = [d, 16.0, 14.0, 0.0];
+                ([head[0] + f[0] * d, head[1] - 0.04, head[2] + f[1] * d], at, if asp < 1.0 { 0.75 } else { 0.5 })
+            } else {
+                let (a, b) = (head_of(0), head_of(1));
+                let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+                let (ax, az) = (b[0] - a[0], b[2] - a[2]);
+                let n = (ax * ax + az * az).sqrt().max(1e-3);
+                let (ux, uz) = (ax / n, az / n);
+                // (to the side the camera's usually on: +z)
+                let (px, pz) = if ux >= 0.0 { (-uz, ux) } else { (uz, -ux) };
+                let (px, pz) = if pz < 0.0 { (-px, -pz) } else { (px, pz) };
+                let drift = (since - 1.2) * 0.12;
+                let d = 2.5 - since * 0.1;
+                dof = [d, 10.0, 10.0, 0.0];
+                ([mid[0] + px * d + ux * drift, mid[1] - 0.22, mid[2] + pz * d + uz * drift], [mid[0], mid[1] - 0.08, mid[2]], if asp < 1.0 { 0.95 } else { 0.6 })
+            }
+        } else if self.intro && !arena {
+            let c = [(x[0] + x[1]) / 2.0, 1.15, (z[0] + z[1]) / 2.0];
+            let a = time * 0.28 + 0.6;
+            dof = [5.0, 7.0, 10.0, 0.0];
+            ([c[0] + a.sin() * 5.0, 0.85 + 0.15 * (time * 0.4).sin(), c[2] + a.cos() * 5.0], c, if asp < 1.0 { 0.9 } else { 0.6 })
+        } else {
+            match (&mv, self.replay) {
             (Some(m), Some(_)) if self.speed < 0.99 && !arena => {
                 let (w, o) = (m.w.min(1), 1 - m.w.min(1));
                 let face = if w == 0 { 1.0 } else { -1.0 };
@@ -5371,12 +5904,20 @@ impl Game {
                 self.rcam = None;
                 (eye, at_, fov)
             }
+        }
         };
         let (view, right, up) = look_at(eye, at_);
         let sc_ = &mut self.scene;
         sc_.vp = mul(&persp(fov, asp, 0.1, 200.0), &view);
         sc_.eye = eye;
         sc_.dof = dof;
+        // (the intro's cross-fades: the last frame of a shot kept, faded out over the next)
+        sc_.fade = if self.intro && !arena {
+            let (held, last) = intro_fade(self.intro_t, self.last_dt);
+            [held, if last { 1.0 } else { 0.0 }, 0.0, 0.0]
+        } else {
+            [0.0; 4]
+        };
         // (the winner turns to the camera as it comes round to them: celebrating to us, the crowd,
         // not to the one they beat)
         if let Some((wi, k)) = focus {
@@ -5440,6 +5981,26 @@ impl Game {
             }
         }
         sc_.env.key_dir[3] = light;
+        if self.intro && !arena {
+            // the intro's close-ups in the dark, a spotlight on the one in them; the lights coming
+            // back up for the wide shot
+            let (shot, who) = intro_shot(self.intro_t);
+            let k = if shot < 2 { 1.0 } else { (1.0 - (self.intro_t - INTRO_WIDE) / 0.8).clamp(0.0, 1.0) };
+            // (the face-off: the spotlight between the two)
+            let (wx, wz) = if shot == 1 { ((x[0] + x[1]) / 2.0, (z[0] + z[1]) / 2.0) } else { (x[who], z[who]) };
+            let dim = 1.0 - 0.7 * k;
+            sc_.world_gain = dim;
+            for c in [&mut sc_.env.key, &mut sc_.env.sky, &mut sc_.env.ground] {
+                for v in c.iter_mut().take(3) {
+                    *v *= dim;
+                }
+            }
+            for l in sc_.env.light_cols.iter_mut() {
+                l[3] *= 1.0 - 0.6 * k;
+            }
+            sc_.env.lights[7] = [wx, 2.4, wz + 1.2, 4.5];
+            sc_.env.light_cols[7] = [2.4 * k, 2.1 * k, 1.8 * k, 1.0];
+        }
         if let Some((wi, k)) = focus {
             // the winner under a spotlight, the room dimmed round them, confetti coming down
             let dim = 1.0 - 0.5 * k;
@@ -6671,6 +7232,26 @@ include!("fighter_mh.rs");
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_fighters_background_is_what_came_before() {
+        let mut h = History::default();
+        let day = 86400.0;
+        h.add(0.0, "Ann", &[("src/core/a.rs", 0)]);
+        h.add(day, "Bob", &[("docs/readme.md", 1)]);
+        h.add(2.0 * day, "Ann", &[("src/core/a.rs", 1), ("src/core/b.rs", 0)]);
+        h.add(30.0 * day, "Ann", &[("src/ui/c.rs", 1)]);
+        h.add(40.0 * day, "Bob", &[("src/core/a.rs", 1)]);
+        let ann = h.author_index("Ann").unwrap();
+        let b = h.background(ann, 4);
+        assert_eq!((b.commits, b.total, b.days, b.rank, b.authors, b.added), (3, 4, 3, 1, 2, 2));
+        assert_eq!((b.first_ts, b.last_ts, b.at_ts), (0.0, 30.0 * day, 40.0 * day));
+        assert_eq!((b.area.as_str(), b.file.as_str()), ("src/core", "src/core/a.rs"));
+        // (nothing yet: no rank, no area)
+        let bob = h.author_index("Bob").unwrap();
+        let b = h.background(bob, 1);
+        assert_eq!((b.commits, b.rank, b.area.as_str()), (0, 0, ""));
+    }
+
     use super::*;
 
     fn hist(commits: &[(f64, &str, &[(&str, u8)])]) -> History {
@@ -6679,6 +7260,21 @@ mod tests {
             h.add(ts, a, ch);
         }
         h
+    }
+
+    #[test]
+    fn hud_at_reads_a_move_ahead() {
+        let day = 86400.0;
+        let mut g = Game::new();
+        g.add_commit(0.0, "ann", &[("a.rs", 0), ("b.rs", 0)]);
+        g.add_commit(10.0 * day, "bob", &[("a.rs", 1)]);
+        g.set_done(true);
+        assert!(g.start("ann", "bob"));
+        let h = g.hud_at(2);
+        assert_eq!(h.index, 2);
+        assert_eq!(h.mv.map(|m| m.kind), Some(Kind::Punch));
+        assert!(h.mv.is_some_and(|m| m.st == h.st));
+        assert!(g.hud_at(99).mv.is_none());
     }
 
     #[test]

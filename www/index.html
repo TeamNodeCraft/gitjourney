@@ -19,7 +19,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="description" content="A GitHub project's story: its timeline, leaderboard and a GPU-drawn history playback, processed in your browser.">
   <!-- the page talks to api.github.com only (a token goes nowhere else), loads avatars from GitHub, and runs its own wasm -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com; img-src 'self' data: https://avatars.githubusercontent.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com https://huggingface.co https://*.huggingface.co https://*.hf.co; img-src 'self' data: https://avatars.githubusercontent.com; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="referrer" content="no-referrer">
   <style>
     :root {
@@ -520,6 +520,7 @@
     #fight-panel .gf-btn:hover, #fight-panel #gf-dock select:hover { background: linear-gradient(#3a4266, #1c2035); color: #ffd23f; }
     #fight-panel .gf-btn:active { transform: translateY(1px); box-shadow: 0 1px 0 #000; }
     #fight-panel #gf-play { width: 36px; padding: 0; }
+    #fight-panel #gf-play:disabled, #gf-scrub:disabled { opacity: .35; cursor: default; }
     #fight-panel #gf-fs { width: 32px; padding: 0; display: grid; place-items: center; }
     #fight-panel .gf-tog[aria-pressed="true"] { color: #5ee0ff; }
     #fight-panel .gf-tog[aria-pressed="false"] { opacity: .6; text-decoration: line-through; }
@@ -646,7 +647,37 @@
     #fight-panel .chart-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     #gf-stage::after { content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 1;
       background: radial-gradient(ellipse at 50% 55%, transparent 55%, rgb(0 0 0 / .5)); }
-    .gf-hud, #gf-announce, #gf-dmg, #gf-wait, #gf-caption, #gf-card, #gf-end, #gf-slowmo { z-index: 2; }
+    .gf-hud, #gf-announce, #gf-dmg, #gf-wait, #gf-caption, #gf-card, #gf-end, #gf-slowmo, #gf-tape { z-index: 2; }
+    /* the tale of the tape: the two plates slide in, VS slams down between them, what it's about under
+       them; it fades as the fight begins */
+    #gf-tape { position: absolute; inset: 0; display: grid; align-content: center; justify-items: center; gap: 1.2em; pointer-events: none; color: #fff;
+      font-size: clamp(11px, min(2cqw, 3cqh), 20px); background: radial-gradient(ellipse at 50% 55%, rgb(8 6 16 / .15), rgb(8 6 16 / .65)); transition: opacity .35s; }
+    #gf-tape[hidden] { display: none; }
+    #gf-stage.gf-intro #gf-announce, #gf-stage.gf-intro #gf-caption, #gf-stage.gf-intro #gf-dmg { visibility: hidden; }
+    #gf-tape.leaving { opacity: 0; }
+    .gf-tape-top { font-weight: 800; font-style: italic; letter-spacing: .3em; color: #5ee0ff; font-size: .9em; animation: gf-tape-fade .6s .1s both; }
+    .gf-tape-row { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 1.2em; width: min(92%, 900px); }
+    .gf-tape-plate { display: grid; gap: .25em; padding: .7em 1.1em; background: linear-gradient(180deg, rgb(14 10 28 / .92), rgb(8 6 16 / .95)); border: 2px solid #f4f4f4; box-shadow: 0 3px 0 #000, 0 14px 40px rgb(0 0 0 / .6); min-width: 0; }
+    .gf-tape-plate b { font-size: 1.7em; font-style: italic; letter-spacing: .04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-shadow: 0 2px 0 #b3260f; }
+    .gf-tape-plate span { color: #cfd3dc; font-size: .8em; letter-spacing: .06em; }
+    /* (each fighter's GitHub picture, round, beside the name: the plate's two rows beside it) */
+    .gf-tape-plate:has(.gf-tape-face:not([hidden])) { grid-template-columns: auto 1fr; column-gap: .9em; align-items: center; }
+    .gf-tape-plate.p1:has(.gf-tape-face:not([hidden])) { grid-template-columns: 1fr auto; }
+    .gf-tape-face { width: 4.2em; height: 4.2em; border-radius: 50%; object-fit: cover; border: 3px solid #f4f4f4; box-shadow: 0 0 0 3px #000, 0 0 22px rgb(255 140 60 / .45); background: #1d1530; grid-row: 1 / 3; }
+    .gf-tape-plate.p1 .gf-tape-face { grid-column: 2; border-color: #ffd23f; }
+    .gf-tape-plate.p2 .gf-tape-face { grid-column: 1; border-color: #ff8a7a; }
+    .gf-tape-plate.p1 { text-align: right; animation: gf-tape-left .55s cubic-bezier(.2,1.3,.4,1) both; }
+    .gf-tape-plate.p1 b { color: #ffd23f; }
+    .gf-tape-plate.p2 { text-align: left; animation: gf-tape-right .55s cubic-bezier(.2,1.3,.4,1) both; }
+    .gf-tape-plate.p2 b { color: #ff8a7a; }
+    .gf-tape-mark { font-size: 3.4em; font-weight: 900; font-style: italic; color: #ffd23f; text-shadow: 0 4px 0 #b3260f, 0 0 30px rgb(255 140 60 / .6); animation: gf-tape-slam .45s .45s cubic-bezier(.3,1.6,.5,1) both; }
+    .gf-tape-about { color: #cfd3dc; font-size: .85em; letter-spacing: .05em; text-align: center; max-width: min(92%, 760px); text-wrap: balance; animation: gf-tape-fade .7s .8s both; }
+    @keyframes gf-tape-left { from { transform: translateX(-60%); opacity: 0; } }
+    @keyframes gf-tape-right { from { transform: translateX(60%); opacity: 0; } }
+    @keyframes gf-tape-slam { from { transform: scale(3) rotate(-8deg); opacity: 0; } }
+    @keyframes gf-tape-fade { from { opacity: 0; transform: translateY(6px); } }
+    @media (prefers-reduced-motion: reduce) { #gf-tape *, #gf-tape { animation: none !important; transition: none; } }
+    @container (max-width: 600px) { .gf-tape-row { grid-template-columns: 1fr; gap: .5em; } .gf-tape-plate.p1, .gf-tape-plate.p2 { text-align: center; } }
     /* the next fight, counting down (Netflix style): bottom left, over the floor */
     /* the fight's end, on the right (where its numbers once were): its best moments up top, the
        next fight counting down at the bottom */
@@ -992,6 +1023,16 @@
             <div class="gf-next-bar"><i></i></div>
             <div class="gf-next-buttons"><button type="button" id="gf-next-play">▶ Play now</button><button type="button" id="gf-next-cancel">Cancel</button></div>
           </div>
+          </div>
+          <!-- before a fight: the tale of the tape (while the commentator's opening is made) -->
+          <div id="gf-tape" hidden aria-live="polite">
+            <div class="gf-tape-top">FIGHT NIGHT</div>
+            <div class="gf-tape-row">
+              <div class="gf-tape-plate p1"><img class="gf-tape-face" alt="" hidden><b></b><span></span></div>
+              <div class="gf-tape-mark">VS</div>
+              <div class="gf-tape-plate p2"><img class="gf-tape-face" alt="" hidden><b></b><span></span></div>
+            </div>
+            <div class="gf-tape-about"></div>
           </div>
           <div id="gf-slowmo" hidden><span>SLOW-MO</span> · <b></b><button type="button" id="gf-slowmo-stop" aria-label="Stop the slow motion">✕</button></div>
           <div id="gf-dmg" hidden></div>

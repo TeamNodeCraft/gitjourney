@@ -23,25 +23,33 @@ struct P {
 @group(0) @binding(4) var<storage, read_write> o: array<f32>;
 
 // a 1-D convolution: p.a in channels, p.b out, p.c length in, p.d length out, p.e kernel, p.f stride,
-// p.g dilation, p.h padding on the left; w [out][in][k], z the bias. Each invocation four outputs
-// along time, so each weight's read once for four.
+// p.g dilation, p.h padding on the left; w [out][in][k], z the bias; p.fa the first output step
+// this dispatch makes (a big one is made a stretch of time at a time). Each invocation four outputs
+// along time for four output channels: each input read once for four channels, each weight once
+// for four times.
 @compute @workgroup_size(64)
 fn conv(@builtin(global_invocation_id) id: vec3<u32>) {
-    let t0 = id.x * 4u;
-    let co = id.y;
-    if (t0 >= p.d || co >= p.b) {
+    let t0 = id.x * 4u + u32(p.fa);
+    let co0 = id.y * 4u;
+    if (t0 >= p.d || co0 >= p.b) {
         return;
     }
-    let b = z[co];
-    var acc = vec4<f32>(b, b, b, b);
+    let last = p.b - 1u;
+    let c1 = min(co0 + 1u, last);
+    let c2 = min(co0 + 2u, last);
+    let c3 = min(co0 + 3u, last);
+    var a0 = vec4<f32>(z[co0]);
+    var a1 = vec4<f32>(z[c1]);
+    var a2 = vec4<f32>(z[c2]);
+    var a3 = vec4<f32>(z[c3]);
     let tin = i32(p.c);
     let base = i32(t0 * p.f) - i32(p.h);
     let st = i32(p.f);
+    let wrow = p.a * p.e;
     for (var ci = 0u; ci < p.a; ci++) {
-        let wb = (co * p.a + ci) * p.e;
+        let wb = ci * p.e;
         let xb = i32(ci * p.c);
         for (var k = 0u; k < p.e; k++) {
-            let wv = w[wb + k];
             let ti = base + i32(k * p.g);
             let t1 = ti + st;
             let t2 = ti + 2 * st;
@@ -51,25 +59,44 @@ fn conv(@builtin(global_invocation_id) id: vec3<u32>) {
             if (t1 >= 0 && t1 < tin) { v.y = x[xb + t1]; }
             if (t2 >= 0 && t2 < tin) { v.z = x[xb + t2]; }
             if (t3 >= 0 && t3 < tin) { v.w = x[xb + t3]; }
-            acc += wv * v;
+            let wk = wb + k;
+            a0 += w[co0 * wrow + wk] * v;
+            a1 += w[c1 * wrow + wk] * v;
+            a2 += w[c2 * wrow + wk] * v;
+            a3 += w[c3 * wrow + wk] * v;
         }
     }
-    let ob = co * p.d + t0;
-    o[ob] = acc.x;
-    if (t0 + 1u < p.d) { o[ob + 1u] = acc.y; }
-    if (t0 + 2u < p.d) { o[ob + 2u] = acc.z; }
-    if (t0 + 3u < p.d) { o[ob + 3u] = acc.w; }
+    let n = min(4u, p.d - t0);
+    for (var j = 0u; j < 4u; j++) {
+        let co = co0 + j;
+        if (co > last) {
+            break;
+        }
+        var a = a0;
+        if (j == 1u) { a = a1; } else if (j == 2u) { a = a2; } else if (j == 3u) { a = a3; }
+        let ob = co * p.d + t0;
+        o[ob] = a.x;
+        if (n > 1u) { o[ob + 1u] = a.y; }
+        if (n > 2u) { o[ob + 2u] = a.z; }
+        if (n > 3u) { o[ob + 3u] = a.w; }
+    }
 }
 
-// a transposed 1-D convolution (not grouped): p.a in, p.b out, p.c length in, p.d length out, p.e
-// kernel, p.f stride, p.h padding; w [in][out][k], z the bias
+// a transposed 1-D convolution: p.a in, p.b out, p.c length in, p.d length out, p.e kernel, p.f
+// stride, p.g groups (0: one), p.h padding; w [in][out / groups][k], z the bias; p.fa the first
+// output step this dispatch makes
 @compute @workgroup_size(64)
 fn conv_t(@builtin(global_invocation_id) id: vec3<u32>) {
-    let t = id.x;
+    let t = id.x + u32(p.fa);
     let co = id.y;
     if (t >= p.d || co >= p.b) {
         return;
     }
+    let groups = max(p.g, 1u);
+    let cout_g = p.b / groups;
+    let cin_g = p.a / groups;
+    let g = co / cout_g;
+    let oc = co - g * cout_g;
     var acc = z[co];
     let tp = i32(t + p.h);
     for (var k = 0u; k < p.e; k++) {
@@ -81,11 +108,24 @@ fn conv_t(@builtin(global_invocation_id) id: vec3<u32>) {
         if (ti >= p.c) {
             continue;
         }
-        for (var ci = 0u; ci < p.a; ci++) {
-            acc += x[ci * p.c + ti] * w[(ci * p.b + co) * p.e + k];
+        for (var ci = g * cin_g; ci < (g + 1u) * cin_g; ci++) {
+            acc += x[ci * p.c + ti] * w[(ci * cout_g + oc) * p.e + k];
         }
     }
     o[co * p.d + t] = acc;
+}
+
+// nearest-neighbour upsampling by two: x [p.a][p.b] -> o [p.a][2 p.b]
+@compute @workgroup_size(256)
+fn up2(@builtin(global_invocation_id) id: vec3<u32>) {
+    let n = 2u * p.b;
+    let i = id.x + id.y * 65535u * 256u;
+    if (i >= p.a * n) {
+        return;
+    }
+    let r = i / n;
+    let j = i % n;
+    o[i] = x[r * p.b + j / 2u];
 }
 
 // each row's mean and 1/sqrt(variance + 1e-5): p.a its length; o [rows][2]

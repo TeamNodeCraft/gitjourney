@@ -286,6 +286,8 @@ processing is Rust compiled to WebAssembly and runs in the visitor's tab. The si
 core/     the processing, the playback simulation and gitFighter: plain Rust, no dependencies
 web/      the tracker's wasm: extern "C" exports over core (no wasm-bindgen)
 viz/      the playback's and gitFighter's renderers, and the history loader's bridge: wgpu + wasm-bindgen over core
+voice/    gitFighter's announcer: Kokoro-82M written out in Rust (no ONNX runtime), its vocoder on the GPU (wgpu);
+          text to phonemes with the CMU Pronouncing Dictionary (voice/data/, packed by scripts/pack_cmudict.py)
 www/      the site: index.html, tracker.js, history.js, playback.js, fighter.js, brand/ (the wordmark, light and dark)
 brand-source/   the traced wordmark; scripts/wordmark.py cleans its Journey into www/brand/ and
                 sets git in Baloo 2 ExtraBold (OFL; pass the font with --font)
@@ -345,3 +347,9 @@ recording.
 gitFighter's people are built on [MakeHuman](http://www.makehumancommunity.org/)'s base mesh,
 skeleton, shape targets, teeth and tongue (by Manuel Bastioni and the MakeHuman team), released under CC0 1.0;
 gitJourney uses its assets only, not its code.
+
+gitFighter's announcer speaks with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad
+(Apache-2.0; its am_fenrir voice): gitJourney's own Rust implementation of its network runs the weights
+of the int8 ONNX published at onnx-community/Kokoro-82M-v1.0-ONNX, fetched from Hugging Face in the
+browser. Its words are found in the [CMU Pronouncing Dictionary](https://github.com/cmusphinx/cmudict)
+(© Carnegie Mellon University, BSD-style licence: voice/data/CMUDICT-LICENSE).

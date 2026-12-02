@@ -73,10 +73,12 @@ fn announces() {
     let Ok(dir) = std::env::var("KOKORO_DIR") else { return };
     let Ok(out) = std::env::var("ANNOUNCE_OUT") else { return };
     let k = gitjourney_voice::kokoro::Kokoro::load(&std::fs::read(format!("{dir}/model_quantized.onnx")).unwrap()).unwrap();
-    let v: Vec<f32> = std::fs::read(format!("{dir}/am_michael.bin")).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let v: Vec<f32> = std::fs::read(format!("{dir}/am_fenrir.bin")).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
     let gpu = pollster::block_on(gitjourney_voice::gpu::Gpu::new()).unwrap();
     let gen = gitjourney_voice::gpu::GpuGen::new(&gpu, &k);
-    for (i, t) in ["Round 2. New branch.", "Merge conflict!", "Merged into main. moorbrook wins!", "Force push!", "17 in a row!"].iter().enumerate() {
+    let custom = std::env::var("ANNOUNCE_LINES").ok();
+    let lines: Vec<String> = custom.map(|c| c.split('|').map(String::from).collect()).unwrap_or_default();
+    for (i, t) in lines.iter().map(|s| s.as_str()).chain(if !lines.is_empty() { vec![] } else { vec!["Round 2. New branch.", "Merge conflict!", "Merged into main. moorbrook wins!", "Force push!", "17 in a row!", "Welcome to gitFighter! Admin against moorbrook, 44 exchanges over run and native! Round one!", "Look at that! Admin throws moorbrook into the camera! moorbrook is down to 38 health."] }).enumerate() {
         let t0 = std::time::Instant::now();
         let a = pollster::block_on(gitjourney_voice::announcer::say_gpu(&k, &gpu, &gen, &v, t));
         eprintln!("{t:?}: {:.2} s of audio in {:?}  [{}]", a.len() as f32 / 24000.0, t0.elapsed(), gitjourney_voice::g2p::phonemes(t));
@@ -129,4 +131,23 @@ fn ringing() {
     }
     peaks.sort_by(|x, y| y.partial_cmp(x).unwrap());
     eprintln!("{frames} frames; narrow peaks (dB over their surroundings, Hz): {:?}", peaks.iter().take(12).map(|(d, f)| (format!("{d:.1}"), f.round())).collect::<Vec<_>>());
+}
+
+/// (whether a line's end is cut off: its level in the last 40 ms against its loudest)
+#[test]
+fn endings() {
+    let Ok(dir) = std::env::var("KOKORO_DIR") else { return };
+    let Ok(_) = std::env::var("ENDINGS") else { return };
+    let k = gitjourney_voice::kokoro::Kokoro::load(&std::fs::read(format!("{dir}/model_quantized.onnx")).unwrap()).unwrap();
+    let v: Vec<f32> = std::fs::read(format!("{dir}/am_fenrir.bin")).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let gpu = pollster::block_on(gitjourney_voice::gpu::Gpu::new()).unwrap();
+    let gen = gitjourney_voice::gpu::GpuGen::new(&gpu, &k);
+    for t in ["Force push!", "Merged into main. moorbrook wins!", "That leaves moorbrook on 38.", "Nothing gets through!", "Admin holds nine files now.", "Round two!"] {
+        let a = pollster::block_on(gitjourney_voice::announcer::say_gpu(&k, &gpu, &gen, &v, t));
+        let rms = |s: &[f32]| (s.iter().map(|x| x * x).sum::<f32>() / s.len().max(1) as f32).sqrt();
+        let win = 24000 / 25;
+        let peak = a.chunks(win).map(rms).fold(0f32, f32::max);
+        let tail = rms(&a[a.len() - win..]);
+        eprintln!("{t:?}: tail at {:.0} dB of its loudest", 20.0 * (tail / peak).log10());
+    }
 }

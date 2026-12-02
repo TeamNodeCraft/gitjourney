@@ -16,7 +16,7 @@
 //! with `add_commit`, starts a fight, and calls `frame(dt)` from requestAnimationFrame; the HUD
 //! (bars, names, announcer) is HTML over the canvas, from `hud()`.
 
-use gitjourney_core::fighter::{invert, Env, Game, Kind, Part, SkinVert, Toss, BONE_TOTAL, MAX_FIGHTERS, MESHES, ROOMS, WORLD_AT};
+use gitjourney_core::fighter::{invert, Env, Game, Hud, Kind, Part, SkinVert, Toss, BONE_TOTAL, MAX_FIGHTERS, MESHES, ROOMS, WORLD_AT};
 use wasm_bindgen::prelude::*;
 
 const SHADER: &str = r#"
@@ -968,7 +968,10 @@ fn fs_dof(i: VO) -> @location(0) vec4<f32> {
     var tot = 1.0;
     var radius = 0.7;
     var ang = 0.0;
-    for (var k = 0; k < 80; k++) {
+    // (the spiral's steps spread so it reaches the most blur in about forty samples, however
+    // large: at a retina screen's size, eighty, a pixel, was too many for the frame)
+    let step = max(1.4, l.c.z * l.c.z / 80.0);
+    for (var k = 0; k < 44; k++) {
         if (radius >= l.c.z) {
             break;
         }
@@ -982,12 +985,49 @@ fn fs_dof(i: VO) -> @location(0) vec4<f32> {
         let m = smoothstep(radius - 0.5, radius + 0.5, ss);
         col += mix(col / tot, sm.rgb, m);
         tot += 1.0;
-        radius += 1.4 / radius;
+        radius += step / radius;
         ang += 2.39996323;
     }
     return vec4<f32>(col / tot, 1.0);
 }
 
+/// A frame as it is (a kept frame, put on screen).
+@fragment
+fn fs_copy(i: VO) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSampleLevel(frame_tex, samp, i.uv, 0.0).rgb, 1.0);
+}
+/// A kept frame over the picture, l.c.w of it: a cross-fade from one shot to the next.
+@fragment
+fn fs_fade(i: VO) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSampleLevel(frame_tex, samp, i.uv, 0.0).rgb, l.c.w);
+}
+
+/// Several octaves of noise: the wander of a crack, big swerves and fine zigzags.
+fn fbm(p: vec2<f32>) -> f32 {
+    var s = 0.0;
+    var a = 0.5;
+    var q = p;
+    for (var k = 0; k < 4; k++) {
+        s += a * vnoise(q);
+        q = q * 2.03 + vec2<f32>(17.1, 9.4);
+        a *= 0.5;
+    }
+    return s;
+}
+/// p, from the picture's units (x -aspect..aspect, y up) to the frame's uv
+fn to_uv(d: vec2<f32>, asp: f32) -> vec2<f32> {
+    return vec2<f32>(d.x / (2.0 * asp), -d.y * 0.5);
+}
+
+/// The lens, shattered, as a hit leaves real glass: from the point of impact a crushed, frosted
+/// crater with a hole in it, a dense web of hairline cracks round that, then radial cracks running
+/// out, jagged at every scale and forking as they go, joined by concentric cracks straight across
+/// from one to the next, closer together near the hit. Each crack is a thin bright core (light
+/// scattered in the break), a band where what's behind is refracted across it, doubled, its
+/// colours split, and a dark rim; it glints where its face meets the light, and near the hit is
+/// feathered with little hackle fractures. Every piece between shifts the picture its own way and
+/// catches the light its own amount; glass dust lies round the hit, and the broken glass hazes the
+/// light. At first a flash, the cracks racing out, and splinters flying.
 @fragment
 fn fs_lens(i: VO) -> @location(0) vec4<f32> {
     let asp = l.b.x;
@@ -995,114 +1035,191 @@ fn fs_lens(i: VO) -> @location(0) vec4<f32> {
     let since = l.a.z;
     let p = vec2<f32>((i.uv.x * 2.0 - 1.0) * asp, 1.0 - i.uv.y * 2.0);
     let dv = p - l.a.xy;
-    let r = length(dv);
+    let r = max(length(dv), 1e-5);
     let th = atan2(dv.y, dv.x);
-    // (the cracks race out from the hit: about 2 screens a tenth of a second, slowing)
+    let radial = dv / r;
+    let tangent = vec2<f32>(-radial.y, radial.x);
+    // (the cracks race out from the hit, slowing)
     let reach = 4.5 * (1.0 - exp(-since * 9.0));
     let fade_in = clamp(since / 0.05, 0.0, 1.0);
+    // (where light comes from, to glint on the cracks facing it)
+    let light = normalize(vec2<f32>(-0.55, 0.83));
 
-    // the rays: N of them, unevenly spaced round the hit, each wandering as it runs out
-    let n = 11.0 + floor(h1(1.0) * 7.0);
+    // ---- the radial cracks: N, unevenly spaced, each wandering and zigzagging as it runs out
+    let n = 12.0 + floor(h1(1.0) * 7.0);
     var u = th / TAU + 0.5;
     u += 0.045 * sin(TAU * u * 2.0 + h1(2.0) * TAU) + 0.015 * sin(TAU * u * 3.0 + h1(3.0) * TAU);
-    let cs = vec2<f32>(cos(th), sin(th));
-    let wander = (vnoise(vec2<f32>(r * 6.0, 0.0) + cs * 1.7) - 0.5) * 0.55 + (vnoise(vec2<f32>(r * 26.0, 5.0) + cs * 2.3) - 0.5) * 0.16;
-    let a = u * n + wander * min(r * 6.0, 1.0);
+    // (the big swerves smooth; the fine ones straight runs between sharp kinks, as glass breaks,
+    // the same few pixels wide however far out)
+    let wander = (fbm(vec2<f32>(r * 3.0, 0.0) + radial * 1.2) - 0.5) * 0.45;
+    let seg = r * 45.0;
+    let k0 = floor(seg);
+    let zig = mix(vnoise(vec2<f32>(k0, th * 4.0)), vnoise(vec2<f32>(k0 + 1.0, th * 4.0)), seg - k0) - 0.5;
+    let a = u * n + wander * min(r * 6.0, 1.0) + zig * px * 9.0 * n / (TAU * r);
     let sector = floor(a);
     let f = a - sector;
-    let arc = TAU * max(r, 1e-4) / n;
+    let arc = TAU * r / n;
     let near_side = select(sector + 1.0, sector, f < 0.5);
     let ray_i = near_side - n * floor(near_side / n);
-    let ray_len = 0.3 + h1(ray_i * 7.0 + 3.0) * 2.4;
-    var d = 9.0;
-    if (r < min(ray_len, reach)) {
-        d = min(f, 1.0 - f) * arc;
-    }
-    let len0 = 0.3 + h1(sector - n * floor(sector / n)) * 0.0;
     let s_i = sector - n * floor(sector / n);
-    let lo = 0.3 + h1(s_i * 7.0 + 3.0) * 2.4;
-    let hi_i = (s_i + 1.0) - n * floor((s_i + 1.0) / n);
-    let hi = 0.3 + h1(hi_i * 7.0 + 3.0) * 2.4;
-    let span = min(lo, hi);
-
-    // the rings: straight across each sector from one ray to the next, farther apart outward,
-    // not in every sector; and which piece of glass this is, between them
+    let len_of = 0.35 + h1(ray_i * 7.0 + 3.0) * 2.6;
+    // (each crack's distance and the way across it, the nearest kept: d, its normal, how deep)
+    var d = 9.0;
+    var nrm = tangent;
+    var deep = 1.0;
+    var id = ray_i;
+    if (r < min(len_of, reach)) {
+        d = min(f, 1.0 - f) * arc;
+        deep = 1.0 - 0.6 * smoothstep(0.0, len_of, r);
+    }
+    // ---- forks: in some sectors a crack splits off a ray part way out and runs off at an angle
+    let fork_at = 0.06 + h1(s_i * 3.7 + 11.0) * 0.5;
+    if (h1(s_i * 5.3 + 12.0) < 0.65 && r > fork_at && r < reach) {
+        let side = select(0.12, 0.88, h1(s_i * 2.9 + 13.0) < 0.5);
+        let drift = (r - fork_at) * (0.8 + h1(s_i * 4.1 + 14.0) * 1.4) * select(1.0, -1.0, side > 0.5);
+        let fpos = side + drift + (vnoise(vec2<f32>(r * 60.0, s_i)) - 0.5) * 0.05;
+        let fork_len = 0.12 + h1(s_i * 6.1 + 15.0) * 0.5;
+        if (fpos > 0.02 && fpos < 0.98 && r < fork_at + fork_len) {
+            let df = abs(f - fpos) * arc;
+            if (df < d) {
+                d = df;
+                nrm = tangent;
+                deep = 0.55;
+                id = s_i + 40.0;
+            }
+        }
+    }
+    // ---- the concentric cracks: straight across a sector from one ray to the next, closer near
+    // the hit, not in every sector; and which piece of glass this is, between them
+    let span = min(0.35 + h1(s_i * 7.0 + 3.0) * 2.6, 0.35 + h1(((s_i + 1.0) - n * floor((s_i + 1.0) / n)) * 7.0 + 3.0) * 2.6);
     let half = 0.5 * TAU / n;
     let local = (f - 0.5) * TAU / n;
     var ring = 0.0;
     var crushed = 0.0;
-    for (var k = 0; k < 6; k++) {
+    for (var k = 0; k < 8; k++) {
         let kf = f32(k);
-        let rk = 0.045 * pow(1.8, kf) * (0.8 + 0.4 * h1(s_i * 13.0 + kf * 3.1));
-        if (k > 0 && h1(s_i * 17.0 + kf * 5.7) < 0.3) {
+        let rk = select(0.04 * pow(1.65, kf), 0.065, k == 0) * (0.8 + 0.4 * h1(s_i * 13.0 + kf * 3.1));
+        if (k > 0 && h1(s_i * 17.0 + kf * 5.7) < 0.35) {
             continue;
         }
         if (rk > span * 0.9 || rk > reach) {
             continue;
         }
-        let rc = rk * cos(half) / cos(local) * (1.0 + (vnoise(vec2<f32>(th * 9.0, kf * 3.0)) - 0.5) * 0.08);
-        d = min(d, abs(r - rc) * cos(local));
+        // (a little ragged, less so the farther out: the outer ones near enough straight across)
+        let jag = ((vnoise(vec2<f32>(th * 40.0, kf * 3.0)) - 0.5) * 0.05 + (fbm(vec2<f32>(th * 6.0, kf * 7.0)) - 0.5) * 0.06) / (1.0 + kf * 0.6);
+        let rc = rk * cos(half) / cos(local) * (1.0 + jag);
+        let dr = abs(r - rc) * cos(local);
+        if (dr < d) {
+            d = dr;
+            nrm = radial;
+            deep = 0.8 - kf * 0.07;
+            id = s_i * 9.0 + kf;
+        }
         if (r > rc) {
             ring = kf + 1.0;
         }
         if (k == 0) {
-            crushed = 1.0 - smoothstep(rc * 0.7, rc, r);
+            // (the crater: its own ragged edge, a little inside the first ring)
+            let edge_r = rc * (0.75 + 0.35 * fbm(radial * 4.0 + 3.0));
+            crushed = 1.0 - smoothstep(edge_r * 0.8, edge_r, r);
         }
     }
-    // (glass that hasn't cracked yet, ahead of the cracks, is one piece)
+    // ---- the web of hairline cracks round the hit: fine, dense near it, thinning out
+    let web_r = 0.16 + 0.1 * h1(21.0);
+    var web = 0.0;
+    if (r < web_r * 1.3 && r < reach) {
+        let wp = vec2<f32>(log(r + 0.01) * 9.0, (th / TAU) * n * 2.0) + (fbm(p * 30.0) - 0.5) * 0.8;
+        let vo = voronoi(wp);
+        let dw = vo.x * r / 3.0;
+        web = 1.0 - smoothstep(web_r * 0.5, web_r * 1.3, r);
+        if (dw < d && h2(vec2<f32>(vo.y * 77.0, 5.0)).x < 0.7 * web + 0.2) {
+            d = dw;
+            nrm = normalize(tangent + radial * (vo.y - 0.5));
+            deep = 0.35;
+            id = 90.0 + vo.y * 50.0;
+        }
+    }
+    // (glass the cracks haven't reached yet is still one piece)
     let cracked = 1.0 - smoothstep(reach * 0.85, reach, r);
     let piece = vec2<f32>(s_i, ring);
     let rnd = h2(piece * 1.37 + 0.5);
 
-    // each piece tilted: what's behind it shifted, more near the hit; its colours split near the
-    // cracks
-    let tilt = (rnd - 0.5) * (0.010 + 0.03 * exp(-r * 5.0)) * cracked;
-    var off = vec2<f32>(tilt.x / (2.0 * asp), -tilt.y * 0.5);
-    let edge = 1.0 - smoothstep(0.0, px * 10.0, d);
-    let split = 0.25 + 1.2 * edge;
-    // (the crushed spot: tiny pieces, each its own way, and frosted)
+    // ---- each piece tilted: what's behind it shifted, most near the hit
+    let tilt = (rnd - 0.5) * (0.008 + 0.035 * exp(-r * 4.0)) * cracked;
+    var off = to_uv(tilt, asp);
+    // (the crushed crater: tiny pieces, each its own way)
     var crumb = 9.0;
+    var crumb_rnd = vec2<f32>(0.5);
     if (crushed > 0.0) {
-        let vo = voronoi(p * 70.0);
-        crumb = vo.x / 70.0;
-        let j = (h2(vec2<f32>(vo.y * 91.0, 3.0)) - 0.5) * 0.02;
-        off += vec2<f32>(j.x / (2.0 * asp), -j.y * 0.5) * crushed;
+        let vo = voronoi(p * 90.0 + (fbm(p * 12.0) - 0.5) * 2.0);
+        crumb = vo.x / 90.0;
+        crumb_rnd = h2(vec2<f32>(vo.y * 91.0, 3.0));
+        off += to_uv((crumb_rnd - 0.5) * 0.025, asp) * crushed;
     }
-    var c = seen(i.uv, off, split * 0.25 + 0.04 * cracked);
-    if (crushed > 0.0) {
-        // (frosted: what's behind blurred and whitened)
-        var blur = vec3<f32>(0.0);
-        for (var k = 0; k < 6; k++) {
-            let ang = f32(k) / 6.0 * TAU;
-            blur += seen(i.uv, off + vec2<f32>(cos(ang), sin(ang)) * 0.006, 0.4);
-        }
-        c = mix(c, blur / 6.0 * 0.8 + vec3<f32>(0.18, 0.19, 0.2), crushed * 0.8);
-        let cl = (1.0 - smoothstep(0.0, px * 1.5, crumb)) * crushed;
-        c = mix(c, vec3<f32>(0.95, 0.97, 1.0), cl * 0.6);
-    }
-    // each piece catches the light its own amount: a sheen running across it
-    let sheen = (rnd.y - 0.35) * 0.07 * cracked * (0.6 + 0.4 * sin(dot(p, rnd * 9.0)));
+    // ---- the crack itself: its core, the band refracting across it, its dark rim
+    let hackle = 1.0 + 2.2 * smoothstep(0.72, 1.0, vnoise(vec2<f32>(r * 260.0, id * 3.1))) * exp(-r * 5.0);
+    let band = px * (1.3 + 3.0 * exp(-r * 3.5)) * (0.6 + 0.6 * deep) * hackle;
+    let t = d / band;
+    let in_band = (1.0 - smoothstep(0.55, 1.0, t)) * fade_in * cracked;
+    // (across the break the picture's displaced, a step one way then the other, its colours split)
+    let across = to_uv(nrm * band * 1.6 * (0.5 - t), asp);
+    var c = seen(i.uv, off, 0.2 + 0.05 * cracked);
+    let refr = seen(i.uv, off + across, 2.5);
+    c = mix(c, refr * 1.05, in_band * 0.75);
+    // (the dark rim, light lost at the break's edge by total internal reflection)
+    let rim = smoothstep(0.45, 0.9, t) * (1.0 - smoothstep(1.0, 2.4, t)) * fade_in * cracked;
+    c *= 1.0 - rim * 0.4 * deep;
+    // (the core: light scattered in the break, glinting where its face meets the light, a little
+    // rainbow in it)
+    // (at least a pixel wide, so the fainter cracks still show as hairlines)
+    let core_w = max(px * 0.9, band * 0.3);
+    let core = (1.0 - smoothstep(core_w * 0.35, core_w, d)) * fade_in * cracked;
+    let facing = pow(abs(dot(nrm, light)), 3.0);
+    // (glints in short bright runs, where the break's face catches the light)
+    let glint = smoothstep(0.62, 0.9, vnoise(vec2<f32>(r * 45.0 + id * 1.7, id))) * facing;
+    let hue = vnoise(vec2<f32>(r * 9.0, id * 2.3));
+    let rainbow = 0.5 + 0.5 * cos(TAU * (hue + vec3<f32>(0.0, 0.33, 0.67)));
+    let bright = 0.55 + 0.3 * deep + 0.9 * glint;
+    c = mix(c, vec3<f32>(0.9, 0.93, 0.97) * bright + rainbow * 0.18 * glint, core * (0.6 + 0.3 * deep));
+
+    // ---- each piece catches the light its own amount, a sheen sloping across it
+    // (the slope a gentle gradient, the same size far out as near: not growing with the distance)
+    let slope = clamp(dot(radial * min(r, 0.4) / 0.4, rnd - 0.5), -0.5, 0.5);
+    let sheen = ((rnd.y - 0.4) * 0.05 + slope * 0.035) * cracked;
     c += vec3<f32>(sheen * 0.95, sheen, sheen * 1.08);
 
-    // the cracks: light scattered bright in them, a dark rim either side, thicker near the hit
-    let w = px * (0.9 + 1.8 * exp(-r * 4.0));
-    let line = (1.0 - smoothstep(w * 0.35, w, d)) * fade_in;
-    let rim = (1.0 - smoothstep(w, w * 3.5, d)) * fade_in;
-    let glint = 0.55 + 0.45 * vnoise(vec2<f32>(r * 30.0, th * 4.0));
-    c *= 1.0 - rim * 0.35;
-    c = mix(c, vec3<f32>(0.88, 0.92, 0.97) * (0.75 + 0.6 * glint), line * 0.9);
-
-    // the hole where it went through: dark, ragged, a bright broken edge round it
-    let hole_r = 0.022 * (0.7 + 0.6 * vnoise(cs * 3.0 + 7.0));
+    // ---- the crushed crater: frosted white, blurred behind, its crumbs' edges bright
+    if (crushed > 0.0) {
+        var blur = vec3<f32>(0.0);
+        for (var k = 0; k < 8; k++) {
+            let ang = f32(k) / 8.0 * TAU;
+            blur += seen(i.uv, off + vec2<f32>(cos(ang), sin(ang)) * 0.008, 0.5);
+        }
+        let frost = blur / 8.0 * 0.55 + vec3<f32>(0.36, 0.37, 0.4) + (crumb_rnd.x - 0.5) * 0.16;
+        c = mix(c, frost, crushed * 0.9);
+        let cl = (1.0 - smoothstep(0.0, px * 1.6, crumb)) * crushed;
+        c = mix(c, vec3<f32>(0.96, 0.97, 1.0), cl * (0.45 + 0.4 * crumb_rnd.y));
+    }
+    // ---- the hole where it went through: dark, ragged, a bright broken edge round it
+    let hole_r = 0.02 * (0.65 + 0.7 * fbm(radial * 3.0 + 7.0));
     let hole = 1.0 - smoothstep(hole_r - px, hole_r + px, r);
     let hole_edge = (1.0 - smoothstep(0.0, px * 2.5, abs(r - hole_r))) * (1.0 - hole);
-    c = mix(c, c * 0.15, hole);
-    c = mix(c, vec3<f32>(1.0), hole_edge * 0.8);
+    c = mix(c, c * 0.12, hole);
+    c = mix(c, vec3<f32>(1.0), hole_edge * 0.85);
 
-    // grime from the hit, a little darker round it
-    c *= 1.0 - 0.12 * exp(-r * 5.0);
+    // ---- glass dust round the hit: specks catching the light
+    let cell = floor(p / (px * 3.0));
+    let sp = h2(cell * 0.73 + 31.0);
+    let dust_k = exp(-r * 6.0) * 0.9 + 0.03;
+    if (sp.x > 1.0 - 0.02 * dust_k * cracked) {
+        c = mix(c, vec3<f32>(1.0), 0.5 + 0.5 * sp.y);
+    }
+    // ---- the light scattered by the broken glass: a milky haze, strongest round the hit
+    let lum = dot(c, vec3<f32>(0.299, 0.587, 0.114));
+    let haze = (0.05 + 0.18 * exp(-r * 3.0) + 0.12 * web) * cracked;
+    c = mix(c, vec3<f32>(0.62, 0.65, 0.7) * (0.5 + lum), haze * 0.5);
 
-    // splinters flying off it, glinting, and the flash of it
+    // ---- splinters flying off it, glinting, and the flash of it
     if (since < 0.6) {
         for (var k = 0; k < 28; k++) {
             let kf = f32(k);
@@ -1256,12 +1373,18 @@ struct Targets {
     /// a second, for two passes after (depth of field, then the lens), and the group reading it
     frame2: wgpu::TextureView,
     lens_group2: wgpu::BindGroup,
+    /// a shot's last frame, kept to cross-fade from, and the group reading it
+    held: wgpu::TextureView,
+    held_group: wgpu::BindGroup,
 }
 
 /// The cracked lens's pass: drawn over the whole picture, reading the frame.
 struct Lens {
     pipeline: wgpu::RenderPipeline,
     dof_pipeline: wgpu::RenderPipeline,
+    /// a kept frame put on screen as it is, and over the picture (a cross-fade)
+    copy_pipeline: wgpu::RenderPipeline,
+    fade_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -1548,18 +1671,20 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("lens"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
-        let post = |label: &str, fs: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let post = |label: &str, fs: &str, blend: Option<wgpu::BlendState>| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&pl),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_lens"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
             multiview: None,
             cache: None,
         });
-        let dof_pipeline = post("depth of field", "fs_dof");
+        let dof_pipeline = post("depth of field", "fs_dof", None);
+        let copy_pipeline = post("copy", "fs_copy", None);
+        let fade_pipeline = post("cross-fade", "fs_fade", Some(wgpu::BlendState::ALPHA_BLENDING));
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("lens"),
             layout: Some(&pl),
@@ -1573,7 +1698,7 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lens"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("lens"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        Lens { pipeline, dof_pipeline, layout, uniforms, sampler }
+        Lens { pipeline, dof_pipeline, copy_pipeline, fade_pipeline, layout, uniforms, sampler }
     };
     let mut game = Game::new();
     game.scene.bake_world = world.is_some();
@@ -1698,6 +1823,17 @@ impl Arena {
     }
     /// A best moment replaying, moves `from` to `to` (the lens cracks only by a throw in it, and
     /// is whole once it's over); `to` below `from`: none.
+    /// The pre-fight intro playing (the camera circling the two as they square up), or not.
+    pub fn set_intro(&mut self, on: bool) {
+        if on && !self.game.intro {
+            self.game.intro_t = 0.0;
+        }
+        self.game.intro = on;
+    }
+    /// When the intro's wide shot begins (seconds in): the page's tale of the tape comes in then.
+    pub fn intro_wide() -> f32 {
+        gitjourney_core::fighter::INTRO_WIDE
+    }
     pub fn set_replay(&mut self, from: u32, to: u32) {
         self.game.replay = (to >= from).then_some((from as usize, to as usize));
     }
@@ -1720,6 +1856,10 @@ impl Arena {
     pub fn set_body_shape(&mut self, name: &str, age: f32, gender: f32, muscle: f32, weight: f32, height: f32, african: f32, asian: f32, caucasian: f32) {
         let shape = gitjourney_core::fighter::BodyShape { age, gender, muscle, weight, height, african, asian, caucasian };
         self.game.set_body_shape(name, Some(shape));
+    }
+    /// Makes `name`'s body for slot `k` ahead of their fight (see Game::prepare_body).
+    pub fn prepare_body(&mut self, name: &str, k: usize) {
+        self.game.prepare_body(name, k);
     }
     /// Gives `name` their own body back.
     pub fn clear_body_shape(&mut self, name: &str) {
@@ -1756,7 +1896,15 @@ impl Arena {
     /// commit index (-1 none), ts, over, waiting, then the state as shown: hp ×2, score ×2,
     /// meter ×2, rounds ×2, round, commits ×2; … 66: a squash throw's landing (see below)].
     pub fn hud(&self) -> Vec<f64> {
-        let h = self.game.hud();
+        Self::hud_array(self.game.hud())
+    }
+    /// Move `i`'s HUD (the same layout), as it stands once it has landed: the whole fight can be
+    /// read ahead of time, for the commentary (www/fighter-commentary.js).
+    pub fn move_hud(&self, i: u32) -> Vec<f64> {
+        Self::hud_array(self.game.hud_at(i as usize))
+    }
+    /// A moment's HUD, as the array the page reads (see hud).
+    fn hud_array(h: Hud<'_>) -> Vec<f64> {
         let b = |x: bool| if x { 1.0 } else { 0.0 };
         let mut o = Vec::with_capacity(32);
         match h.mv {
@@ -1800,6 +1948,19 @@ impl Arena {
             )
         };
         format!("[{}]", f.stats().iter().map(one).collect::<Vec<_>>().join(","))
+    }
+    /// Each fighter's background as the fight began, as JSON: [{commits, total, days, firstTs,
+    /// lastTs, atTs, rank, authors, added, area, file}, …] (times in seconds, null if none).
+    pub fn backgrounds(&self) -> String {
+        let num = |v: f64| if v.is_finite() { format!("{v}") } else { "null".into() };
+        let text = |v: &str| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""));
+        let one = |b: &gitjourney_core::fighter::Background| {
+            format!(
+                r#"{{"commits":{},"total":{},"days":{},"firstTs":{},"lastTs":{},"atTs":{},"rank":{},"authors":{},"added":{},"area":{},"file":{}}}"#,
+                b.commits, b.total, b.days, num(b.first_ts), num(b.last_ts), num(b.at_ts), b.rank, b.authors, b.added, text(&b.area), text(&b.file)
+            )
+        };
+        format!("[{}]", self.game.backgrounds().iter().map(one).collect::<Vec<_>>().join(","))
     }
     /// Move `i`'s overwritten files (the first few), '\n'-separated.
     pub fn move_files(&self, i: u32) -> String {
@@ -1884,7 +2045,7 @@ impl Arena {
         self.queue.write_buffer(&self.uniforms, 0, bytes_of(&[u]));
         if scene.parts.len() > self.capacity {
             self.capacity = scene.parts.len().next_power_of_two();
-            self.instances = instance_buffer(&self.device, self.capacity);
+            std::mem::replace(&mut self.instances, instance_buffer(&self.device, self.capacity)).destroy();
         }
         if !scene.parts.is_empty() {
             self.queue.write_buffer(&self.instances, 0, bytes_of(&scene.parts));
@@ -1893,8 +2054,19 @@ impl Arena {
         // draws every frame
         for k in 0..MAX_FIGHTERS {
             match &scene.skin_meshes[k] {
-                None => self.skin_gpu[k] = None,
+                // (a body's buffers, when it's gone or made again, destroyed: not left for the
+                // garbage collector, which may be a long time coming)
+                None => {
+                    if let Some(g) = self.skin_gpu[k].take() {
+                        g.1.destroy();
+                        g.2.destroy();
+                    }
+                }
                 Some(mesh) if self.skin_gpu[k].as_ref().map(|g| g.0) != Some(mesh.key) => {
+                    if let Some(g) = self.skin_gpu[k].take() {
+                        g.1.destroy();
+                        g.2.destroy();
+                    }
                     let vb = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("body"), size: (mesh.verts.len() * std::mem::size_of::<SkinVert>()).max(4) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
                     self.queue.write_buffer(&vb, 0, bytes_of(&mesh.verts));
                     let ib = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("body triangles"), size: ((mesh.indices.len() * 4 + 3) & !3).max(4) as u64, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -1916,7 +2088,10 @@ impl Arena {
             if self.cloth_gpu[k].as_ref().is_none_or(|c| c.2 < need.0 || c.3 < need.1) {
                 let vb = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("cloth"), size: (need.0 * 2 * std::mem::size_of::<SkinVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
                 let ib = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("cloth triangles"), size: (need.1 * 2 * 4) as u64, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-                self.cloth_gpu[k] = Some((vb, ib, need.0 * 2, need.1 * 2, 0));
+                if let Some(old) = self.cloth_gpu[k].replace((vb, ib, need.0 * 2, need.1 * 2, 0)) {
+                    old.0.destroy();
+                    old.1.destroy();
+                }
             }
             let c = self.cloth_gpu[k].as_mut().expect("made above");
             self.queue.write_buffer(&c.0, 0, bytes_of(verts));
@@ -1978,7 +2153,9 @@ impl Arena {
             };
             let (frame, frame2) = (frame_tex("frame"), frame_tex("frame, again"));
             let (lens_group, lens_group2) = (reading(&frame), reading(&frame2));
-            self.targets = Some(Targets { size, color, depth: tex(wgpu::TextureFormat::Depth24Plus, "depth"), frame, lens_group, frame2, lens_group2 });
+            let held = frame_tex("kept frame");
+            let held_group = reading(&held);
+            self.targets = Some(Targets { size, color, depth: tex(wgpu::TextureFormat::Depth24Plus, "depth"), frame, lens_group, frame2, lens_group2, held, held_group });
         }
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
@@ -2004,16 +2181,21 @@ impl Arena {
         // (and an instant replay's depth of field: first, if both)
         let cracked = scene.lens[3] > 0.0;
         let dof = scene.dof[1] > 0.0;
-        if cracked || dof {
+        // (a cross-fade: this frame kept, a shot's last, drawn into the kept frame and from there to
+        // the screen; or a kept frame faded out over this one)
+        let keep = scene.fade[1] > 0.0;
+        let fade = scene.fade[0] > 0.0;
+        if cracked || dof || fade {
             let l = scene.lens;
             let asp = size.0 as f32 / size.1.max(1) as f32;
             // (the blur in pixels as the scene gives it for 1080 high, for the picture as it is)
             let k = size.1 as f32 / 1080.0;
             let d = scene.dof;
-            let u: [f32; 12] = [l[0], l[1], l[2], l[3], asp, 2.0 / size.1.max(1) as f32, scene.time, 0.0, d[0], d[1] * k, (d[2] * k).max(1.0), 0.0];
+            let u: [f32; 12] = [l[0], l[1], l[2], l[3], asp, 2.0 / size.1.max(1) as f32, scene.time, 0.0, d[0], d[1] * k, (d[2] * k).max(1.0), scene.fade[0].clamp(0.0, 1.0)];
             self.queue.write_buffer(&self.lens.uniforms, 0, bytes_of(&u));
         }
-        let out = if cracked || dof { &targets.frame } else { &view };
+        let fin = if keep { &targets.held } else { &view };
+        let out = if cracked || dof { &targets.frame } else { fin };
         {
             let (view_, resolve) = match &targets.color {
                 Some(ms) => (ms, Some(out)),
@@ -2091,10 +2273,25 @@ impl Arena {
             pass.draw(0..3, 0..1);
         };
         if dof {
-            post(&self.lens.dof_pipeline, &targets.lens_group, if cracked { &targets.frame2 } else { &view }, "depth of field");
+            post(&self.lens.dof_pipeline, &targets.lens_group, if cracked { &targets.frame2 } else { fin }, "depth of field");
         }
         if cracked {
-            post(&self.lens.pipeline, if dof { &targets.lens_group2 } else { &targets.lens_group }, &view, "lens");
+            post(&self.lens.pipeline, if dof { &targets.lens_group2 } else { &targets.lens_group }, fin, "lens");
+        }
+        if keep {
+            post(&self.lens.copy_pipeline, &targets.held_group, &view, "kept frame");
+        }
+        if fade && !keep {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cross-fade"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.lens.fade_pipeline);
+            pass.set_bind_group(0, &targets.held_group, &[]);
+            pass.draw(0..3, 0..1);
         }
         self.queue.submit(Some(encoder.finish()));
         frame.present();

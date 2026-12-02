@@ -83,11 +83,24 @@ function lastPageOf(link) {
   return m ? +m[1] : 1;
 }
 
+/** Each author's GitHub picture (by the git name they commit as), as GitHub's listings gave it:
+ *  only GitHub's own avatar host, the one the page's CSP lets in. */
+const faces = new Map();
+function noteFace(name, url) {
+  if (!name || typeof url !== 'string' || faces.has(name)) return;
+  try { if (new URL(url).host === 'avatars.githubusercontent.com') faces.set(name, url); } catch { /* (not a URL) */ }
+}
+/** A commit author's GitHub picture, if a listing has given one. */
+export function faceOf(name) {
+  return faces.get(name) ?? null;
+}
+export { noteFace };
 /** A listed commit, as the loader takes it: { sha, ts, author, msg, parents } (from GitHub's JSON,
  *  as the map and its parts were saved, or already plain). */
 function itemOf(c) {
   if (!c) return null;
   if (c.commit) {
+    noteFace(c.commit.author?.name ?? c.author?.login, c.author?.avatar_url);
     return {
       sha: c.sha,
       ts: Date.parse(c.commit.author?.date ?? c.commit.committer?.date ?? '') / 1000,
@@ -102,7 +115,8 @@ function itemOf(c) {
 /** …and back to GitHub's shape to be saved, as it always was (an older page reads it too). */
 function rawOf(c) {
   const date = Number.isFinite(c.ts) ? new Date(c.ts * 1000).toISOString() : undefined;
-  return { sha: c.sha, commit: { author: { name: c.author, date }, message: c.msg }, parents: (c.parents ?? []).map((sha) => ({ sha })) };
+  const face = faces.get(c.author);
+  return { sha: c.sha, commit: { author: { name: c.author, date }, message: c.msg }, ...(face ? { author: { avatar_url: face } } : {}), parents: (c.parents ?? []).map((sha) => ({ sha })) };
 }
 
 /** A commit's own answer → its files (renames are a removal and an addition). */

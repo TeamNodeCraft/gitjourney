@@ -7,7 +7,7 @@
 // The density bars come from the tracker's weekly stats, so the whole range shows without
 // listing it.
 
-import { initHistory, loadViz, cacheGet, commitFiles, estimate, stepFor, setHistoryRepo, setHistoryLocal, startHistory, onHistory, appendHistory } from './history.js';
+import { initHistory, loadViz, cacheGet, commitFiles, estimate, stepFor, setHistoryRepo, setHistoryLocal, startHistory, onHistory, appendHistory, noteFace } from './history.js';
 
 const $ = (s) => document.querySelector(s);
 /** real seconds of playback to have loaded ahead of the playhead: at least MIN_AHEAD commits,
@@ -210,6 +210,7 @@ function resize() {
 // ------------------------------------------------------------ the listing
 
 function entryOf(c) {
+  noteFace(c.commit?.author?.name ?? c.author?.login, c.author?.avatar_url);
   return {
     sha: c.sha,
     ts: Date.parse(c.commit?.author?.date ?? c.commit?.committer?.date ?? '') / 1000,

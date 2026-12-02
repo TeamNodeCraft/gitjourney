@@ -14,6 +14,9 @@ cd "$(dirname "$0")"
 TOOLCHAIN="${TOOLCHAIN:-$HOME/.rustup/toolchains/nightly-2026-09-30-aarch64-apple-darwin}"
 [ -d "$TOOLCHAIN/bin" ] && export PATH="$TOOLCHAIN/bin:$PATH"
 export PATH="$HOME/.cargo/bin:$PATH"
+# (wasm SIMD, 128-bit: the voice's network and the rest vectorised, 2-3x the speed; every browser
+# with WebGPU has it, and every one since 2023)
+export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+simd128"
 cargo build --release -p gitjourney-web -p gitjourney-viz -p gitjourney-voice --target wasm32-unknown-unknown \
   -Z build-std=std,panic_abort
 wasm-bindgen --target web --no-typescript --out-dir www/web \

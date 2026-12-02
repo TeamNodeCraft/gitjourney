@@ -108,6 +108,32 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     t
 }
 
+/// `w` against four vectors at once (each as long as `w`), each read of `w` used four times.
+#[inline]
+pub fn dot4(w: &[f32], x: [&[f32]; 4]) -> [f32; 4] {
+    let n = w.len();
+    let mut s = [[0.0f32; 8]; 4];
+    let chunks = n / 8;
+    for c in 0..chunks {
+        let wc = &w[c * 8..c * 8 + 8];
+        for (k, xk) in x.iter().enumerate() {
+            let xc = &xk[c * 8..c * 8 + 8];
+            for l in 0..8 {
+                s[k][l] += wc[l] * xc[l];
+            }
+        }
+    }
+    let mut out = [0.0f32; 4];
+    for k in 0..4 {
+        let mut t: f32 = s[k].iter().sum();
+        for i in chunks * 8..n {
+            t += w[i] * x[k][i];
+        }
+        out[k] = t;
+    }
+    out
+}
+
 /// A linear layer: `w` is `[out][in]`.
 #[derive(Clone, Debug)]
 pub struct Linear {
@@ -119,12 +145,24 @@ impl Linear {
     /// Over rows: `x` is `[n][in]`, out `[n][out]`.
     pub fn rows(&self, x: &M) -> M {
         assert_eq!(x.cols, self.w.cols, "linear in");
-        let mut o = M::zeros(x.rows, self.w.rows);
-        for r in 0..x.rows {
-            let xr = x.row(r);
-            let orow = o.row_mut(r);
-            for (j, out) in orow.iter_mut().enumerate() {
-                *out = dot(self.w.row(j), xr) + self.b.get(j).copied().unwrap_or(0.0);
+        let (n, outs) = (x.rows, self.w.rows);
+        let mut o = M::zeros(n, outs);
+        // (output by output, each weight row read once for every row of x, four rows at a time: the
+        // weights, megabytes, streamed through once, not once a row; x, small, stays in cache)
+        for j in 0..outs {
+            let wj = self.w.row(j);
+            let b = self.b.get(j).copied().unwrap_or(0.0);
+            let mut r = 0;
+            while r + 4 <= n {
+                let s = dot4(wj, [x.row(r), x.row(r + 1), x.row(r + 2), x.row(r + 3)]);
+                for (k, v) in s.iter().enumerate() {
+                    o.d[(r + k) * outs + j] = v + b;
+                }
+                r += 4;
+            }
+            while r < n {
+                o.d[r * outs + j] = dot(wj, x.row(r)) + b;
+                r += 1;
             }
         }
         o
@@ -340,3 +378,4 @@ pub fn leaky(x: M, slope: f32) -> M {
 pub fn gelu(x: M) -> M {
     x.map(|v| 0.5 * v * (1.0 + (0.797_884_6 * (v + 0.044715 * v * v * v)).tanh()))
 }
+

@@ -72,13 +72,13 @@ impl AdaIn {
 /// StyleTTS 2's AdainResBlk1d: norm, LeakyReLU(0.2), (upsample: a depthwise transposed conv),
 /// conv, norm, LeakyReLU, conv; plus the shortcut (upsampled, 1x1-convolved if the width changes);
 /// over √2.
-struct AdainRes {
-    norm1: AdaIn,
-    norm2: AdaIn,
-    conv1: Conv,
-    conv2: Conv,
-    sc: Option<Conv>,
-    pool: Option<ConvT>,
+pub(crate) struct AdainRes {
+    pub(crate) norm1: AdaIn,
+    pub(crate) norm2: AdaIn,
+    pub(crate) conv1: Conv,
+    pub(crate) conv2: Conv,
+    pub(crate) sc: Option<Conv>,
+    pub(crate) pool: Option<ConvT>,
 }
 
 impl AdainRes {
@@ -177,20 +177,20 @@ pub struct Kokoro {
     lstm: Lstm,
     dur_proj: Linear,
     shared: Lstm,
-    f0: Vec<AdainRes>,
-    n: Vec<AdainRes>,
-    f0_proj: Conv,
-    n_proj: Conv,
+    pub(crate) f0: Vec<AdainRes>,
+    pub(crate) n: Vec<AdainRes>,
+    pub(crate) f0_proj: Conv,
+    pub(crate) n_proj: Conv,
     // the text encoder
     emb: M,
     cnn: Vec<(Conv, Vec<f32>, Vec<f32>)>,
     t_lstm: Lstm,
     // the decoder
-    f0_conv: Conv,
-    n_conv: Conv,
-    encode: AdainRes,
-    asr_res: Conv,
-    decode: Vec<AdainRes>,
+    pub(crate) f0_conv: Conv,
+    pub(crate) n_conv: Conv,
+    pub(crate) encode: AdainRes,
+    pub(crate) asr_res: Conv,
+    pub(crate) decode: Vec<AdainRes>,
     // the generator
     l_linear: Linear,
     pub(crate) ups: Vec<ConvT>,
@@ -331,16 +331,39 @@ impl Kokoro {
         self.generate(&x, &s, &f0)
     }
 
-    /// The same, the generator on the GPU.
+    /// The same, on the GPU from the pitch and energy on: the predictor's and the text encoder's
+    /// recurrent parts here, the convolutions there.
     pub async fn speak_gpu(&self, gpu: &crate::gpu::Gpu, gen: &crate::gpu::GpuGen, ids: &[i64], voice: &[f32], speed: f32) -> Vec<f32> {
-        let (x, s, f0) = self.front(ids, voice, speed);
-        gen.generate(gpu, self, &x, &s, &f0).await
+        let (sh, asr) = self.front_rec(ids, voice, speed);
+        gen.speak(gpu, self, &sh, &asr, &voice[128..256], &voice[..128]).await
     }
 
     /// Everything before the generator: its input `[512][frames]`, the decoder's style, F0.
     pub fn front(&self, ids: &[i64], voice: &[f32], speed: f32) -> (M, Vec<f32>, Vec<f32>) {
-        let n = ids.len();
         let (s_dec, s_pred) = (&voice[..128], &voice[128..256]);
+        let (sh, asr) = self.front_rec(ids, voice, speed);
+        #[allow(clippy::let_unit_value)]
+        let mut t = clock();
+        // pitch and energy
+        let mut f0 = sh.clone();
+        for b in &self.f0 {
+            f0 = b.run(&f0, s_pred);
+        }
+        let f0 = self.f0_proj.run(&f0); // [1][2 frames]
+        let mut nn_ = sh;
+        for b in &self.n {
+            nn_ = b.run(&nn_, s_pred);
+        }
+        let nrg = self.n_proj.run(&nn_);
+        lap("pitch and energy", &mut t);
+        (self.decode(&asr, &f0, &nrg, s_dec), s_dec.to_vec(), f0.row(0).to_vec())
+    }
+
+    /// The recurrent parts before the generator (ALBERT, the durations, the LSTMs): the shared
+    /// LSTM's out `[512][frames]`, for the pitch and energy, and the aligned text `[512][frames]`.
+    pub fn front_rec(&self, ids: &[i64], voice: &[f32], speed: f32) -> (M, M) {
+        let n = ids.len();
+        let s_pred = &voice[128..256];
         #[allow(clippy::let_unit_value)]
         let mut t = clock();
         // durations
@@ -387,19 +410,7 @@ impl Kokoro {
             o
         };
         let en = align(&d); // [640][frames]
-        // pitch and energy
         let sh = self.shared.run(&en.t()).t(); // [512][frames]
-        let mut f0 = sh.clone();
-        for b in &self.f0 {
-            f0 = b.run(&f0, s_pred);
-        }
-        let f0 = self.f0_proj.run(&f0); // [1][2 frames]
-        let mut nn_ = sh;
-        for b in &self.n {
-            nn_ = b.run(&nn_, s_pred);
-        }
-        let nrg = self.n_proj.run(&nn_);
-        lap("pitch and energy", &mut t);
         // the text encoder
         let mut te = M::zeros(n, self.emb.cols);
         for (t, &id) in ids.iter().enumerate() {
@@ -413,8 +424,8 @@ impl Kokoro {
         }
         let t_en = self.t_lstm.run(&te.t()); // [n][512]
         let asr = align(&t_en); // [512][frames]
-        lap("text encoder", &mut t);
-        (self.decode(&asr, &f0, &nrg, s_dec), s_dec.to_vec(), f0.row(0).to_vec())
+        lap("shared lstm, text encoder", &mut t);
+        (sh, asr)
     }
 
     fn decode(&self, asr: &M, f0_curve: &M, n_curve: &M, s: &[f32]) -> M {

@@ -5,9 +5,10 @@
 // wasm the history playback loads. This file feeds it the history the playback has downloaded,
 // and draws the HUD over the picture: the bars, names, scores, announcer and captions.
 
-import { fightHistory, ensureHistory, historyCost, loadViz } from './history.js';
+import { fightHistory, ensureHistory, historyCost, loadViz, faceOf } from './history.js';
 import { CALLS } from './fighter-calls.js';
-import { audioStart, audioPause, audioFrame, audioReset, setRoom as audioRoom, setSound, setMusic, soundEnabled, musicEnabled, setVoice, audioPrepare } from './fighter-audio.js';
+import { audioStart, audioPause, audioFrame, audioReset, setRoom as audioRoom, setSound, setMusic, soundEnabled, musicEnabled, setVoice, audioPrepare, audioWarm, audioCommentary, audioReadyFor, audioSayNow, audioPrepareFirst } from './fighter-audio.js';
+import { commentary } from './fighter-commentary.js';
 
 const fmt = new Intl.NumberFormat();
 const el = (id) => document.getElementById(id);
@@ -74,10 +75,17 @@ async function ensureArena() {
   return arena;
 }
 
+/** The canvas's size in CSS pixels, kept by a ResizeObserver: read every frame, clientWidth would
+ *  make the browser lay the page out again whenever anything on it had changed. */
+let canvasBox = null;
 function sizeCanvas() {
   const c = el('gf-canvas');
+  if (!canvasBox) {
+    canvasBox = { w: c.clientWidth, h: c.clientHeight };
+    new ResizeObserver(([e]) => { canvasBox = { w: e.contentRect.width, h: e.contentRect.height }; }).observe(c);
+  }
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = Math.max(1, Math.round(c.clientWidth * dpr)), h = Math.max(1, Math.round(c.clientHeight * dpr));
+  const w = Math.max(1, Math.round(canvasBox.w * dpr)), h = Math.max(1, Math.round(canvasBox.h * dpr));
   if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
   arena?.resize(w, h, dpr);
 }
@@ -283,6 +291,8 @@ function showNext(on) {
     box.querySelector('.gf-next-why').textContent = pick.why;
     box.querySelector('.gf-next-files').textContent = f.files.slice(0, 3).map(base).join(', ');
     box.hidden = false;
+    // (its two's bodies made now, a frame or two after this one, not as their fight begins)
+    if (!f.arena) setTimeout(() => { if (next?.f === f) castOf(f).slice(0, 2).forEach((n, k) => arena?.prepare_body?.(n, k)); }, 50);
   }
   // (held while the pointer or the keyboard is on the boxes: choosing a best moment, say)
   const now = performance.now();
@@ -318,6 +328,35 @@ function prepareCalls(f) {
     ...cast.map((n) => say(CALLS.winner(n))), say(CALLS.draw()),
   ];
   audioPrepare([...new Set(texts)]);
+}
+
+/** Each fighter's background as the fight began (see Arena.backgrounds), or none. */
+function backgroundsNow() {
+  try { return JSON.parse(arena.backgrounds?.() ?? '[]'); } catch { return []; }
+}
+
+/** The commentator's lines for this fight (www/fighter-commentary.js, rules and templates, from
+ *  the arena's own numbers): given to the voice, and asked for ahead in move order, after the calls. */
+function prepareCommentary() {
+  try {
+    const count = arena.move_hud(0)[1];
+    const f = current;
+    const list = commentary({
+      names: names.slice(),
+      count,
+      move: (i) => arena.move_hud(i),
+      files: (i) => arena.move_files(i).split('\n').filter(Boolean),
+      msg: (i) => { const c = arena.move_hud(i)[14]; return c >= 0 ? msgs[c] ?? '' : ''; },
+      about: f ? { exchanges: f.ex, files: f.files ?? [], days: Math.max(1, Math.round((f.end - f.start) / 86400)), place: scene === RING ? RING_NAME : ROOM_NAMES[scene], backgrounds: backgroundsNow() } : null,
+    });
+    audioCommentary(list);
+    audioPrepare([...new Set(list.filter(Boolean).map((c) => c.text))]);
+    return list;
+  } catch (e) {
+    audioCommentary(null);
+    console.warn('gitFighter: no commentary for this fight:', e);
+    return null;
+  }
 }
 
 /** The fight's best moments (the busiest runs of moves: blows, big techniques, throws, specials,
@@ -524,8 +563,91 @@ function startFight(f, auto = false, forcedRoom = null) {
   el('gf-next').hidden = true;
   el('gf-best').hidden = true;
   begin(castOf(f));
+  // (the commentary asked for first, in the order it's said, then the fixed calls)
+  const talk = prepareCommentary();
   prepareCalls(f);
+  // (and ahead of them all: the opening line, then each round's call, so no round's called after
+  // it's begun)
+  audioPrepareFirst([talk?.[0]?.text, f.arena ? CALLS.royal().say : CALLS.round(1).say, CALLS.fight().say,
+    ...(f.arena ? [] : [2, 3, 4, 5].map((n) => CALLS.round(n).say))].filter(Boolean));
   prepareBest();
+  // (before it begins, the intro: close-ups of each in the dark, their faces, their fists punched
+  // together; then the tale of the tape, the camera round the two warming up; long enough for the
+  // commentator's opening line, and the next few, to be made: the fight begins with it, not in silence)
+  // (the opening line's said in the intro, over the tale of the tape, not at the first move: the
+  // fight begins once it's said, and round one with its own call)
+  const intro = talk?.[0]?.text;
+  if (talk?.[0]) talk[0] = null;
+  lockIntro(false);
+  if (!f.arena && arena.playing()) {
+    const token = ++opening;
+    lockIntro(true);
+    arena.set_playing(false);
+    arena.set_intro(true);
+    syncPlay();
+    el('gf-stage').classList.add('gf-intro');
+    const wide = (viz?.Arena?.intro_wide?.() ?? 6.8) * 1000;
+    const live = () => token === opening && current === f && fighting;
+    const voice = intro && soundEnabled() ? audioReadyFor(intro, 12000) : Promise.resolve(false);
+    const atWide = new Promise((r) => setTimeout(r, wide));
+    atWide.then(() => { if (live()) showTape(f); });
+    // (from the wide shot: the opening line said as soon as it's made, then the bell; without it,
+    // a couple of seconds of the wide shot)
+    Promise.all([voice, atWide])
+      .then(([ready]) => (ready && live() ? audioSayNow(intro) : new Promise((r) => setTimeout(r, 2500))))
+      .then(() => {
+        if (!live()) return;
+        lockIntro(false);
+        hideTape();
+        arena.set_intro(false);
+        audioReset();
+        arena.seek(0);
+        arena.set_playing(true);
+        syncPlay();
+      });
+  }
+}
+/** The tale of the tape: each fighter's picture, name and commits, what the fight's about. */
+function showTape(f) {
+  const box = el('gf-tape');
+  const last = arena.move_hud(Math.max(0, arena.move_hud(0)[1] - 1));
+  const cast = castOf(f);
+  const days = Math.max(1, Math.round((f.end - f.start) / 86400));
+  [['.p1', cast[0], last[27]], ['.p2', cast[1], last[28]]].forEach(([at, name, commits]) => {
+    const plate = box.querySelector(at);
+    plate.querySelector('b').textContent = label(name);
+    plate.querySelector('span').textContent = `${fmt.format(commits ?? 0)} commits`;
+    // (their GitHub picture, if the listing gave one; a robot or agent keeps just its badge)
+    const img = plate.querySelector('.gf-tape-face');
+    const url = faceOf(name);
+    img.hidden = true;
+    img.onload = () => { img.hidden = false; };
+    img.onerror = () => { img.hidden = true; };
+    if (url) img.src = `${url}${url.includes('?') ? '&' : '?'}s=160`;
+    else img.removeAttribute('src');
+  });
+  box.querySelector('.gf-tape-about').textContent = `${fmt.format(f.ex)} exchanges over ${(f.files ?? []).slice(0, 2).map(base).join(', ')} · ${days} day${days === 1 ? '' : 's'} · ${scene === RING ? RING_NAME : ROOM_NAMES[scene]}`;
+  box.classList.remove('leaving');
+  // (the paused first move's banner and caption kept out of it)
+  el('gf-stage').classList.add('gf-intro');
+  // (its animations from the start each time)
+  box.hidden = true;
+  void box.offsetWidth;
+  box.hidden = false;
+}
+function hideTape() {
+  const box = el('gf-tape');
+  el('gf-stage').classList.remove('gf-intro');
+  if (box.hidden) return;
+  box.classList.add('leaving');
+  setTimeout(() => { if (box.classList.contains('leaving')) { box.hidden = true; box.classList.remove('leaving'); } }, 360);
+}
+let opening = 0;
+/** The intro running: nothing to pause, play or scrub until the fight begins. */
+let introing = false;
+function lockIntro(on) {
+  introing = on;
+  for (const id of ['gf-play', 'gf-scrub']) el(id).disabled = on;
 }
 
 /** Builds a shareable URL for the current repo and fight, updates the address bar, and copies it. */
@@ -594,6 +716,11 @@ function begin(cast) {
 }
 
 function backToPicker(clearUrl = true) {
+  opening++;
+  lockIntro(false);
+  arena?.set_intro(false);
+  el('gf-tape').hidden = true;
+  el('gf-stage').classList.remove('gf-intro');
   endBest(false);
   el('gf-best').hidden = true;
   fighting = false;
@@ -772,7 +899,7 @@ function showCaption(h) {
     a.rel = 'noopener';
     a.title = `Open this commit on GitHub (${sha.slice(0, 12)})`;
     // (pause the fight while they look)
-    a.addEventListener('click', () => { if (arena?.playing()) { arena.set_playing(false); syncPlay(); } });
+    a.addEventListener('click', () => { if (arena?.playing() && !introing) { arena.set_playing(false); syncPlay(); } });
   }
   box.prepend(a, ' ');
 }
@@ -958,21 +1085,24 @@ function frameBody(now) {
     const [i, count, , , , , , , , , , round, , , , ts, over, waiting] = h;
     // (a best moment played out, or scrubbed away from: back to full speed, and the end)
     if (replay && (i > replay.to || i < replay.from || (i === replay.to && h[2] >= h[3] - 0.02))) endBest(i >= replay.to);
+    // (the page touched only when something's changed: every frame it would be restyled)
     const slider = el('gf-scrub');
-    slider.max = String(Math.max(0, count - 1));
+    const max = String(Math.max(0, count - 1));
+    if (slider.max !== max) slider.max = max;
     // (it follows the fight, except while it's held: focus alone, after a click, mustn't stop it)
-    if (!scrubbing) slider.value = String(i);
+    if (!scrubbing && slider.value !== String(i)) slider.value = String(i);
     // (the gauge's gold fill, up to where the fight is)
-    slider.style.setProperty('--p', `${count > 1 ? (+slider.value / (count - 1)) * 100 : 0}%`);
-    if (Number.isFinite(ts)) el('gf-date').textContent = fmtDay(ts);
-    el('gf-round').textContent = `ROUND ${h[18 + 8] ?? round}`;
+    const fill = `${count > 1 ? (+slider.value / (count - 1)) * 100 : 0}%`;
+    if (fill !== shownFill) { shownFill = fill; slider.style.setProperty('--p', fill); }
+    if (Number.isFinite(ts) && ts !== shownTs) { shownTs = ts; el('gf-date').textContent = fmtDay(ts); }
+    setText(el('gf-round'), `ROUND ${h[18 + 8] ?? round}`);
     if (shownCaption !== i) { shownCaption = i; showCaption(h); }
     announce(h);
     const swapped = endCard(h);
     showBest(swapped && !replay);
     // (once the stats have gone, or at the final bell's end: the next fight counts down, Netflix style)
     showNext(over && i === count - 1 && (swapped || h[2] >= h[3] - 0.05) && !waiting);
-    el('gf-wait').hidden = !waiting;
+    if (el('gf-wait').hidden !== !waiting) el('gf-wait').hidden = !waiting;
     if (over && !arena.playing()) syncPlay();
   }
   const d = arena.damage();
@@ -988,6 +1118,10 @@ function frameBody(now) {
   }
   raf = requestAnimationFrame(frame);
 }
+
+let shownFill = '', shownTs = NaN;
+/** Sets an element's text only if it's different (a write, even of the same text, restyles it). */
+function setText(e, t) { if (e.textContent !== t) e.textContent = t; }
 
 function kick() { if (!raf && visible && arena) { lastT = 0; raf = requestAnimationFrame(frame); } }
 
@@ -1032,6 +1166,7 @@ function askHistory(cost) {
 
 async function open() {
   audioStart();
+  audioWarm();
   el('gf-intro').hidden = true;
   el('gf-main').hidden = false;
   // (the history: at once if it's here, saved, or small; else asked about first)
@@ -1104,8 +1239,8 @@ export function initFighter() {
   el('gf-who').addEventListener('change', () => { syncVs(); renderFights(); });
   for (const id of ['gf-vs', 'gf-sort']) el(id).addEventListener('change', renderFights);
   el('gf-file').addEventListener('input', renderFights);
-  el('gf-play').addEventListener('click', () => { if (arena && fighting) { arena.set_playing(!arena.playing()); syncPlay(); } });
-  el('gf-scrub').addEventListener('input', (e) => { arena?.seek(+e.target.value); shownCaption = -2; });
+  el('gf-play').addEventListener('click', () => { if (arena && fighting && !introing) { arena.set_playing(!arena.playing()); syncPlay(); } });
+  el('gf-scrub').addEventListener('input', (e) => { if (introing) return; arena?.seek(+e.target.value); shownCaption = -2; });
   el('gf-scrub').addEventListener('pointerdown', () => { scrubbing = true; });
   for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture', 'blur']) el('gf-scrub').addEventListener(ev, () => { scrubbing = false; });
   // (let go somewhere else)
@@ -1155,7 +1290,7 @@ function toggleFullscreen() {
 let scrubbing = false;
 
 function stepMove(d) {
-  if (!arena || !fighting) return;
+  if (!arena || !fighting || introing) return;
   if (arena.playing()) { arena.set_playing(false); syncPlay(); }
   const s = el('gf-scrub');
   const i = Math.max(0, Math.min(+s.max, +s.value + d));
@@ -1214,6 +1349,7 @@ function initFullscreen() {
     } else if (e.key === ' ' || e.key === 'k') {
       if (!arena || !fighting) return;
       e.preventDefault();
+      if (introing) return;
       arena.set_playing(!arena.playing());
       syncPlay();
     } else if (e.key === 'Escape' && filled) {

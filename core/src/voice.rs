@@ -176,9 +176,471 @@ fn lexicon(w: &str) -> Option<&'static str> {
         "woo" => "W UW1",
         "hey" => "HH EY1",
         "yes" => "Y EH1 S",
-        _ => return None,
+        _ => return MORE.iter().chain(TECH).find(|(k, _)| *k == w).map(|(_, p)| *p),
     })
 }
+
+/// More words, the commentator's (www/fighter-commentary.js): English spelling's no guide to them
+/// ("throws" isn't "throw-es"), so each as it's said, in CMUdict's ARPAbet.
+/// Technical words as developers say them (a file's name, a commit's subject): some a word ("spir-v",
+/// "b-rep", "wasm" as "wazm", "nginx" as "engine x"), some letters ("wgsl", "glsl"), some neither a
+/// dictionary's way nor the spelling's ("sudo", "enum", "tuple"). Hyphenated ones are split before
+/// they're looked up ("SPIR-V": "spir", then "v"), so their parts are here too.
+const TECH: &[(&str, &str)] = &[
+    // graphics
+    ("spirv", "S P IH1 R V IY1"),
+    ("spir", "S P IH1 R"),
+    ("wgsl", "D AH1 B AH0 L Y UW0 JH IY1 EH1 S EH1 L"),
+    ("glsl", "JH IY1 EH1 L EH1 S EH1 L"),
+    ("hlsl", "EY1 CH EH1 L EH1 S EH1 L"),
+    ("msl", "EH1 M EH1 S EH1 L"),
+    ("wgpu", "D AH1 B AH0 L Y UW0 JH IY1 P IY1 Y UW1"),
+    ("webgpu", "W EH1 B JH IY1 P IY1 Y UW1"),
+    ("webgl", "W EH1 B JH IY1 EH1 L"),
+    ("opengl", "OW1 P AH0 N JH IY1 EH1 L"),
+    ("vulkan", "V AH1 L K AH0 N"),
+    ("directx", "D ER0 EH1 K T EH1 K S"),
+    ("metal", "M EH1 T AH0 L"),
+    ("gltf", "JH IY1 EH1 L T IY1 EH1 F"),
+    ("glb", "JH IY1 EH1 L B IY1"),
+    ("hdr", "EY1 CH D IY1 AA1 R"),
+    ("ssao", "EH1 S EH1 S EY1 OW1"),
+    ("msaa", "EH1 M EH1 S EY1 EY1"),
+    ("pbr", "P IY1 B IY1 AA1 R"),
+    ("sdf", "EH1 S D IY1 EH1 F"),
+    ("vsync", "V IY1 S IH2 NG K"),
+    ("texel", "T EH1 K S AH0 L"),
+    ("voxel", "V AA1 K S AH0 L"),
+    ("mipmap", "M IH1 P M AE2 P"),
+    ("mipmaps", "M IH1 P M AE2 P S"),
+    ("shader", "SH EY1 D ER0"),
+    ("shaders", "SH EY1 D ER0 Z"),
+    ("ast", "EY1 EH1 S T IY1"),
+    ("vec", "V EH1 K"),
+    ("mat", "M AE1 T"),
+    ("quat", "K W AA1 T"),
+    ("simd", "S IH1 M D IY0"),
+    // CAD and geometry
+    ("brep", "B IY1 R EH2 P"),
+    ("nurbs", "N ER1 B Z"),
+    ("csg", "S IY1 EH1 S JH IY1"),
+    ("cad", "K AE1 D"),
+    ("stl", "EH1 S T IY1 EH1 L"),
+    ("obj", "AA1 B JH EH0 K T"),
+    ("bezier", "B EH1 Z IY0 EY2"),
+    ("occt", "OW1 S IY1 S IY1 T IY1"),
+    // formats and the web
+    ("wasm", "W AA1 Z AH0 M"),
+    ("yaml", "Y AE1 M AH0 L"),
+    ("toml", "T AA1 M AH0 L"),
+    ("xml", "EH1 K S EH1 M EH1 L"),
+    ("svg", "EH1 S V IY1 JH IY1"),
+    ("png", "P IH1 NG"),
+    ("jpeg", "JH EY1 P EH2 G"),
+    ("jpg", "JH EY1 P EH2 G"),
+    ("gif", "G IH1 F"),
+    ("pdf", "P IY1 D IY1 EH1 F"),
+    ("csv", "S IY1 EH1 S V IY1"),
+    ("utf", "Y UW1 T IY1 EH1 F"),
+    ("ascii", "AE1 S K IY0"),
+    ("http", "EY1 CH T IY1 T IY1 P IY1"),
+    ("https", "EY1 CH T IY1 T IY1 P IY1 EH1 S"),
+    ("uri", "Y UW1 AA1 R AY1"),
+    ("uuid", "Y UW1 Y UW1 AY1 D IY1"),
+    ("oauth", "OW1 AO1 TH"),
+    ("graphql", "G R AE1 F K Y UW1 EH1 L"),
+    ("grpc", "JH IY1 AA1 R P IY1 S IY1"),
+    ("jsx", "JH EY1 EH1 S EH1 K S"),
+    ("tsx", "T IY1 EH1 S EH1 K S"),
+    ("npm", "EH1 N P IY1 EH1 M"),
+    ("pnpm", "P IY1 EH1 N P IY1 EH1 M"),
+    ("vite", "V IY1 T"),
+    ("vue", "V Y UW1"),
+    ("deno", "D IY1 N OW0"),
+    ("nginx", "EH1 N JH AH0 N EH2 K S"),
+    // systems and tools
+    ("linux", "L IH1 N AH0 K S"),
+    ("macos", "M AE1 K OW1 EH1 S"),
+    ("ios", "AY1 OW1 EH1 S"),
+    ("xcode", "EH1 K S K OW2 D"),
+    ("sudo", "S UW1 D UW0"),
+    ("chmod", "CH M AA1 D"),
+    ("stdin", "S T AE1 N D ER0 D IH1 N"),
+    ("stdout", "S T AE1 N D ER0 D AW1 T"),
+    ("stderr", "S T AE1 N D ER0 D EH1 R ER0"),
+    ("stdlib", "S T AE1 N D ER0 D L IH1 B"),
+    ("tty", "T IY1 T IY1 W AY1"),
+    ("ssh", "EH1 S EH1 S EY1 CH"),
+    ("tcp", "T IY1 S IY1 P IY1"),
+    ("udp", "Y UW1 D IY1 P IY1"),
+    ("dns", "D IY1 EH1 N EH1 S"),
+    ("vim", "V IH1 M"),
+    ("emacs", "IY1 M AE2 K S"),
+    ("nix", "N IH1 K S"),
+    ("kubernetes", "K UW2 B ER0 N EH1 T IY0 Z"),
+    ("k8s", "K EY1 T S"),
+    ("dylib", "D AY1 L IH2 B"),
+    ("dll", "D IY1 EH1 L EH1 L"),
+    ("exe", "EH1 K S IY0"),
+    ("gui", "G UW1 IY0"),
+    ("tui", "T UW1 IY0"),
+    ("repo", "R IY1 P OW0"),
+    ("repos", "R IY1 P OW0 Z"),
+    ("config", "K AA1 N F IH0 G"),
+    ("auth", "AO1 TH"),
+    ("regex", "R EH1 JH EH2 K S"),
+    ("mutex", "M Y UW1 T EH2 K S"),
+    ("async", "EY1 S IH2 NG K"),
+    ("enum", "IY1 N AH0 M"),
+    ("enums", "IY1 N AH0 M Z"),
+    ("tuple", "T UW1 P AH0 L"),
+    ("char", "CH AA1 R"),
+    ("impl", "IH1 M P L"),
+    ("usize", "Y UW1 S AY2 Z"),
+    ("isize", "AY1 S AY2 Z"),
+    ("nan", "N AE1 N"),
+    ("bool", "B UW1 L"),
+    ("struct", "S T R AH1 K T"),
+    ("init", "IH0 N IH1 T"),
+    ("ffi", "EH1 F EH1 F AY1"),
+    ("llvm", "EH1 L EH1 L V IY1 EH1 M"),
+    ("rustc", "R AH1 S T S IY1"),
+    ("serde", "S ER1 D IY0"),
+    ("tokio", "T OW1 K IY0 OW0"),
+    ("egui", "IY1 G UW0 IY0"),
+    ("winit", "W IH1 N IH0 T"),
+    ("clippy", "K L IH1 P IY0"),
+    ("cuda", "K UW1 D AH0"),
+    ("numpy", "N AH1 M P AY2"),
+    ("scipy", "S AY1 P AY2"),
+    ("pytorch", "P AY1 T AO2 R CH"),
+    ("golang", "G OW1 L AE2 NG"),
+    ("ocaml", "OW1 K AE2 M AH0 L"),
+    ("latex", "L EY1 T EH2 K"),
+    ("mysql", "M AY1 EH1 S K Y UW1 EH1 L"),
+    ("postgres", "P OW1 S T G R EH2 S"),
+    ("sqlite", "EH1 S K Y UW1 EH1 L AY2 T"),
+    ("redis", "R EH1 D IH0 S"),
+    ("github", "G IH1 T HH AH2 B"),
+    ("gitlab", "G IH1 T L AE2 B"),
+    ("gitignore", "G IH1 T IH0 G N AO2 R"),
+    // audio
+    ("midi", "M IH1 D IY0"),
+    ("wav", "W EY1 V"),
+    ("daw", "D AO1"),
+    ("dsp", "D IY1 EH1 S P IY1"),
+    ("fft", "EH1 F EH1 F T IY1"),
+    ("vst", "V IY1 EH1 S T IY1"),
+];
+
+const MORE: &[(&str, &str)] = &[
+    // (what developers say as letters, or in full)
+    ("lol", "L AA1 L"),
+    ("wip", "W ER1 K IH1 N P R AA1 G R EH2 S"),
+    ("lgtm", "EH1 L JH IY1 T IY1 EH1 M"),
+    ("pr", "P IY1 AA1 R"),
+    ("prs", "P IY1 AA1 R Z"),
+    ("ci", "S IY1 AY1"),
+    ("ui", "Y UW1 AY1"),
+    ("api", "EY1 P IY1 AY1"),
+    ("css", "S IY1 EH1 S EH1 S"),
+    ("html", "EY1 CH T IY1 EH1 M EH1 L"),
+    ("json", "JH EY1 S AH0 N"),
+    ("sql", "S IY1 K W AH0 L"),
+    ("url", "Y UW1 AA1 R EH1 L"),
+    ("cli", "S IY1 EH1 L AY1"),
+    ("sdk", "EH1 S D IY1 K EY1"),
+    ("gpu", "JH IY1 P IY1 Y UW1"),
+    ("cpu", "S IY1 P IY1 Y UW1"),
+    ("db", "D IY1 B IY1"),
+    ("todo", "T UW1 D UW1"),
+    ("ok", "OW1 K EY1"),
+    ("readme", "R IY1 D M IY1"),
+    ("fixme", "F IH1 K S M IY1"),
+    ("advantage", "AH0 D V AE1 N T IH0 JH"),
+    ("after", "AE1 F T ER0"),
+    ("again", "AH0 G EH1 N"),
+    ("against", "AH0 G EH1 N S T"),
+    ("ahead", "AH0 HH EH1 D"),
+    ("all", "AO1 L"),
+    ("already", "AO0 L R EH1 D IY0"),
+    ("always", "AO1 L W EY2 Z"),
+    ("another", "AH0 N AH1 DH ER0"),
+    ("answer", "AE1 N S ER0"),
+    ("anything", "EH1 N IY0 TH IH2 NG"),
+    ("arena", "ER0 IY1 N AH0"),
+    ("as", "AE1 Z"),
+    ("at", "AE1 T"),
+    ("back", "B AE1 K"),
+    ("barely", "B EH1 R L IY0"),
+    ("before", "B IH0 F AO1 R"),
+    ("being", "B IY1 IH0 NG"),
+    ("bell", "B EH1 L"),
+    ("better", "B EH1 T ER0"),
+    ("between", "B IH0 T W IY1 N"),
+    ("big", "B IH1 G"),
+    ("block", "B L AA1 K"),
+    ("blocked", "B L AA1 K T"),
+    ("blocking", "B L AA1 K IH0 NG"),
+    ("blocks", "B L AA1 K S"),
+    ("body", "B AA1 D IY0"),
+    ("branches", "B R AE1 N CH AH0 Z"),
+    ("builds", "B IH1 L D Z"),
+    ("but", "B AH1 T"),
+    ("by", "B AY1"),
+    ("camera", "K AE1 M ER0 AH0"),
+    ("can", "K AE1 N"),
+    ("can't", "K AE1 N T"),
+    ("charge", "CH AA1 R JH"),
+    ("charging", "CH AA1 R JH IH0 NG"),
+    ("claw", "K L AO1"),
+    ("clear", "K L IH1 R"),
+    ("close", "K L OW1 S"),
+    ("code", "K OW1 D"),
+    ("combo", "K AA1 M B OW0"),
+    ("comeback", "K AH1 M B AE2 K"),
+    ("coming", "K AH1 M IH0 NG"),
+    ("commit", "K AH0 M IH1 T"),
+    ("commits", "K AH0 M IH1 T S"),
+    ("complete", "K AH0 M P L IY1 T"),
+    ("cost", "K AA1 S T"),
+    ("could", "K UH1 D"),
+    ("cracks", "K R AE1 K S"),
+    ("crash", "K R AE1 SH"),
+    ("crew", "K R UW1"),
+    ("damage", "D AE1 M AH0 JH"),
+    ("dash", "D AE1 SH"),
+    ("day", "D EY1"),
+    ("days", "D EY1 Z"),
+    ("decide", "D IH0 S AY1 D"),
+    ("delete", "D IH0 L IY1 T"),
+    ("didn't", "D IH1 D AH0 N T"),
+    ("diff", "D IH1 F"),
+    ("do", "D UW1"),
+    ("dodge", "D AA1 JH"),
+    ("dodged", "D AA1 JH D"),
+    ("down", "D AW1 N"),
+    ("ducks", "D AH1 K S"),
+    ("edges", "EH1 JH AH0 Z"),
+    ("edit", "EH1 D IH0 T"),
+    ("edits", "EH1 D IH0 T S"),
+    ("either", "IY1 DH ER0"),
+    ("emergency", "IH0 M ER1 JH AH0 N S IY0"),
+    ("enough", "IH0 N AH1 F"),
+    ("everyone's", "EH1 V R IY0 W AH2 N Z"),
+    ("everything", "EH1 V R IY0 TH IH2 NG"),
+    ("exchanges", "IH0 K S CH EY1 N JH AH0 Z"),
+    ("fair", "F EH1 R"),
+    ("fast", "F AE1 S T"),
+    ("feels", "F IY1 L Z"),
+    ("fighter", "F AY1 T ER0"),
+    ("fighting", "F AY1 T IH0 NG"),
+    ("files", "F AY1 L Z"),
+    ("filling", "F IH1 L IH0 NG"),
+    ("final", "F AY1 N AH0 L"),
+    ("fire", "F AY1 ER0"),
+    ("first", "F ER1 S T"),
+    ("fixup", "F IH1 K S AH2 P"),
+    ("floor", "F L AO1 R"),
+    ("floored", "F L AO1 R D"),
+    ("follow", "F AA1 L OW0"),
+    ("for", "F AO1 R"),
+    ("from", "F R AH1 M"),
+    ("front", "F R AH1 N T"),
+    ("full", "F UH1 L"),
+    ("fumble", "F AH1 M B AH0 L"),
+    ("get", "G EH1 T"),
+    ("gets", "G EH1 T S"),
+    ("gitfighter", "G IH1 T F AY2 T ER0"),
+    ("go", "G OW1"),
+    ("goal", "G OW1 L"),
+    ("goes", "G OW1 Z"),
+    ("going", "G OW1 IH0 NG"),
+    ("gone", "G AO1 N"),
+    ("good", "G UH1 D"),
+    ("had", "HH AE1 D"),
+    ("hard", "HH AA1 R D"),
+    ("has", "HH AE1 Z"),
+    ("have", "HH AE1 V"),
+    ("health", "HH EH1 L TH"),
+    ("health's", "HH EH1 L TH S"),
+    ("heavy", "HH EH1 V IY0"),
+    ("here", "HH IY1 R"),
+    ("history", "HH IH1 S T ER0 IY0"),
+    ("hit", "HH IH1 T"),
+    ("hits", "HH IH1 T S"),
+    ("holding", "HH OW1 L D IH0 NG"),
+    ("holds", "HH OW1 L D Z"),
+    ("home", "HH OW1 M"),
+    ("hotfixes", "HH AA1 T F IH2 K S AH0 Z"),
+    ("huge", "HH Y UW1 JH"),
+    ("it", "IH1 T"),
+    ("it's", "IH1 T S"),
+    ("its", "IH1 T S"),
+    ("just", "JH AH1 S T"),
+    ("keep", "K IY1 P"),
+    ("keeps", "K IY1 P S"),
+    ("ladies", "L EY1 D IY0 Z"),
+    ("gentlemen", "JH EH1 N T AH0 L M AH0 N"),
+    ("lands", "L AE1 N D Z"),
+    ("last", "L AE1 S T"),
+    ("lead", "L IY1 D"),
+    ("leads", "L IY1 D Z"),
+    ("leaves", "L IY1 V Z"),
+    ("left", "L EH1 F T"),
+    ("lens", "L EH1 N Z"),
+    ("level", "L EH1 V AH0 L"),
+    ("like", "L AY1 K"),
+    ("live", "L AY1 V"),
+    ("lose", "L UW1 Z"),
+    ("loses", "L UW1 Z AH0 Z"),
+    ("lost", "L AO1 S T"),
+    ("makes", "M EY1 K S"),
+    ("merges", "M ER1 JH AH0 Z"),
+    ("message", "M EH1 S AH0 JH"),
+    ("meter", "M IY1 T ER0"),
+    ("meter's", "M IY1 T ER0 Z"),
+    ("mind", "M AY1 N D"),
+    ("missed", "M IH1 S T"),
+    ("mistake", "M IH0 S T EY1 K"),
+    ("moment", "M OW1 M AH0 N T"),
+    ("monster", "M AA1 N S T ER0"),
+    ("more", "M AO1 R"),
+    ("move", "M UW1 V"),
+    ("much", "M AH1 CH"),
+    ("neck", "N EH1 K"),
+    ("needs", "N IY1 D Z"),
+    ("neither", "N IY1 DH ER0"),
+    ("no", "N OW1"),
+    ("nobody", "N OW1 B AA2 D IY0"),
+    ("not", "N AA1 T"),
+    ("now", "N AW1"),
+    ("nowhere", "N OW1 W EH2 R"),
+    ("off", "AO1 F"),
+    ("on", "AA1 N"),
+    ("once", "W AH1 N S"),
+    ("onto", "AA1 N T UW0"),
+    ("oops", "UW1 P S"),
+    ("or", "AO1 R"),
+    ("ouch", "AW1 CH"),
+    ("our", "AW1 ER0"),
+    ("over", "OW1 V ER0"),
+    ("overwrite", "OW1 V ER0 R AY2 T"),
+    ("overwrites", "OW1 V ER0 R AY2 T S"),
+    ("own", "OW1 N"),
+    ("parser", "P AA1 R S ER0"),
+    ("past", "P AE1 S T"),
+    ("patches", "P AE1 CH AH0 Z"),
+    ("pays", "P EY1 Z"),
+    ("perfect", "P ER1 F IH0 K T"),
+    ("plants", "P L AE1 N T S"),
+    ("play", "P L EY1"),
+    ("points", "P OY1 N T S"),
+    ("production's", "P R AH0 D AH1 K SH AH0 N Z"),
+    ("protected", "P R AH0 T EH1 K T IH0 D"),
+    ("protection", "P R AH0 T EH1 K SH AH0 N"),
+    ("punch", "P AH1 N CH"),
+    ("pushes", "P UH1 SH AH0 Z"),
+    ("quick", "K W IH1 K"),
+    ("quiet", "K W AY1 AH0 T"),
+    ("rebases", "R IY0 B EY1 S AH0 Z"),
+    ("rejects", "R IH0 JH EH1 K T S"),
+    ("replays", "R IY0 P L EY1 Z"),
+    ("reset", "R IY0 S EH1 T"),
+    ("respect", "R IH0 S P EH1 K T"),
+    ("review", "R IY0 V Y UW1"),
+    ("rewrites", "R IY0 R AY1 T S"),
+    ("rewritten", "R IY0 R IH1 T AH0 N"),
+    ("reverts", "R IH0 V ER1 T S"),
+    ("right", "R AY1 T"),
+    ("ring", "R IH1 NG"),
+    ("rolls", "R OW1 L Z"),
+    ("rounds", "R AW1 N D Z"),
+    ("said", "S EH1 D"),
+    ("saw", "S AO1"),
+    ("says", "S EH1 Z"),
+    ("sends", "S EH1 N D Z"),
+    ("ships", "SH IH1 P S"),
+    ("single", "S IH1 NG G AH0 L"),
+    ("slam", "S L AE1 M"),
+    ("slammed", "S L AE1 M D"),
+    ("slams", "S L AE1 M Z"),
+    ("so", "S OW1"),
+    ("some", "S AH1 M"),
+    ("somebody", "S AH1 M B AA2 D IY0"),
+    ("something", "S AH1 M TH IH0 NG"),
+    ("special", "S P EH1 SH AH0 L"),
+    ("splat", "S P L AE1 T"),
+    ("square", "S K W EH1 R"),
+    ("squashed", "S K W AA1 SH T"),
+    ("squashes", "S K W AA1 SH AH0 Z"),
+    ("starting", "S T AA1 R T IH0 NG"),
+    ("still", "S T IH1 L"),
+    ("stop", "S T AA1 P"),
+    ("stops", "S T AA1 P S"),
+    ("story", "S T AO1 R IY0"),
+    ("straight", "S T R EY1 T"),
+    ("streak", "S T R IY1 K"),
+    ("strong", "S T R AO1 NG"),
+    ("super", "S UW1 P ER0"),
+    ("sweep", "S W IY1 P"),
+    ("tables", "T EY1 B AH0 L Z"),
+    ("takes", "T EY1 K S"),
+    ("tell", "T EH1 L"),
+    ("that", "DH AE1 T"),
+    ("that's", "DH AE1 T S"),
+    ("their", "DH EH1 R"),
+    ("theirs", "DH EH1 R Z"),
+    ("them", "DH EH1 M"),
+    ("then", "DH EH1 N"),
+    ("they", "DH EY1"),
+    ("thinks", "TH IH1 NG K S"),
+    ("this", "DH IH1 S"),
+    ("threw", "TH R UW1"),
+    ("through", "TH R UW1"),
+    ("throw", "TH R OW1"),
+    ("throws", "TH R OW1 Z"),
+    ("thrown", "TH R OW1 N"),
+    ("time", "T AY1 M"),
+    ("today", "T AH0 D EY1"),
+    ("tonight's", "T AH0 N AY1 T S"),
+    ("too", "T UW1"),
+    ("took", "T UH1 K"),
+    ("top", "T AA1 P"),
+    ("trips", "T R IH1 P S"),
+    ("turn", "T ER1 N"),
+    ("turned", "T ER1 N D"),
+    ("turns", "T ER1 N Z"),
+    ("typo", "T AY1 P OW0"),
+    ("under", "AH1 N D ER0"),
+    ("undo", "AH0 N D UW1"),
+    ("undoes", "AH0 N D AH1 Z"),
+    ("up", "AH1 P"),
+    ("versus", "V ER1 S AH0 S"),
+    ("wall", "W AO1 L"),
+    ("was", "W AA1 Z"),
+    ("way", "W EY1"),
+    ("we", "W IY1"),
+    ("we're", "W IH1 R"),
+    ("welcome", "W EH1 L K AH0 M"),
+    ("what", "W AH1 T"),
+    ("who's", "HH UW1 Z"),
+    ("whole", "HH OW1 L"),
+    ("winner", "W IH1 N ER0"),
+    ("wipe", "W AY1 P"),
+    ("wipes", "W AY1 P S"),
+    ("with", "W IH1 DH"),
+    ("won", "W AH1 N"),
+    ("won't", "W OW1 N T"),
+    ("work", "W ER1 K"),
+    ("wow", "W AW1"),
+    ("wrecked", "R EH1 K T"),
+    ("your", "Y AO1 R"),
+    ("fight", "F AY1 T"),
+    ("fights", "F AY1 T S"),
+    ("ten", "T EH1 N"),
+    ("alone", "AH0 L OW1 N"),
+];
 
 /// A number, in words.
 fn number(n: u64) -> Vec<&'static str> {
@@ -373,6 +835,12 @@ enum Tok {
 }
 
 fn tokens(text: &str) -> Vec<Tok> {
+    tokens_with(text, &|_| None)
+}
+
+/// The same, with a dictionary (a word to its ARPAbet) asked after the game's own words and before
+/// the spelling rules.
+fn tokens_with(text: &str, dict: &dyn Fn(&str) -> Option<String>) -> Vec<Tok> {
     let mut out = Vec::new();
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut Vec<Tok>| {
@@ -383,7 +851,7 @@ fn tokens(text: &str) -> Vec<Tok> {
         let words: Vec<String> = if w.chars().all(|c| c.is_ascii_digit()) { number(w.parse().unwrap_or(0)).into_iter().map(String::from).collect() } else { vec![w] };
         for w in words {
             out.push(Tok::Word);
-            match lexicon(&w) {
+            match lexicon(&w).map(String::from).or_else(|| dict(&w)) {
                 Some(p) => {
                     for t in p.split_whitespace() {
                         let (code, st) = match t.chars().last() {
@@ -395,7 +863,7 @@ fn tokens(text: &str) -> Vec<Tok> {
                         }
                     }
                 }
-                None => out.extend(sound_out(&w).into_iter().map(|(p, s)| Tok::P(p, s))),
+                None => out.extend(sound_out(&w.replace('\'', "")).into_iter().map(|(p, s)| Tok::P(p, s))),
             }
         }
         word.clear();
@@ -408,7 +876,8 @@ fn tokens(text: &str) -> Vec<Tok> {
                     flush(&mut word, &mut out);
                 }
             }
-            if ch != '\'' {
+            // (an apostrophe kept inside a word: can't, it's, moorbrook's)
+            if ch != '\'' || !word.is_empty() {
                 word.push(ch);
             }
         } else {
@@ -433,7 +902,13 @@ pub enum Unit {
 }
 
 pub fn units(text: &str) -> Vec<Unit> {
-    tokens(text)
+    units_with(text, &|_| None)
+}
+
+/// The same, with a dictionary (a word, lower-case, to its ARPAbet with stress) asked after the
+/// game's own words and before the spelling rules.
+pub fn units_with(text: &str, dict: &dyn Fn(&str) -> Option<String>) -> Vec<Unit> {
+    tokens_with(text, dict)
         .into_iter()
         .map(|t| match t {
             Tok::P(p, s) => Unit::Phone(p, s),
@@ -1006,6 +1481,58 @@ pub fn speak(text: &str) -> Vec<f32> {
     eq(&mut out, Shape::LowShelf(160.0, 3.0));
     eq(&mut out, Shape::Peak(450.0, 1.2, -2.0));
     finish(&mut out, 0.9);
+    out
+}
+
+/// A man's laugh, as the announcer laughs at something funny: a run of breathy "ha"s (four to seven),
+/// each a quick breath then the vowel, higher at first and falling, quicker and quieter as it goes,
+/// the timing a little uneven; then a sharp breath in. Different for each `seed`, the same for the
+/// same one. Mono at `RATE`.
+pub fn laugh(seed: u32) -> Vec<f32> {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9) | 1);
+    let n = 4 + (rng.unit() * 4.0) as usize;
+    let mut segs: Vec<Seg> = Vec::new();
+    // (each burst: its start, and its pitch)
+    let mut bursts: Vec<(f32, f32)> = Vec::new();
+    let mut t = 0.0;
+    let vowel = if rng.unit() < 0.5 { "AA" } else { "AH" };
+    let toks = [Tok::P("HH", 0), Tok::P(vowel, 1)];
+    for b in 0..n {
+        let k = b as f32 / n as f32;
+        let mut ss = segments(&toks, 1.0);
+        // (the breath quick, the vowel short, each a little shorter and quieter than the one before)
+        let quick = 1.0 - 0.3 * k;
+        ss[0].dur = (0.035 + 0.02 * rng.unit()) * quick;
+        ss[0].ah = 0.9;
+        if let Some(v) = ss.get_mut(1) {
+            v.dur = (0.085 + 0.04 * rng.unit()) * quick;
+            v.av = 1.0 - 0.45 * k;
+            v.ah = 0.35;
+        }
+        let pitch = (205.0 - 70.0 * k) * (1.0 + 0.08 * rng.next());
+        bursts.push((t, pitch));
+        t += ss.iter().map(|x| x.dur).sum::<f32>();
+        segs.extend(ss);
+        // (a catch of breath between: silent, uneven)
+        let mut gap = Seg::new(0.03 + 0.05 * rng.unit() + 0.02 * k, [500.0, 1500.0, 2500.0]);
+        gap.ah = 0.08;
+        t += gap.dur;
+        segs.push(gap);
+    }
+    // the breath in: noise, rising, short
+    let mut inhale = Seg::new(0.22, [600.0, 1300.0, 2500.0]);
+    inhale.ah = 0.5;
+    segs.push(inhale);
+    let pitch_at = move |x: f32| -> f32 {
+        let i = bursts.iter().rposition(|b| b.0 <= x).unwrap_or(0);
+        let (start, p) = bursts[i];
+        // (each "ha" falls a little as it's said)
+        p * (1.0 - 0.15 * ((x - start) / 0.14).clamp(0.0, 1.0))
+    };
+    let mut out = Vec::new();
+    let v = Voice { vib: 0.0, vib_hz: 5.0, jitter: 0.05, breath: 0.32, formants: 1.0, open: 0.62 };
+    render(&segs, &pitch_at, v, 1.0, &mut rng, &mut out, 0);
+    finish(&mut out, 0.85);
     out
 }
 

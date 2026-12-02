@@ -17,6 +17,7 @@
 // Nothing plays until the visitor clicks (browsers need a gesture), and both can be switched off.
 
 import { CALLS } from './fighter-calls.js';
+import { commentaryBusy } from './fighter-commentary.js';
 
 const KIND = ['round', 'charge', 'punch', 'kick', 'sweep', 'special', 'super', 'final', 'rebase', 'forcepush', 'revert', 'undo', 'hotfix', 'fumble'];
 const DUR = { punch: 0.9, kick: 0.95, sweep: 0.95, special: 1.2, super: 1.5, rebase: 1.25, forcepush: 1.8, revert: 1.15 };
@@ -29,7 +30,9 @@ let soundOn = true, musicOn = true, room = 0, active = false, unlockArmed = fals
 let slow = 1;
 let ambience = null; // the running room ambience: { stop() }
 let seq = null; // the music sequencer's state
-const st = { idx: -1, impact: false, ko: false, fight: false, confetti: false, lastSfx: 0 };
+const st = { idx: -1, impact: false, ko: false, fight: false, confetti: false, talk: false, lastSfx: 0 };
+// (the commentator's line for each move, if any: www/fighter-commentary.js, set per fight)
+let talk = null;
 // (when in the final scene the confetti starts coming down: core/src/fighter.rs, the final scene)
 const CONFETTI_AT = 1.4;
 
@@ -86,7 +89,15 @@ export function audioStart() {
       startRoom();
       startMusic();
     }
+    warmCrowd();
   } catch { /* (no Web Audio: silent) */ }
+}
+/** The crowd's two takes made while the page is idle (each tens of milliseconds in Rust, on this
+ *  thread): not at the moment they're first wanted, the winner's confetti, a frame held while they
+ *  were made. */
+function warmCrowd() {
+  const later = window.requestIdleCallback ?? ((f) => setTimeout(f, 200));
+  for (const k of [0, 1]) if (!crowds[k]) later(() => { if (ctx && soundOn) crowdBuffer(k); });
 }
 
 /** The panel scrolled out of view, or the page hidden: everything pauses. */
@@ -103,7 +114,7 @@ export function setSound(on) {
   soundOn = on;
   save('gitfighter-sound', on);
   if (!on) {
-    try { voiceSrc?.stop(); } catch { /* (already over) */ }
+    hush();
     if (sfxBus) sfxBus.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
     if (ambBus) ambBus.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
     if (!musicOn && ctx) ctx.suspend();
@@ -329,7 +340,17 @@ function cheer(t, size = 1) {
  *  every machine, unlike the browser's speech. Given by www/fighter.js once the module's loaded. */
 let synth = null; // { speak(text) -> Float32Array, crowd(secs, seed) -> Float32Array, voice_rate() }
 export function setVoice(v) { synth = v; }
-let voiceBus = null, voiceSrc = null;
+let voiceBus = null;
+// (the lines queued and playing: each waits for the one before to finish, none cut off; and when the
+// last ends, on the audio clock)
+let voiceSrcs = [];
+let voiceEnd = 0;
+/** Quiets the announcer: every line playing or queued. */
+function hush() {
+  for (const v of voiceSrcs) { try { v.stop(); } catch { /* (already over) */ } }
+  voiceSrcs = [];
+  voiceEnd = 0;
+}
 /** Samples as a buffer, ready to play. */
 function buffer(pcm) {
   const b = ctx.createBuffer(1, pcm.length, synth.voice_rate());
@@ -337,8 +358,8 @@ function buffer(pcm) {
   return b;
 }
 /** The announcer: Kokoro's voice made in Rust in a worker (www/voice-worker.js), each line asked for
- *  ahead (a fight's likely calls, as it starts: audioPrepare) and kept; until the model's ready, or if
- *  it can't be had, the small Rust formant voice. Over the arena's PA (compressed, in a big hall),
+ *  ahead (a fight's likely calls, as it starts: audioPrepare) and kept; only if it can't be had at all,
+ *  the small Rust formant voice. Over the arena's PA (compressed, in a big hall),
  *  one call at a time. */
 let voiceWorker = null, voiceReady = false, voiceFailed = false, voiceRate = 24000;
 const lines = new Map(); // text -> AudioBuffer, or 'asked'
@@ -357,15 +378,48 @@ function startVoice() {
       b.copyToChannel(m.pcm, 0);
       lines.set(m.text, b);
       // (the call it was wanted for, if it's still just now)
-      if (wanted && wanted.text === m.text && ctx.currentTime - wanted.at < 2.0) { wanted = null; play(b); }
+      if (wanted && wanted.text === m.text && ctx.currentTime - wanted.at < wanted.late) { const late = wanted.late - (ctx.currentTime - wanted.at); wanted = null; play(b, late); }
     } else if (m.type === 'failed') lines.delete(m.text);
   };
   voiceWorker.onerror = () => { voiceFailed = true; };
 }
-function ask(text) {
-  if (!voiceWorker || lines.has(text)) return;
+function ask(text, urgent = false) {
+  if (!voiceWorker) return;
+  // (asked already: only to hurry it along)
+  if (lines.has(text)) { if (urgent && lines.get(text) === 'asked') voiceWorker.postMessage({ text, urgent }); return; }
   lines.set(text, 'asked');
-  voiceWorker.postMessage({ text });
+  voiceWorker.postMessage({ text, urgent });
+}
+/** Starts the announcer's voice loading (the first time: the model from Hugging Face), as soon as
+ *  gitFighter's open with its sound on, so it's ready by the first call. */
+export function audioWarm() {
+  if (soundOn) startVoice();
+}
+/** Resolves once `text`'s line is made (true), after `ms` without it, or at once if there's no voice
+ *  to wait for (false): the fight's opening is held for it. */
+export function audioReadyFor(text, ms) {
+  return new Promise((resolve) => {
+    if (!soundOn || voiceFailed || !text) { resolve(false); return; }
+    startVoice();
+    ask(text, true);
+    const t0 = performance.now();
+    const tick = () => {
+      if (lines.get(text) instanceof AudioBuffer) resolve(true);
+      else if (voiceFailed || !soundOn || performance.now() - t0 > ms) resolve(false);
+      else setTimeout(tick, 100);
+    };
+    tick();
+  });
+}
+/** Says `text` now (if it's made), resolving when it's been said (true), or at once if it can't be
+ *  (false): the intro's opening line, said over the tale of the tape before the fight begins. */
+export function audioSayNow(text) {
+  return new Promise((resolve) => {
+    const b = lines.get(text);
+    if (!soundOn || !ctx || !(b instanceof AudioBuffer)) { resolve(false); return; }
+    play(b, 30);
+    setTimeout(() => resolve(true), Math.max(0, (voiceEnd - ctx.currentTime) * 1000) + 300);
+  });
 }
 /** A fight's likely calls, asked for now so they're ready when it comes to them. */
 export function audioPrepare(texts) {
@@ -373,7 +427,16 @@ export function audioPrepare(texts) {
   startVoice();
   for (const t of texts) ask(t);
 }
-function play(buffer) {
+/** Lines wanted before all the others (the opening, the round calls), in this order, at the front
+ *  of the voice's queue. */
+export function audioPrepareFirst(texts) {
+  if (!soundOn) return;
+  startVoice();
+  for (const t of [...texts].reverse()) ask(t, true);
+}
+/** Plays a line after the one before it, if it can start within `late` seconds; else it's let go
+ *  (a commentator's line is said at its moment or not at all). */
+function play(buffer, late = 4) {
   if (!voiceBus) {
     voiceBus = ctx.createDynamicsCompressor();
     voiceBus.threshold.value = -20;
@@ -399,32 +462,42 @@ function play(buffer) {
     voiceBus.connect(hall);
     hall.connect(gain(0.22, sfxBus));
   }
-  try { voiceSrc?.stop(); } catch { /* (already over) */ }
+  // (after the line before, a breath between; a backlog of more than a few seconds is let go rather
+  // than said long after its moment)
+  const now = ctx.currentTime;
+  const at = Math.max(now + 0.02, voiceEnd + 0.15);
+  if (at - now > late) return;
   const src = ctx.createBufferSource();
   src.buffer = buffer;
   src.connect(voiceBus);
-  src.start();
-  voiceSrc = src;
+  src.start(at);
+  voiceEnd = at + buffer.duration;
+  voiceSrcs.push(src);
+  src.onended = () => { voiceSrcs = voiceSrcs.filter((v) => v !== src); };
 }
-function say(text) {
+function say(text, late = 1.5) {
   if (!soundOn || !ctx || slow < 1) return;
   startVoice();
   const b = lines.get(text);
-  if (b instanceof AudioBuffer) { play(b); return; }
-  if (voiceReady) {
-    // (not made yet: it's played when it comes, if that's soon)
-    wanted = { text, at: ctx.currentTime };
-    ask(text);
+  if (b instanceof AudioBuffer) { play(b, late); return; }
+  if (!voiceFailed) {
+    // (not made yet, or the voice still loading: played when it comes, if that's soon; the call's
+    // asked for ahead of the others waiting)
+    wanted = { text, at: ctx.currentTime, late };
+    ask(text, true);
     return;
   }
-  // (still loading the model, or it can't be had: the formant voice, this once)
-  if (!voiceFailed) ask(text);
-  // (no Kokoro: the formant voice)
+  // (no Kokoro to be had: the formant voice)
   if (!synth) return;
   try {
     const pcm = synth.speak(text);
     if (pcm.length) play(buffer(pcm));
   } catch { /* (no voice: just the sounds) */ }
+}
+
+/** The fight's commentary, one entry per move (or null): see www/fighter-commentary.js. */
+export function audioCommentary(list) {
+  talk = list ?? null;
 }
 
 /**
@@ -438,42 +511,69 @@ export function audioFrame(h, names, robot, playing, speed = 1) {
   const [i, , s, dur, kindN, w, , dmg, block, ko, perfect, round, winner] = h;
   const kind = KIND[kindN];
   const t = ctx.currentTime;
+  // (while the commentator is saying something about this moment, its fixed calls keep quiet: one voice)
+  const quiet = talk ? commentaryBusy(talk, i) : false;
+  const fixed = (text) => { if (!quiet) say(text); };
+  if (i !== st.idx && talk && voiceWorker) {
+    // (the lines coming up in the next dozen moves made first, the nearest first of all, so each is
+    // ready at its moment)
+    for (let j = Math.min(talk.length - 1, i + 12); j > i; j--) {
+      const c = talk[j];
+      if (c && !(lines.get(c.text) instanceof AudioBuffer)) ask(c.text, true);
+    }
+  }
   if (i !== st.idx) {
     const next = i === st.idx + 1;
     st.idx = i;
-    st.impact = st.ko = st.fight = st.confetti = false;
-    if (!next || !playing) { st.impact = st.ko = st.fight = st.confetti = true; return; }
+    st.impact = st.ko = st.fight = st.confetti = st.talk = false;
+    if (!next || !playing) {
+      // (a jump, or paused: whatever the announcer was saying stops; this move's sounds aren't
+      // played, but its commentator's line still is if its moment's still ahead)
+      if (!next) hush();
+      const c = talk?.[i];
+      st.impact = st.ko = st.fight = st.confetti = true;
+      st.talk = !(c && s < c.s);
+      return;
+    }
     if (kind === 'round') {
       sfx.bell(t);
-      say(((h[36] ?? 2) > 2 ? CALLS.royal() : CALLS.round(round)).say);
+      fixed(((h[36] ?? 2) > 2 ? CALLS.royal() : CALLS.round(round)).say);
     } else if (kind === 'final') {
       sfx.fanfare(t);
-      say((winner < 0 ? CALLS.draw() : CALLS.winner(names[winner])).say);
+      fixed((winner < 0 ? CALLS.draw() : CALLS.winner(names[winner])).say);
     } else if (kind === 'charge') {
       if (Math.random() < 0.6) sfx.charge(t);
     } else if (kind === 'special' || kind === 'super') {
       sfx.charge(t, true);
-      if (kind === 'super') say(CALLS.super().say);
+      if (kind === 'super') fixed(CALLS.super().say);
     } else if (kind === 'forcepush') {
       sfx.charge(t, true);
-      say(CALLS.forcepush().say);
+      fixed(CALLS.forcepush().say);
     } else if (kind === 'rebase') {
       sfx.timewarp(t);
-      say(CALLS.rebase().say);
+      fixed(CALLS.rebase().say);
     } else if (kind === 'revert') {
       sfx.rewind(t);
-      say(CALLS.revert().say);
+      fixed(CALLS.revert().say);
     } else if (kind === 'undo' || kind === 'hotfix') {
       sfx.heal(t);
-      say((kind === 'undo' ? CALLS.undo() : CALLS.hotfix()).say);
+      fixed((kind === 'undo' ? CALLS.undo() : CALLS.hotfix()).say);
     } else if (kind === 'fumble') {
       sfx.slip(t + 0.1);
-      say(CALLS.fumble().say);
+      fixed(CALLS.fumble().say);
     } else if (kind in DUR) {
       sfx.whoosh(t + DUR[kind] * IMPACT[kind] * 0.4 / slow, kind === 'kick' ? 1.3 : 1);
     }
   }
   if (!playing) return;
+  // (the commentator's line for this moment, once, at its point in the move; a jump (above) or a
+  // pause past it says nothing)
+  const c = talk?.[i];
+  if (c && !st.talk && s >= c.s) {
+    st.talk = true;
+    // (at its moment, or within a beat of it; later than that it's not said)
+    if (s < c.s + 0.6) say(c.text, 0.8);
+  }
   // (the crowd going up as the confetti comes down)
   if (kind === 'final' && !st.confetti && s >= CONFETTI_AT) {
     st.confetti = true;
@@ -482,7 +582,7 @@ export function audioFrame(h, names, robot, playing, speed = 1) {
   if (kind === 'round' && !st.fight && s >= 1.1) {
     st.fight = true;
     sfx.stab(t);
-    say(CALLS.fight().say);
+    fixed(CALLS.fight().say);
   }
   if (kind in IMPACT && !st.impact && s >= DUR[kind] * IMPACT[kind]) {
     st.impact = true;
@@ -503,7 +603,7 @@ export function audioFrame(h, names, robot, playing, speed = 1) {
     else if (kind === 'forcepush') { sfx.shockwave(t); sfx.blast(t, dmg); }
     else sfx.blast(t, dmg);
     const combo = h[30] ?? 1;
-    if (combo >= 3) say(CALLS.streak(combo).say);
+    if (combo >= 3) fixed(CALLS.streak(combo).say);
     if (!block && metal) sfx.clang(t);
     if (!block && dmg >= 10) cheer(t, Math.min(1.2, dmg / 20));
   }
@@ -512,13 +612,14 @@ export function audioFrame(h, names, robot, playing, speed = 1) {
     sfx.ko(t);
     cheer(t, 1.5);
     // (the arena: the one wiped out is eliminated)
-    say(((h[36] ?? 2) > 2 ? CALLS.eliminated(names[h[65] ?? 1 - w]) : CALLS.wipeOut(perfect)).say);
+    fixed(((h[36] ?? 2) > 2 ? CALLS.eliminated(names[h[65] ?? 1 - w]) : CALLS.wipeOut(perfect)).say);
   }
 }
 
 /** The fight was reset or jumped: forget where it was. */
 export function audioReset() {
   st.idx = -1;
+  hush();
 }
 
 // ------------------------------------------------------------ room ambience
