@@ -1,0 +1,10 @@
+[package]
+name = "gitjourney-inspector"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# Native-only character rigging, muscle, face, hair, and beard inspector.
+# Never compiled into the Wasm build (build.sh only builds web, viz, voice).
+[dependencies]
+gitjourney-core = { path = "../core" }

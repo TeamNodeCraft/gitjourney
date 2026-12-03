@@ -2147,10 +2147,10 @@ fn shoulder_rhythm(shw: f32, side: f32, flex: f32, abd: f32) -> (M4, M4, V3) {
     // ballooned the armpit and the lats into wings)
     let up = (rise - 0.69).max(0.0);
     let frontal = abd.abs() / (abd.abs() + flex.max(0.0) + 1e-3);
-    let lift = (0.04 + 0.14 * up).min(0.36);
+    let lift = (0.04 + 0.19 * up).min(0.48);
     let forward = (0.10 * flex.clamp(-0.4, 2.4)).clamp(-0.08, 0.24);
-    let blade_abd = (0.12 + 0.45 * up * frontal).min(0.95);
-    let blade_flex = ((0.16 * flex.clamp(-0.5, 2.6)).clamp(-0.08, 0.38) + 0.3 * up * (1.0 - frontal)).min(0.7);
+    let blade_abd = (0.12 + 0.50 * up * frontal).min(1.10);
+    let blade_flex = ((0.16 * flex.clamp(-0.5, 2.85)).clamp(-0.08, 0.44) + 0.52 * up * (1.0 - frontal)).min(1.35);
     let clav = ry(&rx(&tr(&I4, sc[0], sc[1], sc[2]), -side * lift), side * forward);
     let tip = sub(acromion, sc);
     let scap = rz(&rx(&tr(&clav, tip[0], tip[1], tip[2]), -side * blade_abd), blade_flex);
@@ -2506,19 +2506,27 @@ fn knockdown(t: f32, power: f32, from: &Pose) -> (Pose, f32) {
     // ([0] is unused: the arms are pendulums of their own, below)
     let mut springs = [(0.0f32, 0.0f32, 55.0f32, 4.5f32, 0.22f32), (0.0, 0.0, 38.0, 5.0, 0.12), (0.0, 0.0, 90.0, 9.0, 0.08)];
     let mut down = false;
-    // (the arms: [shoulder angle, its speed, elbow angle, its speed], left and right, from how
-    // they were held; a little different each side, so they don't move as one)
-    // (and whether the forearm is sliding off sideways: see below)
+    // (the arms: [shoulder angle, its speed, elbow angle, its speed, slide], left and right)
     let mut arms = [[from[SHL], 0.0f32, from[ELL], 0.0f32, 0.0f32], [from[SHR], 0.0, from[ELR], 0.0, 0.0]];
+    // (the legs: [hip angle, its speed, knee angle, its speed], left and right — ragdoll pendulums
+    // under gravity so thighs, knees, and calves buckle during the fall and flop flat onto the floor)
+    let mut legs = [[from[HIPL], 0.0f32, from[KNL], 0.0f32], [from[HIPR], 0.0, from[KNR], 0.0]];
+    // (the head: [nod, v_nod], falling back onto the floor with a thud/bounce)
+    let (mut head_nod, mut v_head) = (from[NOD], 0.0f32);
     const ARM_G: [f32; 2] = [30.0, 27.0]; // (g over the arm's length: a quick fall)
     const FORE_G: f32 = 44.0;
     const ARM_DAMP: f32 = 3.2;
-    // Cap integration at 2.6 s (settled by then) and early-exit once all springs & arms are at rest
+    const LEG_G: [f32; 2] = [24.0, 22.0];
+    const SHIN_G: f32 = 34.0;
+    const LEG_DAMP: f32 = 3.6;
+    // Cap integration at 2.6 s (settled by then) and early-exit once all springs & limbs are at rest
     for _ in 0..((t.clamp(0.0, 2.6) / DT) as usize) {
         if down
             && w == 0.0
             && springs.iter().all(|s| s.0.abs() < 1e-4 && s.1.abs() < 1e-3)
             && arms.iter().all(|a| a[1].abs() < 1e-3 && a[3].abs() < 1e-3 && a[4] == 0.0)
+            && legs.iter().all(|l| l[1].abs() < 1e-3 && l[3].abs() < 1e-3)
+            && v_head.abs() < 1e-3
         {
             break;
         }
@@ -2534,12 +2542,59 @@ fn knockdown(t: f32, power: f32, from: &Pose) -> (Pose, f32) {
             springs[0].1 += hit * 1.6;
             springs[1].1 += hit * 2.4;
             springs[2].1 -= hit * 1.2;
+            v_head -= hit * 1.4;
+            for (side, leg) in legs.iter_mut().enumerate() {
+                leg[1] += hit * if side == 0 { 0.9 } else { 0.65 };
+                leg[3] -= hit * if side == 0 { 1.1 } else { 0.85 };
+            }
             acc = -hit / DT * 0.02;
         }
         for sp in springs.iter_mut() {
             let a = -sp.2 * sp.0 - sp.3 * sp.1 - sp.4 * acc;
             sp.1 += a * DT;
             sp.0 += sp.1 * DT;
+        }
+        // Head ragdoll: drops back under gravity onto the floor and settles flush
+        let a_head = -32.0 * (head_nod + th - PI * 0.5).sin() - 0.35 * acc - 4.8 * v_head;
+        v_head += a_head * DT;
+        head_nod += v_head * DT;
+        let head_floor = -0.22f32;
+        if head_nod < head_floor {
+            head_nod = head_floor;
+            v_head = -v_head * 0.22;
+        } else if head_nod > 0.45 {
+            head_nod = 0.45;
+            v_head = -v_head * 0.2;
+        }
+        // Legs ragdoll: thighs and shins fall under gravity and settle flat onto the floor
+        let lying = th > 0.6;
+        let leg_floor = (PI * 0.5 - th).max(0.0);
+        for (side, leg) in legs.iter_mut().enumerate() {
+            let [mut h, mut vh, mut kn, mut vkn] = *leg;
+            // Thigh pendulum: in hip frame, lying flat on the floor is h = leg_floor (~0.07 at LIE)
+            let ah = -LEG_G[side] * (h - leg_floor).sin() - 0.45 * acc - LEG_DAMP * vh;
+            vh += ah * DT;
+            h += vh * DT;
+            if lying && h < leg_floor - 0.04 {
+                h = leg_floor - 0.04;
+                vh = -vh * 0.20;
+            }
+            h = h.clamp(-0.35, 1.35);
+            // Shin pendulum: knee bends backward (kn <= 0); gravity pulls calf & heel down onto floor
+            let shin_err = h + kn - leg_floor;
+            let akn = -SHIN_G * shin_err.sin() - 0.35 * acc - LEG_DAMP * 1.2 * vkn;
+            vkn += akn * DT;
+            kn += vkn * DT;
+            // Knee joint cannot hyperextend past 0.0; floor stops shin from dipping below leg_floor
+            let kn_min = (leg_floor - h - 0.05).max(-1.65);
+            if kn > 0.0 {
+                kn = 0.0;
+                vkn = -vkn * 0.18;
+            } else if lying && kn < kn_min {
+                kn = kn_min;
+                vkn = -vkn * 0.20;
+            }
+            *leg = [h, vh, kn, vkn];
         }
         // the arms. In the torso's frame an arm at shoulder angle a points (sin a, −cos a) (0 hangs
         // along the body, more raises it forward); with the body tipped back by θ, down is
@@ -2548,8 +2603,7 @@ fn knockdown(t: f32, power: f32, from: &Pose) -> (Pose, f32) {
         // throws them the other way (−θ''). Once it's lying the floor stops an arm on either side
         // of the shoulder: along the body (a + θ ≥ π/2) or above the head (a + θ ≤ 3π/2); the
         // forearm the same, about an elbow that bends 0.05 to 2.5.
-        let (lo, hi) = (PI / 2.0 - th - 0.04, 1.5 * PI - th + 0.04);
-        let lying = th > 0.6;
+        let (lo, hi) = (PI / 2.0 - th - 0.08, 1.5 * PI - th + 0.08);
         for (side, arm) in arms.iter_mut().enumerate() {
             let [a, va, e, ve, mut slide] = *arm;
             let fore = -(a + e + th).sin();
@@ -2592,27 +2646,32 @@ fn knockdown(t: f32, power: f32, from: &Pose) -> (Pose, f32) {
     }
     let u = (th / LIE).clamp(0.0, 1.0);
     let mut lying = pose_of("ko");
-    lying[LEAN] = 0.05;
+    // Compensate for LIE = 1.5 vs pi/2 so the entire spine lies flat on the floor
+    lying[LEAN] = -0.075;
+    lying[HIPL] = 0.05;
+    lying[KNL] = -0.04;
+    lying[HIPR] = 0.03;
+    lying[KNR] = -0.02;
     let mut p = mix(from, &lying, ease(u));
     p[FALL] = -th;
-    // (the knees give way first, then straighten out along the floor)
-    let buckle = bump(u, 0.0, 0.35, 1.0);
-    p[KNL] -= 0.7 * buckle;
-    p[KNR] -= 0.55 * buckle;
-    p[HIPL] += 0.35 * buckle;
-    p[HIPR] += 0.25 * buckle;
-    // (the arms as they fell, not a pose: limp, splaying slightly outward as they hit the floor)
+    // Ragdoll legs: buckle during the fall, then flop flat onto the floor
+    let buckle = bump(u, 0.0, 0.35, 0.85);
+    p[HIPL] = legs[0][0] + 0.25 * buckle;
+    p[KNL] = (legs[0][2] - 0.55 * buckle).clamp(-1.65, 0.0);
+    p[HIPR] = legs[1][0] + 0.18 * buckle;
+    p[KNR] = (legs[1][2] - 0.42 * buckle).clamp(-1.65, 0.0);
+    // Ragdoll arms: limp, splaying naturally outward as they hit the floor
     p[SHL] = arms[0][0];
     p[ELL] = arms[0][2];
     p[SHR] = arms[1][0];
     p[ELR] = arms[1][2];
     let sprawl = ease(((th - 0.5) / (LIE - 0.5)).clamp(0.0, 1.0));
-    p[ABL] += 0.32 * sprawl;
-    p[ABR] += 0.48 * sprawl;
-    p[HIPL] += springs[1].0;
-    p[HIPR] += springs[1].0 * 0.8;
-    p[KNL] -= springs[1].0.max(0.0) * 0.6;
-    p[KNR] -= springs[1].0.max(0.0) * 0.5;
+    p[ABL] += 0.34 * sprawl;
+    p[ABR] += 0.50 * sprawl;
+    // Ragdoll head: drops back onto the floor and lolls slightly to one side
+    p[NOD] = head_nod;
+    p[TURN] = from[TURN] * (1.0 - sprawl) + 0.26 * sprawl;
+    p[TILT] = from[TILT] * (1.0 - sprawl) + 0.14 * sprawl;
     p[LEAN] += springs[2].0;
     // (the feet slide back as it goes, slowed by friction)
     let v0 = 0.5 + 1.1 * power;
@@ -3087,14 +3146,48 @@ fn rig_bones(pose: &Pose, rig_time: f32, height: f32) -> [M4; BONES] {
     b
 }
 
-/// Real ground-plane (y = 0) collision resolution for a falling or defeated body:
-/// 1. Seats the body (pelvis, upper back, skull, knees, heels/feet) flush onto y = 0 so no core
-///    part sinks through the floor and the settled body never hovers above it.
-/// 2. Resolves arm-to-floor contacts (elbows and hands) by lifting B_UPPER / B_FORE cleanly out
-///    of y < 0 so limp limbs come to rest directly on the floor surface.
-/// 3. Resolves skull-to-floor contact so the back of the head rests on y = 0 without clipping.
+/// Rodrigues rotation matrix around an arbitrary unit world axis `u` passing through pivot `p`.
+fn rot_axis_around(p: V3, u: V3, ang: f32) -> M4 {
+    let (s, c) = ang.sin_cos();
+    let t = 1.0 - c;
+    let (x, y, z) = (u[0], u[1], u[2]);
+    let r = [
+        t * x * x + c,     t * x * y + s * z, t * x * z - s * y, 0.0,
+        t * x * y - s * z, t * y * y + c,     t * y * z + s * x, 0.0,
+        t * x * z + s * y, t * y * z - s * x, t * z * z + c,     0.0,
+        0.0,               0.0,               0.0,               1.0,
+    ];
+    tr(&mul(&tr(&I4, p[0], p[1], p[2]), &r), -p[0], -p[1], -p[2])
+}
+
+/// Computes a 3D hinge rotation about `pivot` that raises or lowers `tip` to target height `target_y`.
+fn limb_ground_rot(pivot: V3, tip: V3, target_y: f32) -> Option<M4> {
+    let v = sub(tip, pivot);
+    let len = len3(v);
+    if len < 0.05 {
+        return None;
+    }
+    let horiz = [v[0], 0.0, v[2]];
+    let hlen = len3(horiz);
+    if hlen < 0.02 {
+        return None;
+    }
+    let axis = norm(cross(v, [0.0, 1.0, 0.0]));
+    let cur_sin = (v[1] / len).clamp(-0.98, 0.98);
+    let des_sin = ((target_y - pivot[1]) / len).clamp(-0.98, 0.98);
+    let ang = des_sin.asin() - cur_sin.asin();
+    if ang.abs() < 1e-4 {
+        return None;
+    }
+    Some(rot_axis_around(pivot, axis, ang))
+}
+
+/// Real ground-plane (y = 0) collision & full-body ragdoll settlement for a falling or defeated body:
+/// 1. Seats the core body (pelvis, upper back, skull, knees, heels/feet) flush onto y = 0.
+/// 2. When lying on the floor, pitches the spine, head, arms (elbows & hands), and legs (knees &
+///    heels) in 3D about their anatomical joints so EVERY part impacts and rests cleanly on y = 0
+///    with zero floating limbs and zero floor penetration.
 fn ground_resolve(b: &mut [M4; BONES], pose: &Pose, height: f32) {
-    // 1. Core body & leg ground contacts (bone, local point, anatomical sphere radius)
     let core_contacts: [(usize, V3, f32); 10] = [
         (B_HIP, [-0.05, 0.0, 0.0], 0.11 * height),
         (B_TORSO, [-0.07, 0.48, -0.14], 0.095 * height),
@@ -3111,11 +3204,7 @@ fn ground_resolve(b: &mut [M4; BONES], pose: &Pose, height: f32) {
     for &(bone, loc, rad) in &core_contacts {
         min_y = min_y.min(world(&b[bone], loc)[1] - rad);
     }
-    // Always lift out of floor penetration; when lying past 0.45 rad (and not airborne from a
-    // throw or launch), also settle down onto y = 0 so the defeated/tripped body rests flush.
-    let dy = if min_y < 0.0 {
-        -min_y
-    } else if pose[FALL].abs() > 0.45 && pose[Y] < 0.08 {
+    let dy = if min_y < 0.0 || (pose[FALL].abs() > 0.45 && pose[Y] < 0.08) {
         -min_y
     } else {
         0.0
@@ -3126,36 +3215,102 @@ fn ground_resolve(b: &mut [M4; BONES], pose: &Pose, height: f32) {
         }
     }
 
-    // 2. Per-arm ground collision: if an elbow or hand penetrates y < 0, lift the arm cleanly
-    //    about its shoulder/elbow joint so it rests flush on the floor!
+    // How settled the body is on the floor (0 while falling, 1 once lying flat)
+    let settle = if pose[Y] < 0.08 {
+        ((pose[FALL].abs() - 1.05) / 0.42).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // 2. Settle upper torso / shoulders flat onto y = 0 when lying so the back never hovers
+    if settle > 0.0 {
+        let hip_p = world(&b[B_HIP], [0.0; 3]);
+        let sh_l = world(&b[B_TORSO], [-0.07, 0.48, -0.14]);
+        let sh_r = world(&b[B_TORSO], [-0.07, 0.48, 0.14]);
+        let sh_mid = [(sh_l[0] + sh_r[0]) * 0.5, sh_l[1].min(sh_r[1]), (sh_l[2] + sh_r[2]) * 0.5];
+        let sh_rad = 0.095 * height;
+        let gap = sh_mid[1] - sh_rad;
+        if gap > 0.004 {
+            let target_y = sh_mid[1] - gap * settle;
+            if let Some(rot) = limb_ground_rot(hip_p, sh_mid, target_y) {
+                for &idx in &[
+                    B_BELLY, B_TORSO, B_NECK, B_HEAD, B_JAW,
+                    B_MOUTH[0], B_MOUTH[1], B_BROW[0], B_BROW[1],
+                    B_CLAV[0], B_CLAV[1], B_SCAP[0], B_SCAP[1],
+                    B_UPPER[0], B_UPPER[1], B_FORE[0], B_FORE[1],
+                ] {
+                    b[idx] = mul(&rot, &b[idx]);
+                }
+            }
+        }
+        // Settle the back of the head onto y = 0 so the skull rests directly on the floor
+        let neck_p = world(&b[B_NECK], [0.0, NECK, 0.0]);
+        let skull_p = world(&b[B_HEAD], [-0.02, 0.04, 0.0]);
+        let skull_rad = 0.105 * height;
+        let h_gap = skull_p[1] - skull_rad;
+        if h_gap < 0.0 || h_gap > 0.004 {
+            let target_y = if h_gap < 0.0 { skull_rad } else { skull_p[1] - h_gap * settle };
+            if let Some(rot) = limb_ground_rot(neck_p, skull_p, target_y) {
+                for &idx in &[B_NECK, B_HEAD, B_JAW, B_MOUTH[0], B_MOUTH[1], B_BROW[0], B_BROW[1]] {
+                    b[idx] = mul(&rot, &b[idx]);
+                }
+            }
+        }
+    }
+
+    // 3. Per-arm 3D ground collision & floor settlement (works for splayed & overhead arms alike!)
     for i in 0..2 {
         let sh_p = world(&b[B_UPPER[i]], [0.0; 3]);
         let el_p = world(&b[B_FORE[i]], [0.0; 3]);
         let el_rad = 0.055 * height;
-        let el_pen = el_rad - el_p[1];
-        if el_pen > 0.0 {
-            let len = len3(sub(el_p, sh_p)).max(0.1);
-            // Lift about the world Z axis passing through the shoulder joint (sign depends on horizontal dx)
-            let dir = if el_p[0] >= sh_p[0] { 1.0 } else { -1.0 };
-            let ang = (el_pen / len).clamp(0.0, 0.95).asin() * dir;
-            let lift = tr(&rz(&tr(&I4, sh_p[0], sh_p[1], sh_p[2]), ang), -sh_p[0], -sh_p[1], -sh_p[2]);
-            b[B_UPPER[i]] = mul(&lift, &b[B_UPPER[i]]);
-            b[B_FORE[i]] = mul(&lift, &b[B_FORE[i]]);
+        let el_gap = el_p[1] - el_rad;
+        if el_gap < 0.0 || (settle > 0.0 && el_gap > 0.003) {
+            let target_y = if el_gap < 0.0 { el_rad } else { el_p[1] - el_gap * settle };
+            if let Some(rot) = limb_ground_rot(sh_p, el_p, target_y) {
+                b[B_UPPER[i]] = mul(&rot, &b[B_UPPER[i]]);
+                b[B_FORE[i]] = mul(&rot, &b[B_FORE[i]]);
+            }
         }
         let el_p = world(&b[B_FORE[i]], [0.0; 3]);
         let hand_p = world(&b[B_FORE[i]], [0.0, -0.29, 0.0]);
         let hand_rad = 0.058 * height;
-        let hand_pen = hand_rad - hand_p[1];
-        if hand_pen > 0.0 {
-            let len = len3(sub(hand_p, el_p)).max(0.1);
-            let dir = if hand_p[0] >= el_p[0] { 1.0 } else { -1.0 };
-            let ang = (hand_pen / len).clamp(0.0, 0.95).asin() * dir;
-            let lift = tr(&rz(&tr(&I4, el_p[0], el_p[1], el_p[2]), ang), -el_p[0], -el_p[1], -el_p[2]);
-            b[B_FORE[i]] = mul(&lift, &b[B_FORE[i]]);
+        let hand_gap = hand_p[1] - hand_rad;
+        if hand_gap < 0.0 || (settle > 0.0 && hand_gap > 0.003) {
+            let target_y = if hand_gap < 0.0 { hand_rad } else { hand_p[1] - hand_gap * settle };
+            if let Some(rot) = limb_ground_rot(el_p, hand_p, target_y) {
+                b[B_FORE[i]] = mul(&rot, &b[B_FORE[i]]);
+            }
         }
     }
 
-    // 3. Final safety pass: ensure even after limb resolution no contact point dips below y = 0
+    // 4. Per-leg 3D ground collision & floor settlement (knees, calves, and heels rest flat on y = 0!)
+    for i in 0..2 {
+        let hip_p = world(&b[B_THIGH[i]], [0.0; 3]);
+        let kn_p = world(&b[B_SHIN[i]], [0.0; 3]);
+        let kn_rad = 0.070 * height;
+        let kn_gap = kn_p[1] - kn_rad;
+        if kn_gap < 0.0 || (settle > 0.0 && kn_gap > 0.003) {
+            let target_y = if kn_gap < 0.0 { kn_rad } else { kn_p[1] - kn_gap * settle };
+            if let Some(rot) = limb_ground_rot(hip_p, kn_p, target_y) {
+                b[B_THIGH[i]] = mul(&rot, &b[B_THIGH[i]]);
+                b[B_SHIN[i]] = mul(&rot, &b[B_SHIN[i]]);
+                b[B_FOOT[i]] = mul(&rot, &b[B_FOOT[i]]);
+            }
+        }
+        let kn_p = world(&b[B_SHIN[i]], [0.0; 3]);
+        let heel_p = world(&b[B_FOOT[i]], [-0.02, -0.04, 0.0]);
+        let heel_rad = 0.055 * height;
+        let heel_gap = heel_p[1] - heel_rad;
+        if heel_gap < 0.0 || (settle > 0.0 && heel_gap > 0.003) {
+            let target_y = if heel_gap < 0.0 { heel_rad } else { heel_p[1] - heel_gap * settle };
+            if let Some(rot) = limb_ground_rot(kn_p, heel_p, target_y) {
+                b[B_SHIN[i]] = mul(&rot, &b[B_SHIN[i]]);
+                b[B_FOOT[i]] = mul(&rot, &b[B_FOOT[i]]);
+            }
+        }
+    }
+
+    // 5. Final safety pass: ensure even after limb resolution no contact point dips below y = 0
     let mut final_min = 0.0f32;
     for &(bone, loc, rad) in &core_contacts {
         final_min = final_min.min(world(&b[bone], loc)[1] - rad);
@@ -3560,8 +3715,12 @@ fn draw_human(p: &mut Pen, r: &Rig, look: &Look, fit: Option<BodyFit>) {
     match if suit { 1 } else { look.headwear } {
         0 => {
             let wide = if style == 5 { if fit.is_some() { 1.12 } else { 1.38 } } else { 1.0 };
-            p.el(hw, [-0.01, 0.06, 0.0], [0.222 * wide, 0.045, 0.206 * wide], accent);
-            p.el(hw, [-0.117 * wide, 0.055, 0.0], [0.03, 0.045, 0.07], accent); // (the knot; the tails are simulated)
+            // On MakeHuman bodies, the headband strap and back knot are a skull-contoured 3D cloth
+            // mesh in `mh_generate_hair` so they fit flush on every head; only draw rigid fallback when fit is None.
+            if fit.is_none() {
+                p.el(hw, [0.0, 0.062, 0.0], [0.236 * wide, 0.042, 0.214 * wide], accent);
+                p.el(hw, [-0.122 * wide, 0.060, 0.0], [0.032, 0.042, 0.068], accent); // (the knot; the tails are simulated)
+            }
         }
         2 => {
             p.el(hw, [-0.02, 0.085, 0.0], [0.23, 0.172, 0.214], accent);
@@ -7359,6 +7518,186 @@ include!("fighter_body.rs");
 include!("fighter_cloth.rs");
 include!("fighter_mh.rs");
 
+/// Native-only character rigging & anatomy inspection helpers (excluded from Wasm builds).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod inspect {
+    use super::*;
+
+    /// Builds a MakeHuman (or fallback) skinned mesh for `look`.
+    pub fn build_mesh(look: &Look) -> SkinMesh {
+        human_mesh(look)
+    }
+
+    /// Applies inspector color & outfit overrides to `look`.
+    pub fn apply_style(look: &mut Look, skin: V3, hair: V3, accent: V3, outfit: u8) {
+        look.skin = skin;
+        look.hair = hair;
+        look.accent = accent;
+        look.outfit = outfit;
+        if outfit == 99 {
+            look.agent = true;
+        } else if outfit == 0 {
+            look.gi = [0.76, 0.75, 0.72];
+            look.top = look.gi;
+            look.bottom = look.gi;
+        } else if outfit == 1 {
+            look.gi = [0.05, 0.06, 0.08];
+            look.top = look.gi;
+            look.bottom = look.gi;
+        } else if outfit == 4 {
+            look.bottom = [0.10, 0.14, 0.24];
+            look.trim = [0.85, 0.65, 0.20];
+        }
+    }
+
+    /// Evaluates a named inspection pose + facial expression `[jaw, smile, brow, turn, nod, tilt]`
+    /// and returns `(pose, bone_matrices, skeleton_segments)` where each segment is `(from, to, bone_id)`.
+    pub fn pose_bones(pose_name: &str, expr: [f32; 6], height: f32) -> (Pose, [M4; BONES], Vec<(V3, V3, u8)>) {
+        let mut p = match pose_name {
+            "tpose" => {
+                let mut q = Pose::default();
+                q[ABL] = PI * 0.5;
+                q[ABR] = PI * 0.5;
+                q
+            }
+            "apose" => {
+                let mut q = Pose::default();
+                q[ABL] = 0.55;
+                q[ABR] = 0.55;
+                q
+            }
+            "stance" => STANCE,
+            "block" => pose_of("block"),
+            "punch" => pose_of("punch"),
+            "uppercut" => pose_of("uppercut"),
+            "kick" => pose_of("kick"),
+            "sweep" => pose_of("sweep"),
+            "duck" => pose_of("duck"),
+            "ko" => knockdown(4.0, 0.8, &STANCE).0,
+            "win" => pose_of("win"),
+            "overhead" => {
+                // Anatomical overhead raise (abduction + slight natural elbow curve, matching real
+                // scapulohumeral elevation rather than hyper-flexing forward through the shoulder)
+                let mut q = Pose::default();
+                q[ABL] = 2.82;
+                q[ABR] = 2.82;
+                q[SHL] = 0.14;
+                q[SHR] = 0.14;
+                q[ELL] = 0.18;
+                q[ELR] = 0.18;
+                q
+            }
+            _ => STANCE,
+        };
+        p[JAW] = expr[0];
+        p[SMILE] = expr[1];
+        p[BROW] = expr[2];
+        p[TURN] = expr[3];
+        p[NOD] = expr[4];
+        p[TILT] = expr[5];
+
+        let b = rig_bones(&p, 0.0, height);
+        let wp = |bone: usize, pt: V3| world(&b[bone], pt);
+
+        // Full 24-bone anatomical skeleton segments for visual rig inspection
+        let hip = wp(B_HIP, [0.0, 0.0, 0.0]);
+        let belly = wp(B_BELLY, [0.0, RIBS, 0.0]);
+        let chest = wp(B_TORSO, [0.0, NECK, 0.0]);
+        let neck = wp(B_NECK, [0.0, SKULL, 0.0]);
+        let head = wp(B_HEAD, [0.0, 0.04, 0.0]);
+        let crown = wp(B_HEAD, [-0.01, 0.14, 0.0]);
+        let jaw = wp(B_JAW, [0.06, -0.07, 0.0]);
+
+        let mut segs: Vec<(V3, V3, u8)> = vec![
+            (hip, belly, B_BELLY as u8),
+            (belly, chest, B_TORSO as u8),
+            (chest, neck, B_NECK as u8),
+            (neck, head, B_HEAD as u8),
+            (head, crown, B_HEAD as u8),
+            (head, jaw, B_JAW as u8),
+        ];
+        for i in 0..2 {
+            let side = if i == 0 { -1.0f32 } else { 1.0 };
+            let clav_p = wp(B_CLAV[i], [0.0, 0.0, side * 0.08]);
+            let sh = wp(B_UPPER[i], [0.0, 0.0, 0.0]);
+            let el = wp(B_FORE[i], [0.0, 0.0, 0.0]);
+            let hand = wp(B_FORE[i], [0.0, -0.29, 0.0]);
+            let hip_j = wp(B_THIGH[i], [0.0, 0.0, 0.0]);
+            let kn = wp(B_SHIN[i], [0.0, 0.0, 0.0]);
+            let ank = wp(B_FOOT[i], [0.0, 0.0, 0.0]);
+            let toe = wp(B_FOOT[i], [0.16, -0.05, 0.0]);
+            segs.extend([
+                (chest, clav_p, B_CLAV[i] as u8),
+                (clav_p, sh, B_SCAP[i] as u8),
+                (sh, el, B_UPPER[i] as u8),
+                (el, hand, B_FORE[i] as u8),
+                (hip, hip_j, B_HIP as u8),
+                (hip_j, kn, B_THIGH[i] as u8),
+                (kn, ank, B_SHIN[i] as u8),
+                (ank, toe, B_FOOT[i] as u8),
+            ]);
+        }
+        (p, b, segs)
+    }
+
+    /// Skins `mesh` on the CPU with the EXACT same Dual-Quaternion Skinning (DQS) + Corrective
+    /// Blend Shapes that `viz/src/arena.rs` runs on the GPU (preserving full volume at extreme
+    /// overhead shoulder raises with zero LBS candy-wrapper collapse).
+    pub fn skin_eval(mesh: &SkinMesh, pose: &Pose, bones: &[M4; BONES]) -> Vec<SkinVert> {
+        let mut dqs = [[0.0f32; 16]; BONES];
+        for i in 0..BONES {
+            dqs[i] = dual_quat(&mul(&bones[i], &mesh.bind_inv[i]));
+        }
+        let act = drivers(pose, 0.0, 0.0);
+        let dot4 = |a: [f32; 4], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+        let mut out = Vec::with_capacity(mesh.verts.len());
+        for v in &mesh.verts {
+            // Apply corrective blend shape in bind pose
+            let dr = (v.corr[3] + 0.5).floor() as i32;
+            let a = if (0..16).contains(&dr) { act[dr as usize] } else { 0.0 };
+            let p0 = [
+                v.pos[0] + v.corr[0] * a,
+                v.pos[1] + v.corr[1] * a,
+                v.pos[2] + v.corr[2] * a,
+            ];
+            let b0 = &dqs[(v.bones[0] as usize).min(BONES - 1)];
+            let r0 = [b0[0], b0[1], b0[2], b0[3]];
+            let mut qr = [0.0f32; 4];
+            let mut qd = [0.0f32; 4];
+            for k in 0..4 {
+                let w = v.weights[k];
+                if w <= 0.0 {
+                    continue;
+                }
+                let bk = &dqs[(v.bones[k] as usize).min(BONES - 1)];
+                let rk = [bk[0], bk[1], bk[2], bk[3]];
+                let s = if k == 0 || dot4(r0, rk) >= 0.0 { w } else { -w };
+                for c in 0..4 {
+                    qr[c] += bk[c] * s;
+                    qd[c] += bk[4 + c] * s;
+                }
+            }
+            let ql = dot4(qr, qr).sqrt().max(1e-6);
+            for c in 0..4 {
+                qr[c] /= ql;
+                qd[c] /= ql;
+            }
+            let qv = [qr[0], qr[1], qr[2]];
+            let dv = [qd[0], qd[1], qd[2]];
+            let rotated = add3(p0, mul3(cross(qv, add3(cross(qv, p0), mul3(p0, qr[3]))), 2.0));
+            let moved = mul3(
+                add3(sub(mul3(dv, qr[3]), mul3(qv, qd[3])), cross(qv, dv)),
+                2.0,
+            );
+            let scale = b0[8];
+            let lp = mul3(add3(rotated, moved), scale);
+            let ln = norm(add3(v.nor, mul3(cross(qv, add3(cross(qv, v.nor), mul3(v.nor, qr[3]))), 2.0)));
+            out.push(SkinVert { pos: lp, nor: ln, ..*v });
+        }
+        out
+    }
+}
+
 // ------------------------------------------------------------ tests
 
 #[cfg(test)]
@@ -8105,6 +8444,8 @@ mod tests {
                     (B_FORE[1], [0.0; 3], 0.055 * height),
                     (B_FORE[0], [0.0, -0.29, 0.0], 0.058 * height),
                     (B_FORE[1], [0.0, -0.29, 0.0], 0.058 * height),
+                    (B_SHIN[0], [0.0; 3], 0.070 * height),
+                    (B_SHIN[1], [0.0; 3], 0.070 * height),
                     (B_FOOT[0], [-0.02, -0.04, 0.0], 0.055 * height),
                     (B_FOOT[1], [-0.02, -0.04, 0.0], 0.055 * height),
                 ];
@@ -8112,6 +8453,9 @@ mod tests {
                 for (bone, loc, rad) in contacts {
                     let y = world(&b[bone], loc)[1] - rad;
                     assert!(y >= -0.005, "height {height} t={t}: bone {bone} clipped floor at y={y}");
+                    if t >= 3.5 {
+                        assert!(y <= 0.035, "height {height} t={t}: settled bone {bone} floating at y={y}");
+                    }
                     lo = lo.min(y);
                 }
                 if t >= 1.2 {

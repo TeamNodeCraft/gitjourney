@@ -196,6 +196,13 @@ name = "gitjourney-core"
 version = "0.1.0"
 
 [[package]]
+name = "gitjourney-inspector"
+version = "0.1.0"
+dependencies = [
+ "gitjourney-core",
+]
+
+[[package]]
 name = "gitjourney-viz"
 version = "0.1.0"
 dependencies = [

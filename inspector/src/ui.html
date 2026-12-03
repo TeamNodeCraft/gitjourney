@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>gitFighter · Character & Rigging Inspector</title>
+<style>
+  :root {
+    --bg: #0c0e13;
+    --panel: #141821;
+    --card: #1b202c;
+    --border: #282f3f;
+    --text: #eef1f7;
+    --muted: #94a0b8;
+    --accent: #3b82f6;
+    --accent-hi: #60a5fa;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; }
+  .app { display: grid; grid-template-columns: 330px 1fr; height: 100vh; }
+  .sidebar { background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px; }
+  .brand { display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+  .brand h1 { font-size: 15px; font-weight: 700; letter-spacing: 0.02em; }
+  .brand span { font-size: 11px; color: var(--muted); background: var(--card); padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); }
+  .sec { background: var(--card); border: 1px solid var(--border); border-radius: 9px; padding: 10px 11px; display: flex; flex-direction: column; gap: 8px; }
+  .sec-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  .pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  button.pill { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 11.5px; font-weight: 500; cursor: pointer; transition: background 0.12s, border-color 0.12s; }
+  button.pill:hover { border-color: var(--accent-hi); }
+  button.pill.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .row { display: grid; grid-template-columns: 82px 1fr 38px; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+  .row input[type=range] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .row .val { text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--text); }
+  .swatches { display: flex; flex-wrap: wrap; gap: 6px; }
+  .swatch { width: 20px; height: 20px; border-radius: 999px; border: 2px solid transparent; cursor: pointer; }
+  .swatch.active { border-color: #fff; box-shadow: 0 0 0 2px var(--accent); }
+  .stage { position: relative; background: radial-gradient(circle at 50% 35%, #1d2433 0%, #0d1017 75%); overflow: hidden; }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .hud-top { position: absolute; top: 12px; left: 14px; right: 14px; display: flex; justify-content: space-between; align-items: flex-start; pointer-events: none; gap: 10px; }
+  .hud-bar { pointer-events: auto; display: flex; flex-wrap: wrap; gap: 6px; background: rgba(20,24,33,0.82); backdrop-filter: blur(8px); border: 1px solid var(--border); padding: 6px 8px; border-radius: 8px; }
+  .hud-stats { pointer-events: auto; background: rgba(20,24,33,0.82); backdrop-filter: blur(8px); border: 1px solid var(--border); padding: 6px 10px; border-radius: 8px; font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
+  .legend { position: absolute; bottom: 14px; left: 14px; background: rgba(20,24,33,0.90); backdrop-filter: blur(8px); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; display: none; grid-template-columns: repeat(3, auto); gap: 4px 10px; font-size: 11px; }
+  .legend.show { display: grid; }
+  .leg-item { display: flex; align-items: center; gap: 6px; color: var(--text); }
+  .leg-btn { cursor: pointer; padding: 3px 6px; border-radius: 5px; border: 1px solid transparent; transition: background 0.12s, border-color 0.12s; }
+  .leg-btn:hover { background: rgba(255,255,255,0.07); border-color: var(--border); }
+  .leg-btn.active { background: rgba(59,130,246,0.22); border-color: var(--accent); font-weight: 600; }
+  .leg-dot { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
+  .hint { position: absolute; bottom: 14px; right: 14px; background: rgba(20,24,33,0.75); border: 1px solid var(--border); border-radius: 7px; padding: 5px 9px; font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <h1>gitFighter Inspector</h1>
+      <span>Native Debug</span>
+    </div>
+
+    <!-- Display Mode -->
+    <div class="sec">
+      <div class="sec-title">View Mode</div>
+      <div class="pills" id="view-pills">
+        <button class="pill active" data-v="shaded">Shaded</button>
+        <button class="pill" data-v="muscles">Muscle Groups</button>
+        <button class="pill" data-v="skeleton">Skeleton</button>
+        <button class="pill" data-v="xray">X-Ray Rig</button>
+        <button class="pill" id="btn-wire">Wireframe</button>
+        <button class="pill" id="btn-spin">Auto-Spin</button>
+      </div>
+    </div>
+
+    <!-- Poses -->
+    <div class="sec">
+      <div class="sec-title">Poses &amp; Rigging</div>
+      <div class="pills" id="pose-pills">
+        <button class="pill active" data-v="tpose">T-Pose</button>
+        <button class="pill" data-v="apose">A-Pose</button>
+        <button class="pill" data-v="stance">Stance</button>
+        <button class="pill" data-v="block">Guard</button>
+        <button class="pill" data-v="punch">Punch</button>
+        <button class="pill" data-v="uppercut">Uppercut</button>
+        <button class="pill" data-v="kick">Kick</button>
+        <button class="pill" data-v="sweep">Sweep</button>
+        <button class="pill" data-v="duck">Duck</button>
+        <button class="pill" data-v="ko">KO Ragdoll</button>
+        <button class="pill" data-v="win">Win</button>
+        <button class="pill" data-v="overhead">Overhead</button>
+      </div>
+    </div>
+
+    <!-- Beard Styles -->
+    <div class="sec">
+      <div class="sec-title">Beard / Facial Hair</div>
+      <div class="pills" id="facial-pills">
+        <button class="pill" data-v="0">Clean</button>
+        <button class="pill" data-v="1">Stubble</button>
+        <button class="pill active" data-v="2">Full Beard</button>
+        <button class="pill" data-v="3">Mustache</button>
+        <button class="pill" data-v="4">Goatee</button>
+      </div>
+    </div>
+
+    <!-- Hair Styles & Color -->
+    <div class="sec">
+      <div class="sec-title">Hair Style &amp; Color</div>
+      <div class="pills" id="hair-pills">
+        <button class="pill" data-v="0">Spiky</button>
+        <button class="pill active" data-v="1">Short</button>
+        <button class="pill" data-v="2">Ponytail</button>
+        <button class="pill" data-v="3">Bald</button>
+        <button class="pill" data-v="4">Mohawk</button>
+        <button class="pill" data-v="5">Afro</button>
+        <button class="pill" data-v="6">Long</button>
+        <button class="pill" data-v="7">Crew Cut</button>
+        <button class="pill" data-v="8">Man Bun</button>
+      </div>
+      <div class="swatches" id="hair-swatches"></div>
+    </div>
+
+    <!-- Headwear & Outfit -->
+    <div class="sec">
+      <div class="sec-title">Headwear &amp; Outfit</div>
+      <div class="pills" id="headwear-pills">
+        <button class="pill" data-v="0">Headband</button>
+        <button class="pill active" data-v="1">None</button>
+        <button class="pill" data-v="2">Bandana</button>
+        <button class="pill" data-v="3">Cap</button>
+      </div>
+      <div class="pills" id="outfit-pills">
+        <button class="pill active" data-v="4">Anatomy / Boxer</button>
+        <button class="pill" data-v="0">White Gi</button>
+        <button class="pill" data-v="1">Dark Gi</button>
+        <button class="pill" data-v="2">Cargo</button>
+        <button class="pill" data-v="3">Hoodie</button>
+        <button class="pill" data-v="5">Tracksuit</button>
+        <button class="pill" data-v="99">Suit</button>
+      </div>
+    </div>
+
+    <!-- Face Shapes & Expressions -->
+    <div class="sec">
+      <div class="sec-title">
+        <span>Face Shape &amp; Expressions</span>
+        <button class="pill" id="btn-rand-face" style="padding:2px 7px;font-size:10.5px;">Random Face</button>
+      </div>
+      <div class="row"><span>Face Seed</span><input type="range" id="s-face" min="0" max="64" step="1" value="1" /><span class="val" id="v-face">1</span></div>
+      <div class="row"><span>Jaw Open</span><input type="range" id="s-jaw" min="0" max="1" step="0.02" value="0" /><span class="val" id="v-jaw">0.00</span></div>
+      <div class="row"><span>Smile/Grim</span><input type="range" id="s-smile" min="-1" max="1" step="0.05" value="0" /><span class="val" id="v-smile">0.00</span></div>
+      <div class="row"><span>Brows</span><input type="range" id="s-brow" min="-1" max="1" step="0.05" value="0" /><span class="val" id="v-brow">0.00</span></div>
+      <div class="row"><span>Head Turn</span><input type="range" id="s-turn" min="-1" max="1" step="0.05" value="0" /><span class="val" id="v-turn">0.00</span></div>
+      <div class="row"><span>Head Nod</span><input type="range" id="s-nod" min="-0.6" max="0.6" step="0.05" value="0" /><span class="val" id="v-nod">0.00</span></div>
+      <div class="swatches" id="skin-swatches" title="Skin Tone"></div>
+    </div>
+
+    <!-- Body Shape (MakeHuman) -->
+    <div class="sec">
+      <div class="sec-title">Body Shape (MakeHuman)</div>
+      <div class="row"><span>Muscle</span><input type="range" id="s-muscle" min="0" max="1" step="0.02" value="0.72" /><span class="val" id="v-muscle">0.72</span></div>
+      <div class="row"><span>Weight</span><input type="range" id="s-weight" min="0" max="1" step="0.02" value="0.48" /><span class="val" id="v-weight">0.48</span></div>
+      <div class="row"><span>Gender</span><input type="range" id="s-gender" min="0" max="1" step="0.02" value="1" /><span class="val" id="v-gender">1.00</span></div>
+      <div class="row"><span>Age</span><input type="range" id="s-age" min="20" max="80" step="1" value="30" /><span class="val" id="v-age">30</span></div>
+      <div class="row"><span>Height</span><input type="range" id="s-height" min="0" max="1" step="0.02" value="0.52" /><span class="val" id="v-height">0.52</span></div>
+      <div class="row"><span>African</span><input type="range" id="s-african" min="0" max="1" step="0.02" value="0.33" /><span class="val" id="v-african">0.33</span></div>
+      <div class="row"><span>Asian</span><input type="range" id="s-asian" min="0" max="1" step="0.02" value="0.33" /><span class="val" id="v-asian">0.33</span></div>
+      <div class="row"><span>Caucasian</span><input type="range" id="s-caucasian" min="0" max="1" step="0.02" value="0.34" /><span class="val" id="v-caucasian">0.34</span></div>
+    </div>
+  </aside>
+
+  <main class="stage">
+    <canvas id="gl"></canvas>
+    <div class="hud-top">
+      <div class="hud-bar" id="cam-pills">
+        <button class="pill active" data-cam="full">Full Body</button>
+        <button class="pill" data-cam="face">Face / Beard</button>
+        <button class="pill" data-cam="torso">Torso / Muscles</button>
+        <button class="pill" data-cam="legs">Legs / Feet</button>
+        <button class="pill" data-cam="back">Back / Headband</button>
+        <button class="pill" id="btn-snap">Save PNG</button>
+      </div>
+      <div class="hud-stats" id="stats">Loading…</div>
+    </div>
+    <div class="legend" id="legend">
+      <div class="leg-item leg-btn active" data-m="0"><span class="leg-dot" style="background:linear-gradient(135deg,#c9413b,#f1c6b8)"></span>All Muscles</div>
+      <div class="leg-item leg-btn" data-m="1"><span class="leg-dot" style="background:#d63c3c"></span>Pectoralis Major</div>
+      <div class="leg-item leg-btn" data-m="2"><span class="leg-dot" style="background:#e85d3f"></span>Deltoids</div>
+      <div class="leg-item leg-btn" data-m="3"><span class="leg-dot" style="background:#c43b5a"></span>Trapezius</div>
+      <div class="leg-item leg-btn" data-m="4"><span class="leg-dot" style="background:#9e2a47"></span>Latissimus Dorsi</div>
+      <div class="leg-item leg-btn" data-m="5"><span class="leg-dot" style="background:#d96b27"></span>Rectus Abdominis</div>
+      <div class="leg-item leg-btn" data-m="6"><span class="leg-dot" style="background:#c47f2b"></span>External Obliques</div>
+      <div class="leg-item leg-btn" data-m="7"><span class="leg-dot" style="background:#2fa36b"></span>Biceps Brachii</div>
+      <div class="leg-item leg-btn" data-m="8"><span class="leg-dot" style="background:#1f7a6e"></span>Triceps Brachii</div>
+      <div class="leg-item leg-btn" data-m="9"><span class="leg-dot" style="background:#2a9bb8"></span>Forearm Flex/Ext</div>
+      <div class="leg-item leg-btn" data-m="10"><span class="leg-dot" style="background:#9344c2"></span>Gluteus Maximus</div>
+      <div class="leg-item leg-btn" data-m="11"><span class="leg-dot" style="background:#3872e0"></span>Quadriceps</div>
+      <div class="leg-item leg-btn" data-m="12"><span class="leg-dot" style="background:#2d4fa8"></span>Hamstrings</div>
+      <div class="leg-item leg-btn" data-m="13"><span class="leg-dot" style="background:#6752d6"></span>Calves / Shins</div>
+      <div class="leg-item leg-btn" data-m="14"><span class="leg-dot" style="background:#d4a328"></span>Sternocleidomastoid</div>
+    </div>
+    <div class="hint">Drag: Orbit 360° · Shift+Drag / Right-Drag: Pan · Scroll: Zoom</div>
+  </main>
+</div>
+
+<script>
+const HAIR_HEX = ['#121010','#241913','#3d2213','#6f3c19','#b99346','#d4bc79','#942c11','#89898e'];
+const SKIN_HEX = ['#e2b89d','#d9a88a','#cc9777','#c08867','#ad7656','#9e6244','#845338','#6b3f27','#4a2c1b'];
+
+const params = {
+  pose: 'tpose', facial: 2, hair_style: 1, hair_col: 2, headwear: 1, outfit: 4, skin: 2,
+  age: 30, gender: 1, muscle: 0.72, weight: 0.48, height: 0.52,
+  african: 0.33, asian: 0.33, caucasian: 0.34, face: 1,
+  jaw: 0, smile: 0, brow: 0, turn: 0, nod: 0, tilt: 0,
+};
+let viewMode = 'shaded';
+let wireframe = false;
+let autoSpin = false;
+
+const cam = { yaw: 0.42, pitch: 0.14, dist: 2.55, target: [0.0, 0.96, 0.0] };
+const CAM_PRESETS = {
+  full:  { yaw: 0.42, pitch: 0.14, dist: 2.55, target: [0.0, 0.96, 0.0] },
+  face:  { yaw: 0.38, pitch: 0.06, dist: 0.68, target: [0.02, 1.66, 0.0] },
+  torso: { yaw: 0.35, pitch: 0.12, dist: 1.25, target: [0.0, 1.28, 0.0] },
+  legs:  { yaw: 0.50, pitch: 0.12, dist: 1.55, target: [0.0, 0.48, 0.0] },
+  back:  { yaw: 3.14, pitch: 0.10, dist: 1.25, target: [0.0, 1.48, 0.0] },
+};
+
+// Build swatch buttons
+const makeSwatches = (id, list, key) => {
+  const el = document.getElementById(id);
+  list.forEach((hex, idx) => {
+    const b = document.createElement('button');
+    b.className = 'swatch' + (params[key] === idx ? ' active' : '');
+    b.style.background = hex;
+    b.onclick = () => {
+      params[key] = idx;
+      el.querySelectorAll('.swatch').forEach((s, i) => s.classList.toggle('active', i === idx));
+      scheduleFetch();
+    };
+    el.appendChild(b);
+  });
+};
+makeSwatches('hair-swatches', HAIR_HEX, 'hair_col');
+makeSwatches('skin-swatches', SKIN_HEX, 'skin');
+
+const bindPills = (id, key, onChange) => {
+  const el = document.getElementById(id);
+  el.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-v]');
+    if (!b) return;
+    el.querySelectorAll('button[data-v]').forEach((x) => x.classList.remove('active'));
+    b.classList.add('active');
+    onChange(b.dataset.v);
+  });
+};
+bindPills('view-pills', null, (v) => {
+  viewMode = v;
+  document.getElementById('legend').classList.toggle('show', v === 'muscles');
+});
+bindPills('pose-pills', 'pose', (v) => {
+  params.pose = v;
+  if (v === 'ko') { cam.target = [0.0, 0.22, 0.0]; cam.dist = 2.4; cam.pitch = 0.38; }
+  scheduleFetch();
+});
+bindPills('facial-pills', 'facial', (v) => { params.facial = Number(v); scheduleFetch(); });
+bindPills('hair-pills', 'hair_style', (v) => { params.hair_style = Number(v); scheduleFetch(); });
+bindPills('headwear-pills', 'headwear', (v) => { params.headwear = Number(v); scheduleFetch(); });
+bindPills('outfit-pills', 'outfit', (v) => { params.outfit = Number(v); scheduleFetch(); });
+
+document.getElementById('btn-wire').onclick = (e) => { wireframe = !wireframe; e.target.classList.toggle('active', wireframe); };
+document.getElementById('btn-spin').onclick = (e) => { autoSpin = !autoSpin; e.target.classList.toggle('active', autoSpin); };
+document.getElementById('btn-rand-face').onclick = () => {
+  const r = Math.floor(Math.random() * 64) + 1;
+  params.face = r;
+  document.getElementById('s-face').value = r;
+  document.getElementById('v-face').textContent = String(r);
+  scheduleFetch();
+};
+document.getElementById('cam-pills').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-cam]');
+  if (!b) return;
+  document.querySelectorAll('#cam-pills button[data-cam]').forEach((x) => x.classList.remove('active'));
+  b.classList.add('active');
+  const p = CAM_PRESETS[b.dataset.cam];
+  Object.assign(cam, { yaw: p.yaw, pitch: p.pitch, dist: p.dist, target: [...p.target] });
+});
+
+for (const k of ['face','jaw','smile','brow','turn','nod','muscle','weight','gender','age','height','african','asian','caucasian']) {
+  const s = document.getElementById('s-' + k);
+  const v = document.getElementById('v-' + k);
+  s.addEventListener('input', () => {
+    params[k] = Number(s.value);
+    v.textContent = (k === 'face' || k === 'age') ? String(params[k]) : params[k].toFixed(2);
+    scheduleFetch();
+  });
+}
+
+// ---------------- WebGL2 Studio Renderer ----------------
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', { antialias: true, preserveDrawingBuffer: true });
+
+const VS_MESH = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in vec4 aCol;
+layout(location=3) in vec4 aHair;
+layout(location=4) in vec3 aLocal;
+layout(location=5) in float aBone;
+uniform mat4 uVP;
+out vec3 vPos;
+out vec3 vNor;
+out vec4 vCol;
+out vec4 vHair;
+out vec3 vLocal;
+out float vBone;
+void main() {
+  vPos = aPos;
+  vNor = aNor;
+  vCol = aCol;
+  vHair = aHair;
+  vLocal = aLocal;
+  vBone = aBone;
+  gl_Position = uVP * vec4(aPos, 1.0);
+}`;
+
+const FS_MESH = `#version 300 es
+precision highp float;
+in vec3 vPos;
+in vec3 vNor;
+in vec4 vCol;
+in vec4 vHair;
+in vec3 vLocal;
+in float vBone;
+uniform vec3 uEye;
+uniform int uMode; // 0=shaded, 1=muscles, 2=wireframe, 3=xray-tint
+out vec4 frag;
+
+float hash3(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+float hash3b(vec3 p) { return fract(sin(dot(p, vec3(269.5, 183.3, 246.1))) * 43758.5453); }
+float noise2(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = fract(sin(dot(i, vec2(127.1, 311.7))) * 43758.5453);
+  float b = fract(sin(dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
+  float c = fract(sin(dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
+  float d = fract(sin(dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+vec3 muscleColor(int b) {
+  if (b == 0) return vec3(0.66, 0.33, 0.97); // Pelvis / Glutes
+  if (b == 1) return vec3(0.94, 0.27, 0.27); // Chest / Pecs / Lats
+  if (b == 2 || (b >= 17 && b <= 21)) return vec3(0.75, 0.78, 0.85); // Head / Face
+  if (b == 3 || b == 6) return vec3(0.23, 0.51, 0.96); // Thighs / Quads
+  if (b == 4 || b == 7) return vec3(0.39, 0.40, 0.95); // Calves / Shins
+  if (b == 5 || b == 8) return vec3(0.93, 0.28, 0.60); // Feet
+  if (b == 9 || b == 11) return vec3(0.13, 0.77, 0.37); // Upper Arms
+  if (b == 10 || b == 12) return vec3(0.02, 0.71, 0.83); // Forearms / Hands
+  if (b >= 13 && b <= 16) return vec3(0.98, 0.44, 0.52); // Shoulders / Traps
+  if (b == 22) return vec3(0.98, 0.45, 0.09); // Abs / Core
+  if (b == 23) return vec3(0.92, 0.70, 0.03); // Neck
+  return vec3(0.6);
+}
+
+void main() {
+  if (uMode == 2) {
+    frag = vec4(0.35, 0.75, 1.0, 0.55);
+    return;
+  }
+  vec3 N = normalize(vNor);
+  if (!gl_FrontFacing) N = -N;
+  vec3 V = normalize(uEye - vPos);
+  float matCode = floor(vCol.a + 0.001);
+  vec3 albedo = vCol.rgb;
+
+  // Exact arena.rs beard shell texturing
+  if (matCode > 1.5 && matCode < 2.5 && vHair.w < -0.5) {
+    float t = vHair.y;
+    vec3 root = vLocal - N * (t * vHair.z);
+    vec3 cell = floor(root * 900.0);
+    float h1 = hash3(cell);
+    float h2 = hash3b(cell);
+    float dens = clamp(vHair.x, 0.0, 1.0);
+    bool grows = h1 < 0.82 * dens;
+    bool longEnough = h2 * (0.35 + 0.75 * dens) + 0.14 * smoothstep(0.0, 0.35, dens) > t;
+    if (!(grows && longEnough)) discard;
+    albedo = pow(max(albedo, vec3(0.002)), vec3(0.65)) * (0.82 + 0.32 * h2);
+  } else if (matCode > 0.5 && matCode < 1.5 && vHair.x > 0.002 && uMode != 1) {
+    // Skin stubble
+    float f = noise2(vLocal.xy * 1500.0 + vLocal.zz * 1100.0) * 0.6 + noise2(vLocal.yz * 2300.0 + vLocal.xx * 900.0) * 0.4;
+    float dots = smoothstep(0.52 - 0.12 * vHair.x, 0.72, f);
+    float k = clamp(vHair.x * (0.3 + 0.7 * dots), 0.0, 1.0);
+    albedo = mix(albedo, vHair.yzw * 0.5, k * 0.85);
+  }
+
+  if (uMode == 1) {
+    vec3 mc = muscleColor(int(vBone + 0.5));
+    // Subtle anatomical shading & front/back contrast
+    float stripe = 0.92 + 0.08 * sin(vLocal.y * 85.0);
+    albedo = mix(mc * stripe, vec3(0.95), 0.08 * float(matCode > 0.5 && matCode < 1.5));
+  }
+
+  // Studio 3-point lighting
+  vec3 L1 = normalize(vec3(1.6, 2.4, 2.2));
+  vec3 L2 = normalize(vec3(-2.0, 1.2, 1.0));
+  vec3 L3 = normalize(vec3(0.2, 1.8, -2.5));
+  float d1 = max(dot(N, L1), 0.0);
+  float d2 = max(dot(N, L2), 0.0);
+  float d3 = max(dot(N, L3), 0.0);
+  vec3 H1 = normalize(L1 + V);
+  float spec = pow(max(dot(N, H1), 0.0), matCode == 2.0 ? 28.0 : 40.0) * (matCode == 1.0 ? 0.14 : 0.22);
+  float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.25;
+
+  vec3 lit = albedo * (0.24 + 0.82 * d1 * vec3(1.02, 0.98, 0.94) + 0.34 * d2 * vec3(0.80, 0.88, 1.0) + 0.28 * d3)
+           + vec3(spec) + vec3(0.75, 0.85, 1.0) * rim;
+  // Gamma
+  lit = pow(max(lit, vec3(0.0)), vec3(1.0 / 2.2));
+  float alpha = (uMode == 3) ? 0.34 : 1.0;
+  frag = vec4(lit, alpha);
+}`;
+
+const VS_LINE = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aCol;
+uniform mat4 uVP;
+uniform float uPtSize;
+out vec3 vCol;
+void main() {
+  vCol = aCol;
+  gl_Position = uVP * vec4(aPos, 1.0);
+  gl_PointSize = uPtSize;
+}`;
+
+const FS_LINE = `#version 300 es
+precision highp float;
+in vec3 vCol;
+uniform int uCircle;
+out vec4 frag;
+void main() {
+  if (uCircle == 1) {
+    vec2 d = gl_PointCoord - 0.5;
+    if (dot(d, d) > 0.25) discard;
+  }
+  frag = vec4(vCol, 1.0);
+}`;
+
+function compile(vsSrc, fsSrc) {
+  const mk = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, mk(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(p);
+  return p;
+}
+
+const progMesh = compile(VS_MESH, FS_MESH);
+const progLine = compile(VS_LINE, FS_LINE);
+
+// Floor grid geometry
+const gridVerts = [];
+for (let i = -10; i <= 10; i++) {
+  const p = i * 0.25;
+  const c = i === 0 ? [0.35, 0.45, 0.65] : [0.16, 0.20, 0.28];
+  gridVerts.push(p, 0, -2.5, ...c, p, 0, 2.5, ...c);
+  gridVerts.push(-2.5, 0, p, ...c, 2.5, 0, p, ...c);
+}
+const gridVao = gl.createVertexArray();
+gl.bindVertexArray(gridVao);
+const gridVbo = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, gridVbo);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(gridVerts), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+
+// Dynamic mesh & skeleton buffers
+const meshVao = gl.createVertexArray();
+const meshVbo = gl.createBuffer();
+const meshIbo = gl.createBuffer();
+const wireIbo = gl.createBuffer();
+let meshIdxCount = 0;
+let wireIdxCount = 0;
+
+const skelVao = gl.createVertexArray();
+const skelVbo = gl.createBuffer();
+let skelVertCount = 0;
+
+function uploadMesh(buf) {
+  const hdr = new Uint32Array(buf, 0, 3);
+  const [nV, nI, nS] = hdr;
+  const vOff = 12;
+  const iOff = vOff + nV * 18 * 4;
+  const sOff = iOff + nI * 4;
+  const verts = new Float32Array(buf, vOff, nV * 18);
+  const indices = new Uint32Array(buf, iOff, nI);
+  const segs = new Float32Array(buf, sOff, nS * 7);
+
+  gl.bindVertexArray(meshVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, meshVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
+  const stride = 18 * 4;
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, stride, 24);
+  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, stride, 40);
+  gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 3, gl.FLOAT, false, stride, 56);
+  gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 1, gl.FLOAT, false, stride, 68);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, meshIbo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.DYNAMIC_DRAW);
+  meshIdxCount = nI;
+
+  // True triangle-edge index buffer (a-b, b-c, c-a) so wireframe never bridges across sub-meshes
+  const wire = new Uint32Array(nI * 2);
+  let wi = 0;
+  for (let i = 0; i + 2 < nI; i += 3) {
+    const a = indices[i], b = indices[i + 1], c = indices[i + 2];
+    wire[wi++] = a; wire[wi++] = b;
+    wire[wi++] = b; wire[wi++] = c;
+    wire[wi++] = c; wire[wi++] = a;
+  }
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, wire, gl.DYNAMIC_DRAW);
+  wireIdxCount = wi;
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, meshIbo);
+
+  // Build skeleton lines + joints
+  const sk = [];
+  for (let i = 0; i < nS; i++) {
+    const o = i * 7;
+    const b = Math.round(segs[o + 6]);
+    const col = b === 2 || b === 17 ? [1.0, 0.85, 0.25] : (b >= 9 && b <= 16) ? [0.25, 0.95, 0.65] : [0.35, 0.78, 1.0];
+    sk.push(segs[o], segs[o+1], segs[o+2], ...col, segs[o+3], segs[o+4], segs[o+5], ...col);
+  }
+  gl.bindVertexArray(skelVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, skelVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(sk), gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  skelVertCount = sk.length / 6;
+
+  document.getElementById('stats').textContent = `${nV.toLocaleString()} verts · ${(nI/3|0).toLocaleString()} tris · ${nS} bones`;
+}
+
+let fetchTimer = null;
+let fetchSeq = 0;
+function scheduleFetch() {
+  clearTimeout(fetchTimer);
+  fetchTimer = setTimeout(doFetch, 25);
+}
+async function doFetch() {
+  const seq = ++fetchSeq;
+  const qs = new URLSearchParams(params).toString();
+  const r = await fetch('/api/mesh?' + qs);
+  if (!r.ok || seq !== fetchSeq) return;
+  const buf = await r.arrayBuffer();
+  if (seq === fetchSeq) uploadMesh(buf);
+}
+
+// Matrix math
+function mul4(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++)
+    for (let r = 0; r < 4; r++)
+      o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  return o;
+}
+function persp(fov, asp, n, f) {
+  const t = 1 / Math.tan(fov / 2), o = new Float32Array(16);
+  o[0] = t / asp; o[5] = t; o[10] = (f + n) / (n - f); o[11] = -1; o[14] = (2 * f * n) / (n - f);
+  return o;
+}
+function lookAt(e, c, u) {
+  const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+  const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0]/l, a[1]/l, a[2]/l]; };
+  const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+  const z = norm(sub(e, c)), x = norm(cross(u, z)), y = cross(z, x);
+  return new Float32Array([
+    x[0], y[0], z[0], 0,
+    x[1], y[1], z[1], 0,
+    x[2], y[2], z[2], 0,
+    -dot(x, e), -dot(y, e), -dot(z, e), 1
+  ]);
+}
+
+// Pointer controls
+let drag = null;
+canvas.addEventListener('pointerdown', (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey };
+});
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+canvas.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.pan) {
+    cam.target[1] = Math.max(0.05, Math.min(2.1, cam.target[1] + dy * 0.002 * cam.dist));
+  } else {
+    cam.yaw -= dx * 0.008;
+    cam.pitch = Math.max(-1.1, Math.min(1.2, cam.pitch + dy * 0.007));
+  }
+});
+canvas.addEventListener('pointerup', () => drag = null);
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  cam.dist = Math.max(0.45, Math.min(5.0, cam.dist * (1 + e.deltaY * 0.0012)));
+}, { passive: false });
+
+document.getElementById('btn-snap').onclick = () => {
+  render();
+  const a = document.createElement('a');
+  a.href = canvas.toDataURL('image/png');
+  a.download = `gitfighter-${params.pose}-${viewMode}.png`;
+  a.click();
+};
+
+function render() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+  const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h);
+  gl.clearColor(0.06, 0.075, 0.105, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+
+  if (autoSpin) cam.yaw += 0.008;
+  const eye = [
+    cam.target[0] + Math.cos(cam.pitch) * Math.sin(cam.yaw) * cam.dist,
+    cam.target[1] + Math.sin(cam.pitch) * cam.dist,
+    cam.target[2] + Math.cos(cam.pitch) * Math.cos(cam.yaw) * cam.dist,
+  ];
+  const vp = mul4(persp(0.68, w / h, 0.04, 30.0), lookAt(eye, cam.target, [0, 1, 0]));
+
+  // 1. Floor grid
+  gl.useProgram(progLine);
+  gl.uniformMatrix4fv(gl.getUniformLocation(progLine, 'uVP'), false, vp);
+  gl.uniform1f(gl.getUniformLocation(progLine, 'uPtSize'), 1.0);
+  gl.uniform1i(gl.getUniformLocation(progLine, 'uCircle'), 0);
+  gl.bindVertexArray(gridVao);
+  gl.drawArrays(gl.LINES, 0, gridVerts.length / 6);
+
+  // 2. Character mesh
+  if (meshIdxCount > 0 && viewMode !== 'skeleton') {
+    gl.useProgram(progMesh);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progMesh, 'uVP'), false, vp);
+    gl.uniform3fv(gl.getUniformLocation(progMesh, 'uEye'), eye);
+    gl.bindVertexArray(meshVao);
+    if (viewMode === 'xray') {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.uniform1i(gl.getUniformLocation(progMesh, 'uMode'), 3);
+      gl.drawElements(gl.TRIANGLES, meshIdxCount, gl.UNSIGNED_INT, 0);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    } else {
+      gl.uniform1i(gl.getUniformLocation(progMesh, 'uMode'), viewMode === 'muscles' ? 1 : 0);
+      gl.drawElements(gl.TRIANGLES, meshIdxCount, gl.UNSIGNED_INT, 0);
+    }
+    if (wireframe && wireIdxCount > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.uniform1i(gl.getUniformLocation(progMesh, 'uMode'), 2);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo);
+      gl.drawElements(gl.LINES, wireIdxCount, gl.UNSIGNED_INT, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, meshIbo);
+      gl.disable(gl.BLEND);
+    }
+  }
+
+  // 3. Skeleton rig overlay
+  if (skelVertCount > 0 && (viewMode === 'skeleton' || viewMode === 'xray')) {
+    gl.useProgram(progLine);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progLine, 'uVP'), false, vp);
+    if (viewMode === 'xray') gl.disable(gl.DEPTH_TEST);
+    gl.bindVertexArray(skelVao);
+    gl.uniform1i(gl.getUniformLocation(progLine, 'uCircle'), 0);
+    gl.drawArrays(gl.LINES, 0, skelVertCount);
+    gl.uniform1f(gl.getUniformLocation(progLine, 'uPtSize'), 9.0 * dpr);
+    gl.uniform1i(gl.getUniformLocation(progLine, 'uCircle'), 1);
+    gl.drawArrays(gl.POINTS, 0, skelVertCount);
+    gl.enable(gl.DEPTH_TEST);
+  }
+}
+
+function tick() { render(); requestAnimationFrame(tick); }
+doFetch();
+tick();
+</script>
+</body>
+</html>

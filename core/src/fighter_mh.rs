@@ -1828,15 +1828,21 @@ fn mh_facial_hair(out: &mut SkinMeshBuilder, bare: usize, indices: &[u32], marks
         .map(|q| q[1])
         .fold(f32::MAX, f32::min);
     let soft = |d: f32, w: f32| ((d / w) * 0.5 + 0.5).clamp(0.0, 1.0);
+    // Crisp back boundary strictly in front of the ear (adapts to head size via `front`)
+    let ear_x = front - 0.080;
     // (each skin vertex's density for each region: positive inside, its edge soft over `w`)
-    let beard = |q: V3| -> f32 {
-        // (in front of the ears; below the cheek line, which rises from the moustache to them)
-        let back = soft(q[0] - (-0.03), 0.012);
-        let rise = ((front - 0.02 - q[0]) / 0.075).clamp(0.0, 1.0);
-        let cheek = soft(top + 0.016 + 0.05 * rise - q[1], 0.01);
-        // (down under the chin to the throat, no further)
-        let throat = soft(q[1] - (chin - 0.06), 0.015);
-        back * cheek * throat
+    let beard = |q: V3| -> (f32, f32) {
+        // Strictly in front of the ear & earlobe, angling slightly forward below the jaw corner
+        let jaw_drop = ((bot - 0.01 - q[1]) / 0.05).clamp(0.0, 1.0);
+        let back = soft(q[0] - (ear_x + 0.010 * jaw_drop), 0.006);
+        // Sculpted concave cheek line with a wide, semi-transparent cheek-fade gradient so skin
+        // shows warmly through sparse hairs on the upper cheeks and thickens cleanly into the jaw.
+        let u_back = ((front - 0.018 - q[0]) / 0.064).clamp(0.0, 1.0);
+        let cheek_top = mid + 0.006 + 0.030 * u_back.powf(1.85);
+        let cheek = soft(cheek_top - q[1], 0.018);
+        // Clean neckline tucked neatly under the chin and rising along the jaw toward the ear
+        let throat = soft(q[1] - (chin - 0.022 + 0.016 * u_back), 0.009);
+        (back * cheek * throat, cheek)
     };
     let moustache = |q: V3| -> f32 {
         // (across the upper lip, from just above it to below the nostrils, out to the corners and
@@ -1876,22 +1882,39 @@ fn mh_facial_hair(out: &mut SkinMeshBuilder, bare: usize, indices: &[u32], marks
         }
         let q = q_of(v);
         let c = clear(i, q);
-        let (b, m, g) = (beard(q) * c, moustache(q) * c, goatee(q) * c);
+        let (b_raw, cheek_mask) = beard(q);
+        let (b, m, g) = (b_raw * c, moustache(q) * c, goatee(q) * c);
         // (the stubble on the skin, and the hair's own colour for it)
+        let cheek_grad = cheek_mask * cheek_mask;
         let (stubble, s) = match style {
             1 => (b * 0.75, 0.0),
-            // (under a beard, its shadow: lighter than the beard, skin showing between its hairs)
-            2 => (b.max(m) * 0.7, b.max(m)),
+            // Semi-transparent cheek fade: sparse follicles + soft skin shadow near the cheeks,
+            // building smoothly into dense coverage along the lower jaw and chin.
+            2 => (
+                (b * (0.28 + 0.42 * cheek_grad)).max(m * 0.65),
+                (b * (0.18 + 0.82 * cheek_grad)).max(m),
+            ),
             3 => ((m * 0.9).max(b * 0.3), m),
             _ => ((m.max(g) * 0.9).max(b * 0.3), m.max(g)),
         };
         out.verts[i].hair = [stubble, col[0], col[1], col[2]];
         shell[i] = s;
-        // (how thick: a beard fuller towards the chin, a moustache close)
+        // Graduated full-beard thickness: tight fade on upper cheeks & sideburns (~1.4-2.5 mm),
+        // neat trimmed jawline (~3.8 mm), fuller sculpted chin (~9.2 mm), clean mustache (~3.8 mm).
         thick[i] = match style {
-            2 => 0.006 + 0.011 * ((top - q[1]) / (top - chin + 1e-3)).clamp(0.0, 1.0),
-            3 => 0.0055,
-            _ => if q[1] > top { 0.0055 } else { 0.01 },
+            2 => {
+                let v_low = ((top - q[1]) / (top - chin + 1e-3)).clamp(0.0, 1.0);
+                let v_fwd = ((q[0] - ear_x) / (front - ear_x + 1e-3)).clamp(0.0, 1.0);
+                let edge_fade = 0.35 + 0.65 * cheek_mask.powf(0.6);
+                let beard_t = (0.0014 + 0.0024 * v_low + 0.0056 * v_low.powf(1.3) * v_fwd.powf(1.2)) * edge_fade;
+                if m > 0.35 && q[1] > mid {
+                    beard_t.max(0.0038 * m)
+                } else {
+                    beard_t
+                }
+            }
+            3 => 0.0042,
+            _ => if q[1] > top { 0.0042 } else { 0.0085 },
         };
     }
     if style == 1 {
@@ -1951,72 +1974,11 @@ fn mh_generate_hair(
     let head_bones = [B_HEAD as f32, 0.0, 0.0, 0.0];
     let head_weights = [1.0f32, 0.0, 0.0, 0.0];
 
-    // Hairline mask on MakeHuman's skull (in head-local space): realistic male hairline curving
-    // above the forehead, dipping slightly at the sideburns, curving behind the ears to the nape.
-    let hairline_y = |q: V3| -> f32 {
-        let az = q[2].abs();
-        if q[0] > 0.04 {
-            // Forehead hairline (higher for style 3 receding)
-            let base = if style == 3 { 0.088 } else { 0.068 };
-            base + 0.012 * ((az - 0.03) / 0.05).clamp(0.0, 1.0)
-        } else if q[0] > -0.02 {
-            // Temples & sideburns (stay clear of ears)
-            if az > 0.072 { 0.025 } else { 0.045 }
-        } else {
-            // Back of skull down to nape
-            -0.055 + 0.045 * ((az - 0.045) / 0.045).clamp(0.0, 1.0)
-        }
-    };
-
-    // 1. Snug scalp hairline cap (directly offset from MakeHuman's scalp vertices)
-    let cap_offset = match style {
-        7 => 0.0028,
-        3 => 0.004,
-        4 => 0.0032,
-        _ => 0.0055,
-    };
-    let cap_col = match style {
-        4 => shade_c(base_col, 0.55),
-        7 => shade_c(base_col, 0.78),
-        _ => shade_c(base_col, 0.72),
-    };
-    let mut cap_at = vec![u32::MAX; skin.len()];
-    for (i, v) in skin.iter().enumerate() {
-        if v.bones[0] as usize != B_HEAD || v.weights[0] < 0.85 {
-            continue;
-        }
-        let q = world(head_inv, v.pos);
-        // Exclude ears & face
-        if q[0] > 0.082 && q[1] < 0.062 {
-            continue;
-        }
-        if q[2].abs() > 0.088 * skull_k[2] && q[1] < 0.038 {
-            continue;
-        }
-        if q[1] < hairline_y(q) {
-            continue;
-        }
-        // Subtle fade darkening near the hairline edge
-        let edge_t = ((q[1] - hairline_y(q)) / 0.03).clamp(0.0, 1.0);
-        let col = shade_c(cap_col, 0.75 + 0.25 * edge_t);
-        let off = cap_offset * (0.45 + 0.55 * edge_t);
-        cap_at[i] = out.verts.len() as u32;
-        out.verts.push(SkinVert {
-            pos: add3(v.pos, mul3(v.nor, off)),
-            nor: v.nor,
-            col: [col[0], col[1], col[2], M_HAIR],
-            bones: head_bones,
-            weights: head_weights,
-            corr: NO_CORR,
-            fold: NO_FOLD,
-            hair: NO_HAIR,
-        });
-    }
-    for t in indices.chunks(3) {
-        if t.iter().all(|&i| cap_at[i as usize] != u32::MAX) {
-            out.indices.extend_from_slice(&[cap_at[t[0] as usize], cap_at[t[1] as usize], cap_at[t[2] as usize]]);
-        }
-    }
+    // No blocky sawtooth scalp cap! Style 3 is clean bald; style 4 (mohawk) has clean shaved sides;
+    // all haired styles (including style 7 short crop / crew cut) use proper 3D sculpted locks so
+    // the hairline is never a jagged MakeHuman triangle cutout across the forehead.
+    let hair_start = out.verts.len();
+    if style != 3 {
 
     // Helper: emit a smooth, curved, 3D tapered hair lock (4-sided diamond/ribbon cross-section,
     // 6 segments along a quadratic curve, tapering cleanly to a tip, with root-to-tip shading)
@@ -2113,19 +2075,19 @@ fn mh_generate_hair(
             }
         }
         1 => {
-            // Classic short styled side-part / swept crop (clean, grounded modern male haircut)
+            // Classic short styled side-part / swept crop (full 3D layered coverage over crown, sides & nape)
             let part_side = if look.lefty { -1.0f32 } else { 1.0 };
-            for i in 0..28u32 {
+            for i in 0..42u32 {
                 let row = (i / 7) as f32;
                 let u = (i % 7) as f32 / 6.0;
-                let az = -1.6 + u * 3.2 + (hval(i * 3) - 0.5) * 0.14;
-                let el = 0.42 + row * 0.24;
-                let p0 = skull_pt(az, el.min(1.38), 0.003);
-                let sweep_z = part_side * (0.028 + 0.014 * (1.0 - row / 4.0));
-                let sweep_x = -0.024 + (1.0 - u) * 0.015;
-                let p1 = add3(skull_pt(az - 0.15, (el + 0.08).min(1.45), 0.018), [sweep_x * 0.35, 0.01, sweep_z * 0.5]);
-                let p2 = add3(skull_pt(az - 0.32, (el - 0.06).max(0.25), 0.012), [sweep_x, -0.004, sweep_z]);
-                push_lock(p0, p1, p2, 0.022 + 0.006 * hval(i * 7), 0.011, 0.88 + 0.22 * hval(i * 11));
+                let az = -2.4 + u * 4.8 + (hval(i * 3) - 0.5) * 0.14;
+                let el = 0.24 + row * 0.22;
+                let p0 = skull_pt(az, el.min(1.42), 0.002);
+                let sweep_z = part_side * (0.024 + 0.012 * (1.0 - row / 6.0));
+                let sweep_x = -0.022 + (1.0 - u) * 0.012;
+                let p1 = add3(skull_pt(az - 0.12, (el + 0.06).min(1.45), 0.015), [sweep_x * 0.35, 0.008, sweep_z * 0.45]);
+                let p2 = add3(skull_pt(az - 0.28, (el - 0.08).max(0.18), 0.010), [sweep_x, -0.005, sweep_z]);
+                push_lock(p0, p1, p2, 0.025 + 0.006 * hval(i * 7), 0.011, 0.88 + 0.22 * hval(i * 11));
             }
         }
         2 => {
@@ -2238,7 +2200,300 @@ fn mh_generate_hair(
             }
         }
         _ => {
-            // Style 7: Clean buzz cut (snug scalp cap already generated above!)
+            // Style 7: Proper 3D short textured crew-cut / buzz-crop (dense flat-lying overlapping
+            // 3D tufts across the crown, forehead hairline, temples, and back)
+            for i in 0..72u32 {
+                let g = (i as f32 + 0.5) / 72.0;
+                let el = 0.18 + g * 1.32;
+                let az = i as f32 * 2.39996;
+                // Keep lower forehead & face cleanly clear
+                if az.cos() > 0.45 && el < 0.40 {
+                    continue;
+                }
+                let p0 = skull_pt(az, el, 0.001);
+                let out_d = norm(sub(p0, [-0.01, 0.03, 0.0]));
+                let len = if el > 0.65 { 0.018 + 0.006 * hval(i * 5) } else { 0.013 + 0.004 * hval(i * 5) };
+                let flow = [0.014 * (el - 0.35).max(0.0), -0.004 * (1.0 - el / 1.5), az.sin() * 0.005];
+                let p1 = add3(add3(p0, mul3(out_d, len * 0.55)), mul3(flow, 0.5));
+                let p2 = add3(add3(p0, mul3(out_d, len * 0.75)), flow);
+                push_lock(p0, p1, p2, 0.026 + 0.005 * hval(i * 9), 0.011, 0.84 + 0.22 * hval(i * 13));
+            }
+        }
+    }
+    }
+
+    // Procedural elastic shrink-wrap 3D cloth headband:
+    // Starts larger (R = 0.16 m) and shrinks iteratively onto this character's exact head triangles
+    // with cloth tension, then builds a solid closed 3D band with real thickness (~6.8 mm) and
+    // compresses any hair vertices inside the band zone underneath it so hair NEVER pokes through.
+    let hair_end = out.verts.len();
+    if !look.agent && look.headwear == 0 {
+        const N_SEG: usize = 48;
+        const N_ROW: usize = 5;
+        const N_PROF: usize = 10;
+        let row_dy: [f32; N_ROW] = [0.0175, 0.0088, 0.0, -0.0088, -0.0175];
+        let center = [-0.01f32, 0.062, 0.0];
+        let y_lo = center[1] - 0.034;
+        let y_hi = center[1] + 0.034;
+
+        // 1. Collect head-local triangles & vertices in the headband vertical band
+        let mut head_tris: Vec<[V3; 3]> = Vec::new();
+        let mut head_r = [[0.075f32; N_SEG]; N_ROW];
+        let mut head_verts_local: Vec<V3> = Vec::new();
+        for v in skin {
+            if v.bones[0] as usize != B_HEAD || v.weights[0] < 0.5 {
+                continue;
+            }
+            let q = world(head_inv, v.pos);
+            if q[1] >= y_lo && q[1] <= y_hi {
+                head_verts_local.push(q);
+            }
+        }
+        for tri in indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= skin.len() || i1 >= skin.len() || i2 >= skin.len() {
+                continue;
+            }
+            let is_head = |v: &SkinVert| v.bones[0] as usize == B_HEAD && v.weights[0] >= 0.5;
+            if !(is_head(&skin[i0]) || is_head(&skin[i1]) || is_head(&skin[i2])) {
+                continue;
+            }
+            let p0 = world(head_inv, skin[i0].pos);
+            let p1 = world(head_inv, skin[i1].pos);
+            let p2 = world(head_inv, skin[i2].pos);
+            let min_y = p0[1].min(p1[1]).min(p2[1]);
+            let max_y = p0[1].max(p1[1]).max(p2[1]);
+            if max_y < y_lo || min_y > y_hi {
+                continue;
+            }
+            head_tris.push([p0, p1, p2]);
+        }
+
+        // 2. Ray-cast outward from head centerline against actual head triangles for each (row, seg)
+        for row in 0..N_ROW {
+            let y = center[1] + row_dy[row];
+            let o = [center[0], y, center[2]];
+            for seg in 0..N_SEG {
+                let ang = seg as f32 / N_SEG as f32 * 2.0 * PI;
+                let d = [ang.cos(), 0.0, ang.sin()];
+                let mut max_t = 0.075f32;
+                for &[v0, v1, v2] in &head_tris {
+                    if v0[1].max(v1[1]).max(v2[1]) < y - 0.002 || v0[1].min(v1[1]).min(v2[1]) > y + 0.002 {
+                        continue;
+                    }
+                    let e1 = sub(v1, v0);
+                    let e2 = sub(v2, v0);
+                    let h = cross(d, e2);
+                    let det = dot3(e1, h);
+                    if det.abs() < 1e-7 {
+                        continue;
+                    }
+                    let f = 1.0 / det;
+                    let s = sub(o, v0);
+                    let u = f * dot3(s, h);
+                    if u < -0.002 || u > 1.002 {
+                        continue;
+                    }
+                    let q = cross(s, e1);
+                    let v = f * dot3(d, q);
+                    if v < -0.002 || u + v > 1.002 {
+                        continue;
+                    }
+                    let t = f * dot3(e2, q);
+                    if t > 0.03 && t < 0.16 {
+                        max_t = max_t.max(t);
+                    }
+                }
+                head_r[row][seg] = max_t;
+            }
+            // Fold in nearby head vertices so no brow ridge or feature between rays can protrude
+            for &q in &head_verts_local {
+                if (q[1] - y).abs() > 0.009 {
+                    continue;
+                }
+                let dx = q[0] - center[0];
+                let dz = q[2] - center[2];
+                let vr = (dx * dx + dz * dz).sqrt();
+                let ang = dz.atan2(dx).rem_euclid(2.0 * PI);
+                let fidx = ang / (2.0 * PI) * N_SEG as f32;
+                let i0 = (fidx.floor() as usize) % N_SEG;
+                let i1 = (i0 + 1) % N_SEG;
+                head_r[row][i0] = head_r[row][i0].max(vr);
+                head_r[row][i1] = head_r[row][i1].max(vr);
+            }
+        }
+
+        // 3. Elastic shrink-wrap: start larger (0.16 m) and shrink onto the head with cloth tension
+        let mut r_band = [[0.16f32; N_SEG]; N_ROW];
+        const CLEARANCE: f32 = 0.0020;
+        for _ in 0..50 {
+            let prev = r_band;
+            for row in 0..N_ROW {
+                let ru = row.saturating_sub(1);
+                let rd = (row + 1).min(N_ROW - 1);
+                for seg in 0..N_SEG {
+                    let sl = (seg + N_SEG - 1) % N_SEG;
+                    let sr = (seg + 1) % N_SEG;
+                    let shrunk = prev[row][seg] - 0.0038;
+                    let tension = 0.50 * shrunk
+                        + 0.18 * prev[row][sl]
+                        + 0.18 * prev[row][sr]
+                        + 0.07 * prev[ru][seg]
+                        + 0.07 * prev[rd][seg];
+                    r_band[row][seg] = tension.max(head_r[row][seg] + CLEARANCE);
+                }
+            }
+        }
+
+        // 4. Hair <-> headband interaction: compress hair vertices inside the band zone underneath
+        // the band so zero hair spikes or curls can poke through the cloth
+        let sample_r = |dy: f32, ang: f32| -> f32 {
+            let t_row = ((row_dy[0] - dy) / (row_dy[0] - row_dy[N_ROW - 1])).clamp(0.0, 1.0) * (N_ROW - 1) as f32;
+            let r0 = (t_row.floor() as usize).min(N_ROW - 2);
+            let rf = t_row - r0 as f32;
+            let t_seg = (ang.rem_euclid(2.0 * PI) / (2.0 * PI)) * N_SEG as f32;
+            let s0 = (t_seg.floor() as usize) % N_SEG;
+            let s1 = (s0 + 1) % N_SEG;
+            let sf = t_seg - t_seg.floor();
+            let a0 = r_band[r0][s0] * (1.0 - sf) + r_band[r0][s1] * sf;
+            let a1 = r_band[r0 + 1][s0] * (1.0 - sf) + r_band[r0 + 1][s1] * sf;
+            a0 * (1.0 - rf) + a1 * rf
+        };
+        for v in &mut out.verts[hair_start..hair_end] {
+            let q = world(head_inv, v.pos);
+            let dy = q[1] - center[1];
+            let ady = dy.abs();
+            if ady < 0.028 {
+                let dx = q[0] - center[0];
+                let dz = q[2] - center[2];
+                let r_hair = (dx * dx + dz * dz).sqrt();
+                if r_hair > 1e-4 {
+                    let ang = dz.atan2(dx);
+                    let r_max = sample_r(dy, ang) + 0.0004;
+                    if r_hair > r_max {
+                        let w = if ady <= 0.0195 {
+                            1.0
+                        } else {
+                            let u = (0.028 - ady) / (0.028 - 0.0195);
+                            u * u * (3.0 - 2.0 * u)
+                        };
+                        let r_new = r_hair * (1.0 - w) + r_max * w;
+                        let sc = r_new / r_hair;
+                        let q_new = [center[0] + dx * sc, q[1], center[2] + dz * sc];
+                        v.pos = world(head_m, q_new);
+                    }
+                }
+            }
+        }
+
+        // 5. Emit solid, closed 3D cloth headband with plush thickness (~6.8 mm) and rounded hems
+        let mut ring_pts = [[[0.0f32; 3]; N_PROF]; N_SEG];
+        for seg in 0..N_SEG {
+            let ang = seg as f32 / N_SEG as f32 * 2.0 * PI;
+            let (ca, sa) = (ang.cos(), ang.sin());
+            let (r0, r1, r2, r3, r4) = (
+                r_band[0][seg],
+                r_band[1][seg],
+                r_band[2][seg],
+                r_band[3][seg],
+                r_band[4][seg],
+            );
+            let prof: [(f32, f32); N_PROF] = [
+                (row_dy[0],          r0 + 0.0036), // top outer bevel
+                (0.0115,             r1 + 0.0062), // outer upper
+                (0.0,                r2 + 0.0068), // outer center
+                (-0.0115,            r3 + 0.0062), // outer lower
+                (row_dy[4],          r4 + 0.0036), // bottom outer bevel
+                (row_dy[4] - 0.0005, r4 + 0.0005), // bottom inner bevel
+                (-0.0115,            r3 - 0.0006), // inner lower (snug to skull)
+                (0.0,                r2 - 0.0006), // inner center
+                (0.0115,             r1 - 0.0006), // inner upper
+                (row_dy[0] + 0.0005, r0 + 0.0005), // top inner bevel
+            ];
+            for k in 0..N_PROF {
+                let (dy, rr) = prof[k];
+                ring_pts[seg][k] = [center[0] + ca * rr, center[1] + dy, center[2] + sa * rr];
+            }
+        }
+        let col = look.accent;
+        let base_v = out.verts.len() as u32;
+        for seg in 0..N_SEG {
+            let sp = (seg + N_SEG - 1) % N_SEG;
+            let sn = (seg + 1) % N_SEG;
+            for k in 0..N_PROF {
+                let kp = (k + N_PROF - 1) % N_PROF;
+                let kn = (k + 1) % N_PROF;
+                let lp = ring_pts[seg][k];
+                let t_ang = sub(ring_pts[sn][k], ring_pts[sp][k]);
+                let t_prof = sub(ring_pts[seg][kn], ring_pts[seg][kp]);
+                let ln = norm(cross(t_ang, t_prof));
+                let wp = world(head_m, lp);
+                let wn = norm(sub(world(head_m, add3(lp, ln)), wp));
+                out.verts.push(SkinVert {
+                    pos: wp,
+                    nor: wn,
+                    col: [col[0], col[1], col[2], M_CLOTH],
+                    bones: head_bones,
+                    weights: head_weights,
+                    corr: NO_CORR,
+                    fold: NO_FOLD,
+                    hair: NO_HAIR,
+                });
+            }
+        }
+        for seg in 0..N_SEG as u32 {
+            let sn = (seg + 1) % N_SEG as u32;
+            for k in 0..N_PROF as u32 {
+                let kn = (k + 1) % N_PROF as u32;
+                let a = base_v + seg * N_PROF as u32 + k;
+                let b = base_v + sn * N_PROF as u32 + k;
+                let c = base_v + seg * N_PROF as u32 + kn;
+                let d = base_v + sn * N_PROF as u32 + kn;
+                out.indices.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        // 6. Flush woven-cloth back knot seated directly onto the back of the headband
+        let r_back = r_band[2][N_SEG / 2];
+        let knot_c = [center[0] - (r_back + 0.008), center[1], center[2]];
+        let knot_r = [0.014f32, 0.017, 0.024];
+        let (ks, kr) = (12usize, 8usize);
+        let k_base = out.verts.len() as u32;
+        for j in 0..=kr {
+            let v = j as f32 / kr as f32 * PI;
+            let (sv, cv) = (v.sin(), v.cos());
+            for i in 0..ks {
+                let u = i as f32 / ks as f32 * 2.0 * PI;
+                let (su, cu) = (u.sin(), u.cos());
+                let dir = [sv * cu, cv, sv * su];
+                let lp = [
+                    knot_c[0] + dir[0] * knot_r[0],
+                    knot_c[1] + dir[1] * knot_r[1],
+                    knot_c[2] + dir[2] * knot_r[2],
+                ];
+                let ln = norm([dir[0] / knot_r[0], dir[1] / knot_r[1], dir[2] / knot_r[2]]);
+                let wp = world(head_m, lp);
+                let wn = norm(sub(world(head_m, add3(lp, ln)), wp));
+                out.verts.push(SkinVert {
+                    pos: wp,
+                    nor: wn,
+                    col: [col[0], col[1], col[2], M_CLOTH],
+                    bones: head_bones,
+                    weights: head_weights,
+                    corr: NO_CORR,
+                    fold: NO_FOLD,
+                    hair: NO_HAIR,
+                });
+            }
+        }
+        for j in 0..kr as u32 {
+            for i in 0..ks as u32 {
+                let ni = (i + 1) % ks as u32;
+                let a = k_base + j * ks as u32 + i;
+                let b = k_base + j * ks as u32 + ni;
+                let c = k_base + (j + 1) * ks as u32 + i;
+                let d = k_base + (j + 1) * ks as u32 + ni;
+                out.indices.extend_from_slice(&[a, b, d, a, d, c]);
+            }
         }
     }
 }
@@ -2801,7 +3056,7 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
             let in_shoe = shod && (B_FOOT.contains(&main) || (B_SHIN.contains(&main) && v.pos[1] < ankle + 0.025));
             let in_cc0_gi = if use_cc0_gi {
                 let is_leg = main == B_HIP || B_THIGH.contains(&main) || (B_SHIN.contains(&main) && v.pos[1] > ankle + 0.08);
-                let is_torso = (matches!(main, B_TORSO | B_BELLY | B_NECK) || B_CLAV.contains(&main) || B_SCAP.contains(&main)) && v.pos[1] < neck[1] - 0.015;
+                let is_torso = (matches!(main, B_TORSO | B_BELLY) || B_CLAV.contains(&main) || B_SCAP.contains(&main)) && v.pos[1] < neck[1] - 0.115;
                 let is_arm = if B_UPPER.contains(&main) || B_FORE.contains(&main) {
                     let side_i = if v.pos[2] < 0.0 { 0usize } else { 1usize };
                     -world(&up_inv_cc0[side_i], v.pos)[1] < if outfit == 0 { GI_SHORT_SLEEVE - 0.03 } else { 0.50 }

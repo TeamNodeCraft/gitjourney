@@ -167,7 +167,19 @@ pub fn phonemes(text: &str) -> String {
             }
         }
     }
-    out.trim().to_string()
+    // Connected-speech elision: link unstressed object pronoun "it" (" ˈɪt") directly onto a
+    // preceding word so Kokoro says "believe-it", "blocks-it", "takes-it" smoothly without a pause.
+    let mut s = out.trim().to_string();
+    for suffix in [" ˈɪt?", " ˈɪt!", " ˈɪt.", " ˈɪt,", " ˈɪt "] {
+        let linked = format!("ɪt{}", &suffix[suffix.len() - 1..]);
+        s = s.replace(suffix, &linked);
+    }
+    if s.ends_with(" ˈɪt") {
+        let n = s.len() - " ˈɪt".len();
+        s.truncate(n);
+        s.push_str("ɪt");
+    }
+    s
 }
 
 /// Phonemes as the model's ids, with its start and end (0) around them.

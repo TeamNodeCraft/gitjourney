@@ -11,6 +11,39 @@
 // (the head, the torso, the thighs and the upper arms, as spheres and capsules). It runs in the
 // world, so a fighter's steps and blows swing it; a jump of the playhead starts it afresh.
 
+/// Physical cloth/material properties driving Verlet simulation (tunable per garment/fabric).
+#[derive(Clone, Copy)]
+pub struct ClothMaterial {
+    /// Gravity multiplier (1.0 = standard 9.8 m/s², higher = heavier fabric drape).
+    pub weight: f32,
+    /// Horizontal (X/Z) velocity retention per substep (lower = more lateral air/cloth drag).
+    pub drag_xy: f32,
+    /// Vertical (Y) velocity retention per substep.
+    pub drag_y: f32,
+    /// Per-substep displacement cap in meters (0.0 = uncapped).
+    pub max_speed: f32,
+    /// Surface friction blend (0..1) when colliding with the body.
+    pub friction: f32,
+    /// Bending stiffness (0..1): resists sharp folds between second-neighbor links.
+    pub bend: f32,
+}
+
+impl ClothMaterial {
+    /// Light, airy silk: low weight, high flutter.
+    #[allow(dead_code)]
+    pub const SILK: Self = Self { weight: 0.85, drag_xy: 0.96, drag_y: 0.96, max_speed: 0.030, friction: 0.20, bend: 0.02 };
+    /// Medium-heavy woven cotton (headbands, drawstrings): decisive downward drape, low flutter.
+    pub const COTTON: Self = Self { weight: 2.25, drag_xy: 0.68, drag_y: 0.76, max_speed: 0.011, friction: 0.65, bend: 0.08 };
+    /// Heavy martial-arts cotton canvas (gi skirt, belt tails): weighty, grounded swing.
+    pub const CANVAS: Self = Self { weight: 1.45, drag_xy: 0.88, drag_y: 0.92, max_speed: 0.018, friction: 0.55, bend: 0.14 };
+    /// Thick soft fleece knit (hoodie hood): plush damped bounce over the upper back.
+    pub const FLEECE: Self = Self { weight: 1.25, drag_xy: 0.90, drag_y: 0.93, max_speed: 0.016, friction: 0.60, bend: 0.12 };
+    /// Tailored wool suiting (suit jacket tails): crisp, structured drape.
+    pub const WOOL: Self = Self { weight: 1.35, drag_xy: 0.91, drag_y: 0.94, max_speed: 0.018, friction: 0.50, bend: 0.16 };
+    /// Natural hair (long hair, ponytail): light, fluid swing.
+    pub const HAIR: Self = Self { weight: 1.0, drag_xy: 0.97, drag_y: 0.97, max_speed: 0.0, friction: 0.15, bend: 0.0 };
+}
+
 /// a strand: a chain hung from a bone
 struct Strand {
     pts: Vec<V3>,
@@ -27,6 +60,10 @@ struct Strand {
     flat: f32,
     col: V3,
     mode: f32,
+    /// true: render as a continuous thick 3D cloth ribbon mesh in `s.cloth` instead of sphere links
+    ribbon: bool,
+    /// physical cloth material properties
+    phys: ClothMaterial,
 }
 
 /// a sheet: a grid of points (`w` across, `h` down), its top row sewn to a bone
@@ -45,6 +82,8 @@ struct Sheet {
     hood: bool,
     col: V3,
     mat: f32,
+    /// physical cloth material properties
+    phys: ClothMaterial,
 }
 
 /// One fighter's simulated cloth and hair.
@@ -104,7 +143,7 @@ fn strand(bone: usize, root: V3, dir: V3, n: usize, seg: f32, hold: f32, (w0, w1
         // (bending down a little each link)
         d = norm(add3(d, [0.0, -0.35, 0.0]));
     }
-    Strand { pts: Vec::new(), prev: Vec::new(), rest, bone, seg, hold, w0, w1, flat, col, mode }
+    Strand { pts: Vec::new(), prev: Vec::new(), rest, bone, seg, hold, w0, w1, flat, col, mode, ribbon: false, phys: ClothMaterial::HAIR }
 }
 
 /// A sheet hanging from an arc round the bone: `w` points across from angle a0 to a1 on an ellipse
@@ -142,7 +181,7 @@ fn sheet(bone: usize, y: f32, (rx, rz): (f32, f32), (a0, a1): (f32, f32), w: usi
             }
         }
     }
-    Sheet { w, h, pts: Vec::new(), prev: Vec::new(), rest, bone, links, ring, hood: false, col, mat }
+    Sheet { w, h, pts: Vec::new(), prev: Vec::new(), rest, bone, links, ring, hood: false, col, mat, phys: ClothMaterial::CANVAS }
 }
 
 /// A real 3D draped hoodie hood sewn around the collar (row 0 pinned to `B_TORSO`), arching softly
@@ -195,7 +234,7 @@ fn hood_sheet(b: f32, col: V3) -> Sheet {
             }
         }
     }
-    Sheet { w, h, pts: Vec::new(), prev: Vec::new(), rest, bone: B_TORSO, links, ring: false, hood: true, col, mat: M_KNIT }
+    Sheet { w, h, pts: Vec::new(), prev: Vec::new(), rest, bone: B_TORSO, links, ring: false, hood: true, col, mat: M_KNIT, phys: ClothMaterial::FLEECE }
 }
 
 /// What a look has that hangs and swings.
@@ -225,32 +264,54 @@ fn cloth_for(look: &Look) -> Cloth {
         c.strands.push(strand(hd, [-0.11, 0.06, 0.0], [-0.8, -0.6, 0.0], 6, 0.05, 0.55, (0.065, 0.02, 1.0), look.hair, 8.0));
     }
     let accent = look.accent;
-    // a headband's tails
+    // a headband's tails: heavy woven 3D cloth ribbons hanging from the top of the back knot
     if !suit && look.headwear == 0 {
-        let wide = if style == 5 { 1.38 } else { 1.0 };
-        for z in [-0.03f32, 0.03] {
-            c.strands.push(strand(hd, [-0.117 * wide, 0.055, z], [-0.7, -0.6, z * 4.0], 5, 0.065, 0.25, (0.05, 0.045, 0.3), accent, LIT));
+        let wide = if style == 5 { 1.12 } else { 1.0 };
+        for (idx_t, z) in [-0.011f32, 0.011].into_iter().enumerate() {
+            let seg_len = if idx_t == 0 { 0.030 } else { 0.027 };
+            let mut st = strand(
+                hd,
+                [-0.112 * wide, 0.074, z],
+                [-0.28, -0.85, z * 4.0],
+                10,
+                seg_len,
+                0.08,
+                (0.020, 0.032, 0.0064),
+                accent,
+                M_CLOTH,
+            );
+            st.ribbon = true;
+            st.phys = ClothMaterial::COTTON;
+            c.strands.push(st);
         }
     }
     // a belt's knot tails, a hoodie's drawstrings (skip procedural gi belt/skirt when CC0 gi proxy is loaded)
     if matches!(outfit, 0 | 1) && !has_cc0_gi() {
         for z in [-0.045f32, 0.045] {
-            c.strands.push(strand(B_TORSO, [0.16 * b, 0.06, z], [0.3, -1.0, z * 3.0], 4, 0.055, 0.35, (0.05, 0.05, 0.4), look.belt, LIT));
+            let mut st = strand(B_TORSO, [0.16 * b, 0.06, z], [0.3, -1.0, z * 3.0], 4, 0.055, 0.35, (0.05, 0.05, 0.4), look.belt, LIT);
+            st.phys = ClothMaterial::CANVAS;
+            c.strands.push(st);
         }
     }
     if outfit == 3 {
         for z in [-0.04f32, 0.04] {
-            c.strands.push(strand(B_TORSO, [0.155 * b, 0.6, z], [0.4, -1.0, 0.0], 3, 0.055, 0.4, (0.014, 0.014, 1.0), [0.8, 0.8, 0.78], LIT));
+            let mut st = strand(B_TORSO, [0.155 * b, 0.6, z], [0.4, -1.0, 0.0], 3, 0.055, 0.4, (0.014, 0.014, 1.0), [0.8, 0.8, 0.78], LIT);
+            st.phys = ClothMaterial::COTTON;
+            c.strands.push(st);
         }
         // Real cloth-physics hoodie hood draped from the back/side collar over the upper back
         c.sheets.push(hood_sheet(b, shade(look.top, 0.94)));
     }
     // a gi's skirt below the belt (procedural fallback only when CC0 gi proxy isn't loaded), a suit jacket's tails
     if matches!(outfit, 0 | 1) && !has_cc0_gi() {
-        c.sheets.push(sheet(B_TORSO, 0.06, (0.175 * b, 0.22 * b), (0.0, PI * 2.0), 20, 6, 0.046, 0.075, true, look.gi, M_CLOTH));
+        let mut sh = sheet(B_TORSO, 0.06, (0.175 * b, 0.22 * b), (0.0, PI * 2.0), 20, 6, 0.046, 0.075, true, look.gi, M_CLOTH);
+        sh.phys = ClothMaterial::CANVAS;
+        c.sheets.push(sh);
     }
     if outfit == 99 {
-        c.sheets.push(sheet(B_TORSO, 0.1, (0.15 * b, 0.215 * b), (PI * 0.55, PI * 1.45), 9, 4, 0.065, 0.04, false, [0.014, 0.014, 0.017], M_WOOL));
+        let mut sh = sheet(B_TORSO, 0.1, (0.15 * b, 0.215 * b), (PI * 0.55, PI * 1.45), 9, 4, 0.065, 0.04, false, [0.014, 0.014, 0.017], M_WOOL);
+        sh.phys = ClothMaterial::WOOL;
+        c.sheets.push(sh);
     }
     c
 }
@@ -336,6 +397,17 @@ impl Cloth {
             Collider { a: at(B_UPPER[0], [0.0, 0.0, 0.0]), b: at(B_UPPER[0], [0.0, -0.28, 0.0]), r: 0.08 * b },
             Collider { a: at(B_UPPER[1], [0.0, 0.0, 0.0]), b: at(B_UPPER[1], [0.0, -0.28, 0.0]), r: 0.08 * b },
         ];
+        // Dedicated body colliders for thick 3D cloth ribbons (head, neck, shoulders/trapezius,
+        // upper back, and deltoids) sized cleanly inside the back knot so root links never get
+        // ejected, while keeping ribbons resting smoothly on top of the neck, shoulders, and back.
+        let ribbon_colliders = [
+            Collider { a: at(B_HEAD, [-0.005, 0.025, 0.0]), b: at(B_HEAD, [0.02, -0.055, 0.0]), r: 0.094 * hk },
+            Collider { a: at(B_NECK, [0.0, -0.02, 0.0]), b: at(B_HEAD, [0.0, -0.06, 0.0]), r: 0.060 * b.max(0.85) },
+            Collider { a: at(B_TORSO, [-0.015, 0.55, -0.22 * b]), b: at(B_TORSO, [-0.015, 0.55, 0.22 * b]), r: 0.118 * b },
+            Collider { a: at(B_UPPER[0], [0.0, 0.01, 0.0]), b: at(B_UPPER[0], [0.0, -0.28, 0.0]), r: 0.095 * b },
+            Collider { a: at(B_UPPER[1], [0.0, 0.01, 0.0]), b: at(B_UPPER[1], [0.0, -0.28, 0.0]), r: 0.095 * b },
+            Collider { a: at(B_HIP, [-0.01, 0.05, 0.0]), b: at(B_TORSO, [-0.015, 0.47, 0.0]), r: 0.185 * b },
+        ];
         // Clothed pelvis & thigh colliders for the gi skirt / suit tails: positioned well below
         // the belt seam (y = -0.10) so row 1 drops smoothly downward from under the belt without
         // ever snagging into a horizontal shelf, while keeping full clearance over the loose gi pants.
@@ -347,24 +419,65 @@ impl Cloth {
         let dt = dt.clamp(0.0, 1.0 / 30.0);
         let steps = 2;
         let h = dt / steps as f32;
-        let gravity = [0.0, -9.8 * h * h, 0.0];
+        let gravity_y = -9.8 * h * h;
+        let ribbon_ids: Vec<usize> = self
+            .strands
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| s.ribbon.then_some(idx))
+            .collect();
         for _ in 0..steps {
             for s in &mut self.strands {
                 let n = s.pts.len();
+                let m = s.phys;
+                let g = [0.0, gravity_y * m.weight, 0.0];
                 for i in 1..n {
-                    let v = scale3(sub(s.pts[i], s.prev[i]), 0.97);
+                    let raw_v = sub(s.pts[i], s.prev[i]);
+                    let mut v = [raw_v[0] * m.drag_xy, raw_v[1] * m.drag_y, raw_v[2] * m.drag_xy];
+                    if m.max_speed > 0.0 {
+                        let vl = len3(v);
+                        if vl > m.max_speed {
+                            v = scale3(v, m.max_speed / vl);
+                        }
+                    }
                     s.prev[i] = s.pts[i];
-                    s.pts[i] = add3(add3(s.pts[i], v), gravity);
+                    s.pts[i] = add3(add3(s.pts[i], v), g);
                 }
-                for _ in 0..4 {
+            }
+            for _ in 0..5 {
+                // Ribbon <-> ribbon interaction (only beyond root links, softer than root spacing)
+                for a_i in 0..ribbon_ids.len() {
+                    for b_i in (a_i + 1)..ribbon_ids.len() {
+                        let (ia, ib) = (ribbon_ids[a_i], ribbon_ids[b_i]);
+                        let (left, right) = self.strands.split_at_mut(ib);
+                        let sa = &mut left[ia];
+                        let sb = &mut right[0];
+                        let min_sep = 0.016f32;
+                        for i in 2..sa.pts.len() {
+                            for j in 2..sb.pts.len() {
+                                let d = sub(sa.pts[i], sb.pts[j]);
+                                let dl = len3(d);
+                                if dl < min_sep && dl > 1e-5 {
+                                    let fix = scale3(d, (min_sep - dl) / dl * 0.25);
+                                    sa.pts[i] = add3(sa.pts[i], fix);
+                                    sb.pts[j] = sub(sb.pts[j], fix);
+                                }
+                            }
+                        }
+                    }
+                }
+                for s in &mut self.strands {
+                    let n = s.pts.len();
+                    let m = s.phys;
                     s.pts[0] = at(s.bone, s.rest[0]);
                     for i in 1..n {
                         // (the rest shape near the root, falling off to the tip)
-                        let k = s.hold * (1.0 - i as f32 / n as f32).powi(2) * 0.5;
+                        let k = if s.ribbon {
+                            if i == 1 { s.hold } else { 0.0 }
+                        } else {
+                            s.hold * (1.0 - i as f32 / n as f32).powi(2) * 0.5
+                        };
                         if k > 0.0 {
-                            // (its styled shape, given up for simply hanging the further that shape
-                            // has turned from down: the head thrown back, long hair falls behind it,
-                            // not forward over the face, where the head's own "down" now points)
                             let root = at(s.bone, s.rest[0]);
                             let mut target = at(s.bone, s.rest[i]);
                             let off = sub(target, root);
@@ -376,21 +489,55 @@ impl Cloth {
                             }
                             s.pts[i] = add3(s.pts[i], scale3(sub(target, s.pts[i]), k));
                         }
+                        let before = s.pts[i];
+                        if s.ribbon {
+                            for c in &ribbon_colliders {
+                                s.pts[i] = c.push(s.pts[i]);
+                            }
+                            if s.pts[i][1] < 0.02 {
+                                s.pts[i][1] = 0.02;
+                            }
+                        } else {
+                            for c in &colliders {
+                                s.pts[i] = c.push(s.pts[i]);
+                            }
+                        }
+                        // Material surface friction when resting on the body
+                        if m.friction > 0.0 && len3(sub(s.pts[i], before)) > 1e-5 {
+                            s.prev[i] = add3(s.prev[i], scale3(sub(s.pts[i], s.prev[i]), m.friction));
+                        }
+                        // Gentle material bending stiffness resisting sharp hairpin folds
+                        if m.bend > 0.0 && i >= 2 {
+                            let bd = sub(s.pts[i], s.pts[i - 2]);
+                            let bl = len3(bd).max(1e-6);
+                            let min_bend = s.seg * 1.45;
+                            if bl < min_bend {
+                                let push = scale3(bd, (min_bend - bl) / bl * m.bend);
+                                s.pts[i] = add3(s.pts[i], push);
+                            }
+                        }
+                        // Enforce exact segment length last so links never stretch or pump energy
                         let d = sub(s.pts[i], s.pts[i - 1]);
                         let l = len3(d).max(1e-6);
                         s.pts[i] = add3(s.pts[i - 1], scale3(d, s.seg / l));
-                        for c in &colliders {
-                            s.pts[i] = c.push(s.pts[i]);
-                        }
                     }
                 }
             }
             for sh in &mut self.sheets {
                 let n = sh.pts.len();
+                let m = sh.phys;
+                let g = [0.0, gravity_y * m.weight, 0.0];
                 for i in sh.w..n {
-                    let v = scale3(sub(sh.pts[i], sh.prev[i]), 0.96);
+                    let raw_v = sub(sh.pts[i], sh.prev[i]);
+                    let mut v = [raw_v[0] * m.drag_xy, raw_v[1] * m.drag_y, raw_v[2] * m.drag_xy];
+                    if m.max_speed > 0.0 {
+                        let vl = len3(v);
+                        if vl > m.max_speed {
+                            v = scale3(v, m.max_speed / vl);
+                        }
+                    }
                     sh.prev[i] = sh.pts[i];
-                    sh.pts[i] = add3(add3(sh.pts[i], v), gravity);
+                    sh.pts[i] = add3(add3(sh.pts[i], v), g);
                 }
                 for _ in 0..5 {
                     for i in 0..sh.w {
@@ -470,6 +617,9 @@ fn draw_cloth(s: &mut Scene, k: usize, cloth: &Cloth, spot: &Spot, glow: f32) {
         let m = if mirror { sc(&I4, 1.0, -1.0, 1.0) } else { I4 };
         let mut pen = Pen { s: &mut *s, glow, dim };
         for st in &cloth.strands {
+            if st.ribbon {
+                continue;
+            }
             let n = st.pts.len();
             for i in 1..n {
                 let t = i as f32 / (n - 1) as f32;
@@ -479,7 +629,7 @@ fn draw_cloth(s: &mut Scene, k: usize, cloth: &Cloth, spot: &Spot, glow: f32) {
             }
         }
     }
-    // the sheets: a mesh, its normals from its neighbours
+    // the sheets & cloth ribbons: a mesh, its normals from its neighbours
     let (verts, idx) = &mut s.cloth[k];
     verts.clear();
     idx.clear();
@@ -508,6 +658,107 @@ fn draw_cloth(s: &mut Scene, k: usize, cloth: &Cloth, spot: &Spot, glow: f32) {
                 let (a, b, cc, d) = (at(r, c), at(r, c2), at(r + 1, c2), at(r + 1, c));
                 idx.extend([a, b, cc, a, cc, d].map(|v| base + v as u32));
             }
+        }
+    }
+    // Real continuous 3D thick cloth ribbons (e.g. headband tails): closed rounded-rectangle
+    // cross-section matching the headband's thickness and woven M_CLOTH material.
+    for st in cloth.strands.iter().filter(|st| st.ribbon && st.pts.len() >= 2) {
+        const N_PROF: usize = 8;
+        let pts: Vec<V3> = st.pts.iter().map(|&p| world(&unplace, p)).collect();
+        let n = pts.len();
+        let mut rings: Vec<[V3; N_PROF]> = Vec::with_capacity(n);
+        let mut tangs: Vec<V3> = Vec::with_capacity(n);
+        let z_sign = if st.rest.first().map(|p| p[2]).unwrap_or(0.0) >= 0.0 { 1.0f32 } else { -1.0 };
+        let mut side = norm([0.0, 0.22 * z_sign, 1.0]);
+        for i in 0..n {
+            let tang = norm(sub(pts[(i + 1).min(n - 1)], pts[i.saturating_sub(1)]));
+            tangs.push(tang);
+            // Parallel-transport `side` so the ribbon never flips or twists abruptly
+            let proj = dot3(side, tang);
+            let s_raw = sub(side, scale3(tang, proj));
+            side = if len3(s_raw) > 1e-4 { norm(s_raw) } else { norm(cross(tang, [0.0, 1.0, 0.0])) };
+            let thick_dir = norm(cross(tang, side));
+            let t = i as f32 / (n - 1) as f32;
+            let half_w = 0.5 * (st.w0 + (st.w1 - st.w0) * (t / 0.25).min(1.0));
+            let half_t = 0.5 * st.flat * (1.0 - 0.16 * t);
+            let prof: [(f32, f32); N_PROF] = [
+                ( 0.72 * half_w,  half_t),
+                (-0.72 * half_w,  half_t),
+                (-half_w,         0.52 * half_t),
+                (-half_w,        -0.52 * half_t),
+                (-0.72 * half_w, -half_t),
+                ( 0.72 * half_w, -half_t),
+                ( half_w,        -0.52 * half_t),
+                ( half_w,         0.52 * half_t),
+            ];
+            let mut ring = [[0.0f32; 3]; N_PROF];
+            for k in 0..N_PROF {
+                let (sw, st_off) = prof[k];
+                ring[k] = add3(pts[i], add3(scale3(side, sw), scale3(thick_dir, st_off)));
+            }
+            rings.push(ring);
+        }
+        let base = verts.len() as u32;
+        for i in 0..n {
+            let ip = i.saturating_sub(1);
+            let inx = (i + 1).min(n - 1);
+            for k in 0..N_PROF {
+                let kp = (k + N_PROF - 1) % N_PROF;
+                let kn = (k + 1) % N_PROF;
+                let t_tang = sub(rings[inx][k], rings[ip][k]);
+                let t_prof = sub(rings[i][kn], rings[i][kp]);
+                let ln = norm(cross(t_prof, t_tang));
+                verts.push(SkinVert {
+                    pos: rings[i][k],
+                    nor: ln,
+                    col: [st.col[0], st.col[1], st.col[2], st.mode],
+                    bones: [IDENTITY_BONE as f32, 0.0, 0.0, 0.0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                    corr: NO_CORR,
+                    fold: NO_FOLD,
+                    hair: NO_HAIR,
+                });
+            }
+        }
+        for i in 0..(n - 1) as u32 {
+            for k in 0..N_PROF as u32 {
+                let kn = (k + 1) % N_PROF as u32;
+                let a = base + i * N_PROF as u32 + k;
+                let b = base + (i + 1) * N_PROF as u32 + k;
+                let c = base + i * N_PROF as u32 + kn;
+                let d = base + (i + 1) * N_PROF as u32 + kn;
+                idx.extend_from_slice(&[a, c, d, a, d, b]);
+            }
+        }
+        // Solid end cap at the cut tip of the cloth ribbon
+        let tip_c = verts.len() as u32;
+        let tip_n = tangs[n - 1];
+        verts.push(SkinVert {
+            pos: pts[n - 1],
+            nor: tip_n,
+            col: [st.col[0], st.col[1], st.col[2], st.mode],
+            bones: [IDENTITY_BONE as f32, 0.0, 0.0, 0.0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+            corr: NO_CORR,
+            fold: NO_FOLD,
+            hair: NO_HAIR,
+        });
+        let tip_ring = verts.len() as u32;
+        for k in 0..N_PROF {
+            verts.push(SkinVert {
+                pos: rings[n - 1][k],
+                nor: tip_n,
+                col: [st.col[0], st.col[1], st.col[2], st.mode],
+                bones: [IDENTITY_BONE as f32, 0.0, 0.0, 0.0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+                corr: NO_CORR,
+                fold: NO_FOLD,
+                hair: NO_HAIR,
+            });
+        }
+        for k in 0..N_PROF as u32 {
+            let kn = (k + 1) % N_PROF as u32;
+            idx.extend_from_slice(&[tip_c, tip_ring + kn, tip_ring + k]);
         }
     }
     if !idx.is_empty() {

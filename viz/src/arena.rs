@@ -810,9 +810,11 @@ fn shade(i: VO) -> vec4<f32> {
         let cell = floor(root * 900.0);
         let h1 = fract(sin(dot(cell, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453);
         let h2 = fract(sin(dot(cell, vec3<f32>(269.5, 183.3, 246.1))) * 43758.5453);
-        // (no layer forced solid: the skin, its stubble, shows between the hairs, as in a real beard)
-        let grows = h1 < 0.08 + 0.72 * i.hair.x;
-        let long = h2 * (0.55 + 0.6 * i.hair.x) + 0.25 > t;
+        // (no layer forced solid: sparse follicles at low density let skin show naturally through
+        // the upper cheek fade all the way down to 0% coverage, with zero hard triangle edge)
+        let dens = clamp(i.hair.x, 0.0, 1.0);
+        let grows = h1 < 0.82 * dens;
+        let long = h2 * (0.35 + 0.75 * dens) + 0.14 * smoothstep(0.0, 0.35, dens) > t;
         if (!(grows && long)) {
             discard;
         }

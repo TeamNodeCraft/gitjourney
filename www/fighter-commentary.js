@@ -89,7 +89,7 @@ function background(who, b) {
       `${who} is fresh off the first pull request, ${c} commits!`,
     ];
   }
-  const rank = b.rank === 1 ? 'the top committer here' : b.rank <= 3 && b.authors > 3 ? `number ${num(b.rank)} of ${b.authors} committers` : '';
+  const rank = b.rank === 1 ? 'the top contributor here' : b.rank <= 3 && b.authors > 3 ? `number ${num(b.rank)} of ${b.authors} contributors` : '';
   return [
     `${who}: ${since ? `${since} on the project, ` : ''}${c} commits${area ? `, mostly in ${area}` : ''}.`,
     rank ? `${who}, ${rank}, ${c} commits${since ? ` over ${since}` : ''}!` : `${who} brings ${c} commits${since ? ` from ${since}` : ''}!`,
@@ -103,7 +103,12 @@ const OPENERS = {
   calm: ['And', 'Now,', 'Meanwhile,', 'Right now,', 'So,', 'Well,', 'Okay,', 'Alright,', 'Folks,'],
 };
 /** After a big line, now and then: the commentator's afterthought. */
-const TAGS = ['Did you see that?', 'Can you believe it?', 'Brutal.', 'Unreal!', 'Incredible!', 'What a moment!', 'I can\'t look!', 'Somebody call a code reviewer!', 'You saw it here, folks!', 'That\'s going in the highlights!', 'Ouch.', 'Wow.'];
+const TAGS = [
+  'Can you believe it?', 'Amazing!', 'Wow!', 'Unreal!', 'Incredible!', 'Unbelievable!',
+  'Did you see that?', 'What a moment!', 'So clean!', 'Textbook!', 'Brutal.',
+  'I can\'t look!', 'Somebody call a code reviewer!', 'You saw it here, folks!',
+  'That\'s going in the highlights!', 'Ouch.', 'Locked in!', 'Just like that!',
+];
 
 /** A line's delivery, varied: for a big moment a reaction before it ("What the... "), suspense ("And...
  *  it's a revert!"), its first cry said twice ("Rebase! Rebase!"), or an afterthought ("Brutal.");
@@ -134,21 +139,27 @@ function deliver(text, big, r, names) {
   return text;
 }
 
-/** A line come round again, delivered another way than the time before (`n`: how many times it's
- *  been said): with a reaction before it, in suspense, with an afterthought, or calmly. */
+/** A line come round again, delivered naturally as a human commentator would (`n`: how many times
+ *  it's been said): weaving "again" into the phrase + a varied reaction, never repeating verbatim. */
 function redeliver(text, n, r, names, calm = false) {
   const words = (t) => t.split(' ').length;
   const lc = (t) => (names.some((x) => x && t.startsWith(x)) || /^I\b/.test(t) ? t : t.charAt(0).toLowerCase() + t.slice(1));
+  // Naturally weave "again" before the final punctuation when the phrase doesn't already say it
+  const again = (t) => (/\bagain\b/i.test(t) ? t : t.replace(/([!?.])$/, ' again$1'));
+  const tag = TAGS[(r >>> 12) % TAGS.length];
+  const opener = OPENERS.big[(r >>> 8) % OPENERS.big.length];
+  const calmOpener = OPENERS.calm[(r >>> 4) % OPENERS.calm.length];
   const ways = [
-    (t) => `${OPENERS.big[(r >>> 8) % OPENERS.big.length]} ${t}`,
-    (t) => `And... ${lc(t)}`,
-    (t) => `${t} ${TAGS[(r >>> 12) % TAGS.length]}`,
-    (t) => `${OPENERS.calm[(r >>> 4) % OPENERS.calm.length]} ${lc(t)}`,
+    (t) => `${again(t)} ${tag}`,
+    (t) => `${opener} ${again(t)}`,
+    (t) => `${again(t)}`,
+    (t) => `And... ${lc(again(t))}`,
+    (t) => `${calmOpener} ${lc(again(t))}`,
+    (t) => `${t} ${tag}`,
     (t) => `Here we git again! ${t}`,
-    (t) => `${t} Again!`,
   ];
   // (bored, it's said flatly: no excitement)
-  const pool = calm ? [ways[3], ways[5], (t) => t] : ways;
+  const pool = calm ? [ways[2], ways[4], (t) => t] : ways;
   for (let k = 0; k < pool.length; k++) {
     const out = pool[(n - 1 + k + (r % 3)) % pool.length](text);
     if (words(out) <= MAX_WORDS) return out;
@@ -316,7 +327,7 @@ export function commentary(fight) {
       const dur = Number.isFinite(moves[i][3]) ? moves[i][3] : 0;
       const s = offsetOf(ev.at, dur);
       const abs = T[i] + s;
-      cands.push({ i, ev: ev.ev, at: ev.at, s, text: ev.text, abs, est: speechOf(ev.text), forced: FORCED.has(ev.ev), weight: WEIGHT[ev.ev] ?? 10 });
+      cands.push({ i, ev: ev.ev, at: ev.at, s, text: ev.text, tpl: ev.tpl, pool: ev.pool, render: ev.render, abs, est: speechOf(ev.text), forced: FORCED.has(ev.ev), weight: WEIGHT[ev.ev] ?? 10 });
     }
   }
   // (the best moments first: each gets its line if it doesn't start while another is still being
@@ -330,6 +341,32 @@ export function commentary(fight) {
     return p.i !== c.i && (c.abs + c.est + quiet <= p.abs || p.abs + p.est + quiet <= c.abs) && (c.forced || p.forced || Math.abs(p.i - c.i) >= 4);
   });
   for (const c of [...cands].sort((a, b) => b.weight - a.weight || a.i - b.i)) if (clear(c)) picked.push(c);
+  // Deduplicate actually-spoken templates in chronological order so the commentator NEVER repeats
+  // the same phrase back-to-back (e.g. "takes it on the arms" twice in a row) even when
+  // intermediate moves were skipped by spacing!
+  picked.sort((a, b) => a.i - b.i);
+  const spokenWindow = [];
+  const spokenUses = new Map();
+  for (const c of picked) {
+    if (c.render && c.pool && c.pool.length > 1) {
+      let tpl = c.tpl;
+      if (spokenWindow.includes(tpl)) {
+        const fresh = c.pool.filter((t) => !spokenWindow.includes(t));
+        if (fresh.length) {
+          tpl = fresh[mix(c.i * 97 + spokenWindow.length * 17) % fresh.length];
+        }
+      }
+      const used = spokenUses.get(tpl) ?? 0;
+      spokenUses.set(tpl, used + 1);
+      c.tpl = tpl;
+      c.text = c.render(tpl, used);
+      c.est = speechOf(c.text);
+    }
+    if (c.tpl) {
+      spokenWindow.push(c.tpl);
+      if (spokenWindow.length > 8) spokenWindow.shift();
+    }
+  }
   for (const c of picked) {
     let u = c.i;
     while (u + 1 < count && T[u + 1] < c.abs + c.est) u++;
@@ -409,20 +446,24 @@ function describe(i, moves, names, fight, pick, memory) {
     vars.k = num(k);
     const r = mix(seed * 7 + ev.length * 131 + k * 977);
     const bored = BORED[ev] && k >= 4 && r % 100 < 55;
-    const tpl = pick(bored ? `${ev}~bored` : ev, bored ? BORED[ev] : tpls, seed);
-    let text = fill(tpl, vars);
-    // (a line said before is said differently: each time it comes round, another delivery)
-    const used = memory.uses.get(tpl) ?? 0;
-    memory.uses.set(tpl, used + 1);
-    if (used > 0) text = redeliver(text, used, r, names.map(speak), bored);
-    else if (!bored) text = deliver(text, big, r, names.map(speak));
-    if (FUNNY.has(ev) || (bored && (r >>> 5) % 100 < 30) || (ev === 'forcepush' && block)) text = laugh(text, r);
+    const pool = bored ? BORED[ev] : tpls;
+    const tpl = pick(bored ? `${ev}~bored` : ev, pool, seed);
+    const snapVars = { ...vars };
+    const spokenNames = names.map(speak);
     const usable = facts.filter((f) => f);
-    if (usable.length && (r >>> 16) % 100 < 55) {
-      const f = fill(usable[(r >>> 20) % usable.length], vars);
-      if (text.split(' ').length + f.split(' ').length <= MAX_WORDS) text = `${text} ${f}`;
-    }
-    out.push({ ev, at, text });
+    const render = (chosenTpl, used) => {
+      let t = fill(chosenTpl, snapVars);
+      if (used > 0) t = redeliver(t, used, r, spokenNames, bored);
+      else if (!bored) t = deliver(t, big, r, spokenNames);
+      if (FUNNY.has(ev) || (bored && (r >>> 5) % 100 < 30) || (ev === 'forcepush' && block)) t = laugh(t, r);
+      if (usable.length && (r >>> 16) % 100 < 55) {
+        const f = fill(usable[(r >>> 20) % usable.length], snapVars);
+        if (t.split(' ').length + f.split(' ').length <= MAX_WORDS) t = `${t} ${f}`;
+      }
+      return t;
+    };
+    const text = render(tpl, 0);
+    out.push({ ev, at, text, tpl, pool, render });
   };
   const healthFacts = many ? [] : ['{F} is down to {hpF} health.', '{F} has {hpF} health left.', 'That leaves {F} on {hpF}.'];
   const heldFacts = many ? [] : ['{W} holds {heldW} files now.', '{F} is down to {heldF} files.'];
@@ -554,7 +595,24 @@ function describe(i, moves, names, fight, pick, memory) {
     }
     vars.lastN = num(landed + 1);
     const momentum = landed >= 2 ? ['{W} is landing everything right now!', 'That\'s {lastN} of the last five for {W}!', '{W} has the momentum!', '{F} needs to answer, and fast!'] : [];
-    if (block) say('guard', 'impact', ['{F} blocks it!', 'Good guard from {F}!', '{F} takes it on the arms!', 'Blocked! Nothing gets through!', '{F} covers up, and it holds!', 'Tight defence from {F}!']);
+    if (block) say('guard', 'impact', [
+      '{F} blocks it!',
+      'Good guard from {F}!',
+      '{F} takes it on the arms!',
+      'Blocked! Nothing gets through!',
+      '{F} covers up, and it holds!',
+      'Tight defence from {F}!',
+      '{F} gets the gloves up just in time!',
+      'Solid parry from {F}!',
+      'Brushed aside by {F}!',
+      '{F} reads it all the way and blocks!',
+      'Hands up from {F}, clean stop!',
+      'Not getting through {F}\'s guard!',
+      '{F} absorbs that one cleanly!',
+      'High guard from {F}, shut right down!',
+      '{F} sees it coming and shuts the door!',
+      'No way through! {F} holds firm!',
+    ]);
     else if (h[31] === 2) say('guard', 'impact', ['{F} jumps over the sweep!', 'Up and over! {F} hops the sweep!', '{F} skips over it!']);
     else if (h[31] > 0) say('guard', 'impact', ['{F} ducks under it!', 'Slips it! {F} is quick!', '{F} bobs under, and it misses!']);
     else if (K === 'punch') say('blow', 'impact', ['{W} lands a jab!', 'A straight right from {W}!', 'Left hook! {F} felt that!', '{W} goes to the body!', 'Jab, jab! {W} finds the range!', '{W} connects! {dmg} damage!', 'A sharp one from {W}!', '{F} eats a right hand!', 'Uppercut! {W} catches {F} clean!', 'A body shot from {W}!'], { facts: [...momentum, ...healthFacts] });
