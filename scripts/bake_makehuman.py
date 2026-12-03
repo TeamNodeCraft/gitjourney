@@ -81,6 +81,9 @@ JOINTS += [
     ('crown', 'head____tail'),
     ('waist', 'spine04____head'),
     ('chest', 'spine02____head'),
+    # (the mouth's corners: where the lips meet, each side; the facial hair keeps clear of them)
+    ('mouth.L', 'oris03.L____tail'),
+    ('mouth.R', 'oris03.R____tail'),
 ]
 
 Q = 400

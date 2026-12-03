@@ -364,14 +364,24 @@ function buffer(pcm) {
 let voiceWorker = null, voiceReady = false, voiceFailed = false, voiceRate = 24000;
 const lines = new Map(); // text -> AudioBuffer, or 'asked'
 let wanted = null; // { text, at }: a call waiting for its line
+/** A phone or tablet: the Kokoro model (90 MB, a few hundred MB of memory, its CPU flat out
+ *  where WebGPU isn't in workers) left out; the light Rust voice says the calls. */
+const PHONE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
 function startVoice() {
   if (voiceWorker || voiceFailed) return;
+  if (PHONE) { voiceFailed = true; return; }
   try {
     voiceWorker = new Worker(new URL('./voice-worker.js', import.meta.url), { type: 'module' });
   } catch { voiceFailed = true; return; }
   voiceWorker.onmessage = (e) => {
     const m = e.data;
-    if (m.type === 'ready') { voiceReady = true; voiceRate = m.rate; }
+    if (m.type === 'ready') {
+      // (no GPU for it: on the CPU a line takes many seconds, the processor flat out the whole fight;
+      // the light Rust voice instead)
+      if (!m.gpu) { voiceFailed = true; voiceWorker.terminate(); voiceWorker = null; console.info('gitFighter: no WebGPU in workers here, so the light announcer voice'); return; }
+      voiceReady = true;
+      voiceRate = m.rate;
+    }
     else if (m.type === 'error') { voiceFailed = true; console.warn('gitFighter: the announcer voice is unavailable:', m.message); }
     else if (m.type === 'said' && ctx) {
       const b = ctx.createBuffer(1, m.pcm.length, voiceRate);

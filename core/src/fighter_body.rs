@@ -63,10 +63,17 @@ pub struct SkinVert {
     /// bend creases it (y: a FOLD_ joint, 0 none), how far along from that joint's crease it is (z,
     /// m: negative towards the body), and how far it's on the bend's inside (w, -1..1)
     pub fold: [f32; 4],
+    /// its facial hair (see fighter_mh.rs's `mh_facial_hair`): on the skin, how dense the beard's
+    /// stubble is there (x, 0..1) and the hair's colour (yzw, drawn as a texture in the shader); on a
+    /// beard's shell, how dense the beard is (x), which of its layers this is (y, 0 at the skin to
+    /// 1 at the tips), how thick it is there (z, m), and -1 (w: a shell, not skin)
+    pub hair: [f32; 4],
 }
 
 /// No flesh to speak of: no fat, no crease.
 pub const NO_FOLD: [f32; 4] = [0.0; 4];
+/// No facial hair.
+pub const NO_HAIR: [f32; 4] = [0.0; 4];
 
 /// No corrective shape.
 pub const NO_CORR: [f32; 4] = [0.0, 0.0, 0.0, -1.0];
@@ -400,7 +407,7 @@ impl SkinMeshBuilder {
             bones[i] = b as f32;
             weights[i] = x / total.max(1e-9);
         }
-        self.verts.push(SkinVert { pos: p, nor, col: [best.1[0], best.1[1], best.1[2], best.2], bones, weights, corr: NO_CORR, fold: NO_FOLD });
+        self.verts.push(SkinVert { pos: p, nor, col: [best.1[0], best.1[1], best.1[2], best.2], bones, weights, corr: NO_CORR, fold: NO_FOLD, hair: NO_HAIR });
     }
 }
 

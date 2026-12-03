@@ -58,7 +58,10 @@ async function ensureArena() {
         .then((b) => viz.set_human_base(new Uint8Array(b)))
         .catch((e) => console.warn('gitFighter: the MakeHuman bodies could not be loaded, so the procedural ones stay:', e));
       sizeCanvas();
+      // (a phone: no multisampling, drawn lite, at the screen's own pixels, not twice them)
+      viz.set_low_power?.(PHONE);
       const a = await viz.create_arena(el('gf-canvas'));
+      if (PHONE) a.set_lite?.(true);
       a.set_room(scene);
       el('gf-backend').textContent = `Drawn with wgpu on ${a.backend()}`;
       el('gf-backend').hidden = false;
@@ -78,13 +81,21 @@ async function ensureArena() {
 /** The canvas's size in CSS pixels, kept by a ResizeObserver: read every frame, clientWidth would
  *  make the browser lay the page out again whenever anything on it had changed. */
 let canvasBox = null;
+/** A phone or tablet (an iPad says it's a Mac, but has a touch screen): drawn for its GPU from the
+ *  start (see ensureArena), and its announcer the light Rust voice, not the Kokoro model. */
+const PHONE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
+/** How much of the screen's pixels the fight's drawn at (the governor's, see `govern`): a phone
+ *  at one pixel a pixel, a computer up to twice; turned down while frames are slow, back up while
+ *  they're quick. */
+let renderScale = 1;
+const baseDpr = () => (PHONE ? 1 : Math.min(window.devicePixelRatio || 1, 2));
 function sizeCanvas() {
   const c = el('gf-canvas');
   if (!canvasBox) {
     canvasBox = { w: c.clientWidth, h: c.clientHeight };
     new ResizeObserver(([e]) => { canvasBox = { w: e.contentRect.width, h: e.contentRect.height }; }).observe(c);
   }
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = baseDpr() * renderScale;
   const w = Math.max(1, Math.round(canvasBox.w * dpr)), h = Math.max(1, Math.round(canvasBox.h * dpr));
   if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
   arena?.resize(w, h, dpr);
@@ -1071,8 +1082,10 @@ function frame(now) {
 
 function frameBody(now) {
   if (!arena || !visible) return;
-  const dt = Math.min(0.1, (now - (lastT || now)) / 1000);
+  const raw = (now - (lastT || now)) / 1000;
+  const dt = Math.min(0.1, raw);
   lastT = now;
+  govern(raw);
   const problem = arena.gpu_problem();
   if (problem) { el('gf-status').textContent = `gitFighter stopped: ${problem}`; return; }
   pull();
@@ -1122,6 +1135,36 @@ function frameBody(now) {
 let shownFill = '', shownTs = NaN;
 /** Sets an element's text only if it's different (a write, even of the same text, restyles it). */
 function setText(e, t) { if (e.textContent !== t) e.textContent = t; }
+
+/** The quality governor: frames timed over a second and a half at a time; slow (under ~22 a
+ *  second), the fight's drawn at fewer pixels, then lite (no depth of field, fewer lamps, no floor
+ *  reflection); quick for a while (over ~45), back up. A frame far longer than any (the tab hidden,
+ *  a stall) isn't counted. */
+const gov = { t: 0, n: 0, good: 0 };
+const SHOW_FPS = new URLSearchParams(location.search).has('fps');
+function govern(dt) {
+  if (!arena || dt <= 0 || dt > 0.5) return;
+  gov.t += dt;
+  gov.n++;
+  if (gov.t < 1.5) return;
+  const avg = gov.t / gov.n;
+  gov.t = 0;
+  gov.n = 0;
+  // (with ?fps in the address: how it's running, in the status line, for checking on a phone)
+  if (SHOW_FPS) {
+    const st = el('gf-status');
+    st.hidden = false;
+    st.textContent = `${Math.round(1 / avg)} fps · drawn at ${Math.round(baseDpr() * renderScale * 100)}% of the screen's pixels${arena.lite?.() ? ' · lite' : ''}${PHONE ? ' · phone' : ''} · ${arena.backend?.() ?? ''}`;
+  }
+  if (avg > 1 / 22) {
+    gov.good = 0;
+    if (renderScale > 0.5) renderScale = Math.max(0.5, renderScale * 0.8);
+    else if (!arena.lite?.()) arena.set_lite?.(true);
+  } else if (avg < 1 / 45 && ++gov.good >= 3 && renderScale < 1) {
+    gov.good = 0;
+    renderScale = Math.min(1, renderScale * 1.15);
+  }
+}
 
 function kick() { if (!raf && visible && arena) { lastT = 0; raf = requestAnimationFrame(frame); } }
 

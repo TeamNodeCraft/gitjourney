@@ -106,6 +106,28 @@ fn main() {
         println!("{name}'s body: {} vertices, {} triangles, made in {:.1} ms", m.verts.len(), m.indices.len() / 3, t.elapsed().as_secs_f64() * 1e3);
     }
     println!("crowd, 6 s ({} samples) made in {:.1} ms", c.len(), t.elapsed().as_secs_f64() * 1e3);
+    // (the room's baked backdrop: made again only when its key changes; every frame would be six
+    // more passes of the room a frame)
+    for room in 0..7 {
+        g.room = room;
+        g.scene.bake_world = true;
+        let mut keys = std::collections::HashSet::new();
+        let mut changes = 0;
+        let mut last = 0;
+        g.seek(0);
+        g.playing = true;
+        for _ in 0..600 {
+            g.advance(1.0 / 60.0);
+            g.build(16.0 / 9.0);
+            if g.scene.world_key != last {
+                changes += 1;
+                last = g.scene.world_key;
+            }
+            keys.insert(g.scene.world_key);
+        }
+        println!("room {room}: backdrop baked {changes} times in 600 frames ({} keys)", keys.len());
+    }
+    g.scene.bake_world = false;
     println!("frames:");
     g.intro = true;
     g.intro_t = 0.0;

@@ -1438,6 +1438,10 @@ pub struct Scene {
     /// whether the room's still, far scenery goes to `world` (to be baked into a skybox, as the
     /// renderer asks) instead of being drawn with the rest
     pub bake_world: bool,
+    /// drawn for a phone or a slow GPU (the page decides, see www/fighter.js): no depth of field, the
+    /// room's lamps two at most (each skin and surface pixel lit by each), no reflection of the
+    /// fighters in the floor (each body drawn once, not twice)
+    pub lite: bool,
     /// the room's still, far scenery (opaque, by mesh: `world_ranges`), the same every frame in a
     /// room: what the skybox is baked from, from WORLD_AT, in `world_env`'s light; `world_key`
     /// changes when it does (0: none); `world_gain` dims it as the room's light is dimmed
@@ -6008,7 +6012,7 @@ impl Game {
         let sc_ = &mut self.scene;
         sc_.vp = mul(&persp(fov, asp, 0.1, 200.0), &view);
         sc_.eye = eye;
-        sc_.dof = dof;
+        sc_.dof = if sc_.lite { [0.0; 4] } else { dof };
         // (the intro's cross-fades: the last frame of a shot kept, faded out over the next)
         sc_.fade = if self.intro && !arena {
             let (held, last) = intro_fade(self.intro_t, self.last_dt);
@@ -6174,7 +6178,9 @@ impl Game {
             }
             let o = Opts { jiggle, ..o };
             draw_fighter(sc_, k, &spots[k], &rpose[k], &o, &self.looks[k]);
-            draw_fighter(sc_, k, &spots[k], &rpose[k], &Opts { mirror: true, ..o }, &self.looks[k]);
+            if !sc_.lite {
+                draw_fighter(sc_, k, &spots[k], &rpose[k], &Opts { mirror: true, ..o }, &self.looks[k]);
+            }
         }
         // the cloth and the hair: simulated in the world from the bones as posed, then drawn
         if sc_.bones.len() < BONE_TOTAL {
@@ -6452,6 +6458,18 @@ impl Game {
             }
             None => [0.0; 4],
         };
+        if sc_.lite {
+            // (two of the room's lamps, its brightest, and the spotlight (the last) if it's on; the
+            // rest off: every lit pixel runs through each lamp)
+            let mut order: Vec<usize> = (0..7).filter(|&i| sc_.env.light_cols[i][3] > 0.0001).collect();
+            order.sort_by(|&a, &b| {
+                let lum = |i: usize| { let c = sc_.env.light_cols[i]; (c[0] + c[1] + c[2]) * c[3] };
+                lum(b).total_cmp(&lum(a))
+            });
+            for &i in order.iter().skip(2) {
+                sc_.env.light_cols[i][3] = 0.0;
+            }
+        }
         sc_.finish();
     }
 }
@@ -8643,6 +8661,45 @@ mod tests {
                 assert!(s.rest[0][0] < 0.05, "style {style}: a root at {:?}", s.rest[0]);
                 let fall = sub(*s.rest.last().unwrap(), s.rest[0]);
                 assert!(fall[0] < 0.02, "style {style}: falling forward {fall:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn facial_hair_leaves_the_mouth_clear() {
+        with_makehuman();
+        let mh = MH_BODY.with(|b| b.borrow().clone()).unwrap();
+        for name in ["Ann Lee", "Mia Chen", "Priya Nair", "Omar Haddad", "Ken Ito"] {
+            for facial in 1..=4u8 {
+                let mut look = look_for(name, 0);
+                (look.robot, look.agent, look.elite, look.facial) = (false, false, false, facial);
+                let m = human_mesh(&look);
+                let inv = invert(&bind_pose_of(&look)[B_HEAD]);
+                let lips: Vec<V3> = (0..mh.n_body.min(m.verts.len())).filter(|&i| mh.marks[i] & 1 != 0).map(|i| world(&inv, m.verts[i].pos)).collect();
+                let (top, bot) = (lips.iter().map(|q| q[1]).fold(f32::MIN, f32::max), lips.iter().map(|q| q[1]).fold(f32::MAX, f32::min));
+                let front = lips.iter().map(|q| q[0]).fold(f32::MIN, f32::max);
+                let corner = mh_skin(&mh, &look, &bind_pose_of(&look)).5.expect("the mouth's corners baked");
+                assert!(corner > 0.016 && corner < 0.035, "{name}: the mouth's corners found ({corner})");
+                // (where each hair grows from: the shells' layer at the skin; the layers out from it
+                // may overhang the lips, as a moustache does)
+                let shells: Vec<V3> = m.verts.iter().filter(|v| v.hair[3] < -0.5 && v.hair[1] == 0.0).map(|v| world(&inv, v.pos)).collect();
+                if facial == 1 {
+                    assert!(shells.is_empty(), "{name}: stubble is a texture, no geometry");
+                    assert!(m.verts.iter().any(|v| v.hair[0] > 0.3), "{name}: stubble on the skin");
+                    continue;
+                }
+                assert!(shells.len() > 50, "{name} style {facial}: a beard to speak of ({})", shells.len());
+                // (nothing over the lips: inside their outline, an oval from corner to corner and
+                // from the top lip to the bottom, in front of the mouth)
+                let mid = (top + bot) * 0.5;
+                let over = shells
+                    .iter()
+                    .filter(|q| {
+                        let e = [(q[1] - mid) / ((top - bot) * 0.5), q[2] / corner];
+                        e[0] * e[0] + e[1] * e[1] < 0.95 && q[0] > front - 0.02
+                    })
+                    .count();
+                assert_eq!(over, 0, "{name} style {facial}: {over} hairs over the mouth");
             }
         }
     }

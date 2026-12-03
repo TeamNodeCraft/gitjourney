@@ -498,7 +498,7 @@ fn draw_cloth(s: &mut Scene, k: usize, cloth: &Cloth, spot: &Spot, glow: f32) {
                 // (the normal into the fighter's space too: turned back, and flipped if they are)
                 let u = &unplace;
                 let ln = norm([u[0] * nrm[0] + u[4] * nrm[1] + u[8] * nrm[2], u[1] * nrm[0] + u[5] * nrm[1] + u[9] * nrm[2], u[2] * nrm[0] + u[6] * nrm[1] + u[10] * nrm[2]]);
-                verts.push(SkinVert { pos: lp, nor: ln, col: [sh.col[0], sh.col[1], sh.col[2], sh.mat], bones: [IDENTITY_BONE as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0], corr: NO_CORR, fold: NO_FOLD });
+                verts.push(SkinVert { pos: lp, nor: ln, col: [sh.col[0], sh.col[1], sh.col[2], sh.mat], bones: [IDENTITY_BONE as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0], corr: NO_CORR, fold: NO_FOLD, hair: NO_HAIR });
             }
         }
         let cols = if sh.ring { sh.w } else { sh.w - 1 };

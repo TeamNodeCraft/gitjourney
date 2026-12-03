@@ -101,7 +101,9 @@ const MJ_NECK: usize = 16;
 const MJ_HEAD: usize = 17;
 const MJ_CROWN: usize = 18;
 const MJ_WAIST: usize = 19;
-const MH_JOINTS: usize = 21;
+/// the mouth's corners, where the lips meet (in files baked with them: 23 joints, not 21)
+const MJ_MOUTH: [usize; 2] = [21, 22];
+const MH_JOINTS: usize = 23;
 
 thread_local! {
     static MH_BODY: std::cell::RefCell<Option<std::rc::Rc<MhBody>>> = const { std::cell::RefCell::new(None) };
@@ -613,7 +615,7 @@ fn parse_mh(b: &[u8]) -> Result<MhBody, String> {
         *v = u32::from_le_bytes(take(4)?.try_into().unwrap());
     }
     let [version, nv, nt, ntargets, nj] = u32s.map(|v| v as usize);
-    if !matches!(version, 2..=4) || nj != MH_JOINTS || nv == 0 || nv > 65535 {
+    if !matches!(version, 2..=4) || !(nj == MH_JOINTS || nj == 21) || nv == 0 || nv > 65535 {
         return Err(format!("an unexpected body file (version {version}, {nv} vertices, {nj} joints)"));
     }
     let f32s = |s: &[u8]| -> Vec<f32> { s.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
@@ -977,7 +979,7 @@ fn has_cc0_gi() -> bool {
 type Mouth = (Vec<SkinVert>, Vec<u32>);
 type GiProxies = Vec<(Vec<SkinVert>, Vec<u32>)>;
 
-fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<u32>, V3, Mouth, GiProxies) {
+fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<u32>, V3, Mouth, GiProxies, Option<f32>) {
     // their body, from MakeHuman's sliders: its targets mixed in, the vertices and the joints
     let mix = mh_mix(mh, &look.body);
     let mut verts = mh.verts.clone();
@@ -1079,7 +1081,7 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
                     pos = add3(pos, mul3(fit_of(bs[k] as usize).apply(p), ws[k] as f32 / 255.0));
                 }
             }
-            SkinVert { pos, nor: [0.0; 3], col: [0.0; 4], bones: bs.map(|b| b as f32), weights: ws.map(|w| w as f32 / 255.0), corr: NO_CORR, fold: [fat[i], 0.0, 0.0, 0.0] }
+            SkinVert { pos, nor: [0.0; 3], col: [0.0; 4], bones: bs.map(|b| b as f32), weights: ws.map(|w| w as f32 / 255.0), corr: NO_CORR, fold: [fat[i], 0.0, 0.0, 0.0], hair: NO_HAIR }
         })
         .collect();
 
@@ -1449,6 +1451,7 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
                     corr: NO_CORR,
                     // (the cloth over the body moves with its flesh: its fat, the body's under it)
                     fold: [(0..3).map(|m| fat[r[m] as usize] * w[m]).sum::<f32>().max(0.0), 0.0, 0.0, 0.0],
+                    hair: NO_HAIR,
                 });
             }
             let mut pidx: Vec<u32> = Vec::with_capacity(px.tris.len() * 3);
@@ -1566,7 +1569,7 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
                     c = c.map(|v| (v * 1.9).min(0.8));
                 }
             }
-            mouth.0.push(SkinVert { pos, nor: [0.0; 3], col: [c[0], c[1], c[2], M_SKIN], bones: [bone as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0], corr: NO_CORR, fold: NO_FOLD });
+            mouth.0.push(SkinVert { pos, nor: [0.0; 3], col: [c[0], c[1], c[2], M_SKIN], bones: [bone as f32, 0.0, 0.0, 0.0], weights: [1.0, 0.0, 0.0, 0.0], corr: NO_CORR, fold: NO_FOLD, hair: NO_HAIR });
         }
         for t in &px.tris {
             let [a, b, c] = t.map(|i| first as usize + i as usize);
@@ -1583,7 +1586,12 @@ fn mh_skin(mh: &MhBody, look: &Look, bind: &[M4; BONES]) -> (Vec<SkinVert>, Vec<
     }
     // (the anchors, no part of the skin)
     out.truncate(mh.n_body);
-    (out, indices, neck, mouth, gi_proxies)
+    // (how far out the mouth's corners are, in the head's frame, where the file has them)
+    let corner = (joints.len() > MJ_MOUTH[1]).then(|| {
+        let head_inv = invert(&bind[B_HEAD]);
+        MJ_MOUTH.iter().map(|&j| world(&head_inv, fit_of(B_HEAD).apply(joint(j)))[2].abs()).sum::<f32>() * 0.5
+    });
+    (out, indices, neck, mouth, gi_proxies, corner)
 }
 
 /// Corrective blend shapes, as a rig's are: how the skin moves as a joint bends, beyond what its
@@ -1775,6 +1783,158 @@ struct Garment {
 /// Generates realistic, layered 3D sculpted hair directly onto MakeHuman's fitted skull:
 /// a snug hairline cap derived from the scalp vertices plus style-specific tapered 3D hair locks
 /// with root-to-tip shading (darker at the roots, brighter sheen along the locks) for all 9 styles.
+/// The old facial hair, shapes placed for the procedural head (see `mh_facial_hair`): off.
+const MH_BLOB_BEARDS: bool = false;
+
+/// Facial hair made from the face itself, wherever its features are (`look.facial`: 1 stubble, 2 a
+/// full beard, 3 a moustache, 4 a moustache and goatee). The mouth is found from its lips (MakeHuman's
+/// lip vertices, `marks`): their top and bottom, their corners, how far forward. Each style is a
+/// region of the face's skin by them, its edges soft: the full beard in front of the ears, below a
+/// cheek line rising to them, down under the chin to the throat; the moustache a band from the
+/// upper lip up to under the nose, out past the corners; the goatee from under the lower lip over
+/// the chin; and never over the lips or the mouth's opening. As real games' facial hair is at
+/// this cost: stubble a texture, the skin's own (each skin vertex's density, `SkinVert::hair`, the
+/// shader's dots of the hair's colour), and under a beard its shadow; the beards themselves
+/// shells, layers of the face's own triangles in the region set out along their normals, each
+/// layer's hairs the ones that reach it (the shader keeps a pixel where a hair grows that long),
+/// skinned as the skin under them, so they move with the jaw.
+fn mh_facial_hair(out: &mut SkinMeshBuilder, bare: usize, indices: &[u32], marks: &[u8], look: &Look, bind: &[M4; BONES], mouth_corner: Option<f32>) {
+    let style = if look.agent { 0 } else { look.facial };
+    if style == 0 {
+        return;
+    }
+    let head_inv = invert(&bind[B_HEAD]);
+    let q_of = |v: &SkinVert| world(&head_inv, v.pos);
+    // (the mouth, by its lips)
+    let lips: Vec<V3> = (0..bare.min(marks.len())).filter(|&i| marks[i] & 1 != 0).map(|i| q_of(&out.verts[i])).collect();
+    if lips.len() < 8 {
+        return;
+    }
+    let top = lips.iter().map(|q| q[1]).fold(f32::MIN, f32::max);
+    let bot = lips.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
+    let front = lips.iter().map(|q| q[0]).fold(f32::MIN, f32::max);
+    // (the corners: MakeHuman's lip marks are the lips' middle only; the corners are the skin the
+    // mouth's corners move (B_MOUTH), at the lips' height, in front)
+    let middle = lips.iter().map(|q| q[2].abs()).fold(0f32, f32::max);
+    let corner = mouth_corner.unwrap_or(middle * 2.6).max(middle);
+    let mid = (top + bot) * 0.5;
+    let on_head = |v: &SkinVert| (0..4).filter(|&k| matches!(v.bones[k] as usize, B_HEAD | B_JAW | B_NECK) || B_MOUTH.contains(&(v.bones[k] as usize)) || B_BROW.contains(&(v.bones[k] as usize))).map(|k| v.weights[k]).sum::<f32>();
+    // (the chin's lowest point, in front)
+    let chin = (0..bare)
+        .map(|i| &out.verts[i])
+        .filter(|v| on_head(v) > 0.7 && v.col[3].floor() as i32 == M_SKIN as i32)
+        .map(q_of)
+        .filter(|q| q[0] > front - 0.035 && q[2].abs() < 0.025)
+        .map(|q| q[1])
+        .fold(f32::MAX, f32::min);
+    let soft = |d: f32, w: f32| ((d / w) * 0.5 + 0.5).clamp(0.0, 1.0);
+    // (each skin vertex's density for each region: positive inside, its edge soft over `w`)
+    let beard = |q: V3| -> f32 {
+        // (in front of the ears; below the cheek line, which rises from the moustache to them)
+        let back = soft(q[0] - (-0.03), 0.012);
+        let rise = ((front - 0.02 - q[0]) / 0.075).clamp(0.0, 1.0);
+        let cheek = soft(top + 0.016 + 0.05 * rise - q[1], 0.01);
+        // (down under the chin to the throat, no further)
+        let throat = soft(q[1] - (chin - 0.06), 0.015);
+        back * cheek * throat
+    };
+    let moustache = |q: V3| -> f32 {
+        // (across the upper lip, from just above it to below the nostrils, out to the corners and
+        // a little down past them, as a moustache grows; not up under the nose)
+        let w = (q[2].abs() / (corner + 1e-3)).clamp(0.0, 1.4);
+        let droop = 0.006 * (w - 0.7).max(0.0) / 0.7;
+        let above = soft(q[1] - (top + 0.001 - droop), 0.0025);
+        let under_nose = soft(top + 0.0135 - 0.003 * w - q[1], 0.003);
+        let wide = soft(corner + 0.007 - q[2].abs(), 0.004);
+        let forward = soft(q[0] - (front - 0.04), 0.008);
+        above * under_nose * wide * forward
+    };
+    let goatee = |q: V3| -> f32 {
+        let below = soft(bot - 0.004 - q[1], 0.003);
+        let over_chin = soft(q[1] - (chin - 0.012), 0.006);
+        let narrow = soft(corner * 0.8 + 0.25 * (bot - q[1]).max(0.0) - q[2].abs(), 0.006);
+        let forward = soft(q[0] - (front - 0.05), 0.01);
+        below * over_chin * narrow * forward
+    };
+    // (the mouth kept clear: the lips, and an ellipse round them a little larger)
+    let clear = |i: usize, q: V3| -> f32 {
+        if i < marks.len() && marks[i] & 1 != 0 {
+            return 0.0;
+        }
+        let e = [(q[1] - mid) / ((top - bot) * 0.5 + 0.0035), q[2] / (corner + 0.0035)];
+        let inside = (e[0] * e[0] + e[1] * e[1]).sqrt();
+        // (none inside it; past it, soft)
+        if q[0] > front - 0.03 { if inside < 1.0 { 0.0 } else { soft(inside - 1.2, 0.3) } } else { 1.0 }
+    };
+    let col = look.hair;
+    let mut shell = vec![0.0f32; bare];
+    let mut thick = vec![0.0f32; bare];
+    for i in 0..bare {
+        let v = &out.verts[i];
+        if v.col[3].floor() as i32 != M_SKIN as i32 || on_head(v) < 0.5 {
+            continue;
+        }
+        let q = q_of(v);
+        let c = clear(i, q);
+        let (b, m, g) = (beard(q) * c, moustache(q) * c, goatee(q) * c);
+        // (the stubble on the skin, and the hair's own colour for it)
+        let (stubble, s) = match style {
+            1 => (b * 0.75, 0.0),
+            // (under a beard, its shadow: lighter than the beard, skin showing between its hairs)
+            2 => (b.max(m) * 0.7, b.max(m)),
+            3 => ((m * 0.9).max(b * 0.3), m),
+            _ => ((m.max(g) * 0.9).max(b * 0.3), m.max(g)),
+        };
+        out.verts[i].hair = [stubble, col[0], col[1], col[2]];
+        shell[i] = s;
+        // (how thick: a beard fuller towards the chin, a moustache close)
+        thick[i] = match style {
+            2 => 0.006 + 0.011 * ((top - q[1]) / (top - chin + 1e-3)).clamp(0.0, 1.0),
+            3 => 0.0055,
+            _ => if q[1] > top { 0.0055 } else { 0.01 },
+        };
+    }
+    if style == 1 {
+        return;
+    }
+    // the shells: the skin's triangles in the beard, set out in layers along their normals
+    const LAYERS: usize = 4;
+    let tris: Vec<[u32; 3]> = indices
+        .chunks_exact(3)
+        .map(|t| [t[0], t[1], t[2]])
+        .filter(|t| t.iter().all(|&i| (i as usize) < bare && shell[i as usize] > 0.02))
+        .collect();
+    let mut at = vec![u32::MAX; bare];
+    let mut used: Vec<usize> = Vec::new();
+    for t in &tris {
+        for &i in t {
+            if at[i as usize] == u32::MAX {
+                at[i as usize] = used.len() as u32;
+                used.push(i as usize);
+            }
+        }
+    }
+    for layer in 0..LAYERS {
+        let t = layer as f32 / (LAYERS - 1) as f32;
+        let first = out.verts.len() as u32;
+        for &i in &used {
+            let v = out.verts[i];
+            let lift = 0.0006 + thick[i] * t;
+            out.verts.push(SkinVert {
+                pos: add3(v.pos, mul3(v.nor, lift)),
+                // (the hair's own colour; a little shade at the roots, no more: darkened
+                // further, a beard is a black shape on the face)
+                col: [col[0], col[1], col[2], M_HAIR + 0.5 * (0.12 * (1.0 - t))],
+                hair: [shell[i], t, thick[i], -1.0],
+                ..v
+            });
+        }
+        for tri in &tris {
+            out.indices.extend(tri.iter().map(|&i| first + at[i as usize]));
+        }
+    }
+}
+
 fn mh_generate_hair(
     out: &mut SkinMeshBuilder,
     skin: &[SkinVert],
@@ -1849,6 +2009,7 @@ fn mh_generate_hair(
             weights: head_weights,
             corr: NO_CORR,
             fold: NO_FOLD,
+            hair: NO_HAIR,
         });
     }
     for t in indices.chunks(3) {
@@ -1908,6 +2069,7 @@ fn mh_generate_hair(
                     weights: head_weights,
                     corr: NO_CORR,
                     fold: NO_FOLD,
+                    hair: NO_HAIR,
                 });
             }
         }
@@ -2353,7 +2515,7 @@ fn mh_mouth(verts: &mut Vec<SkinVert>, indices: &mut Vec<u32>, marks: &[u8], bar
         } else {
             ([B_HEAD as f32, B_JAW as f32, 0.0, 0.0], [1.0 - jaw, jaw, 0.0, 0.0])
         };
-        verts.push(SkinVert { pos: to_rig(q), nor: dir(n), col: [col[0], col[1], col[2], M_SKIN + 0.5 * (1.0 - ao).clamp(0.0, 0.98)], bones, weights, corr: NO_CORR, fold: NO_FOLD });
+        verts.push(SkinVert { pos: to_rig(q), nor: dir(n), col: [col[0], col[1], col[2], M_SKIN + 0.5 * (1.0 - ao).clamp(0.0, 0.98)], bones, weights, corr: NO_CORR, fold: NO_FOLD, hair: NO_HAIR });
         (verts.len() - 1) as u32
     };
     let quad = |indices: &mut Vec<u32>, a: u32, b: u32, c: u32, d: u32| indices.extend_from_slice(&[a, b, c, a, c, d]);
@@ -2500,7 +2662,7 @@ fn fold_shapes(verts: &mut [SkinVert], bind: &[M4; BONES]) {
 }
 
 fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], hair: Parts, prim: &dyn Fn((usize, Shape, V3, f32)) -> Prim) -> SkinMesh {
-    let (mut skin, indices, neck, mouth, mut gi_proxies) = mh_skin(mh, look, bind);
+    let (mut skin, indices, neck, mouth, mut gi_proxies, mouth_corner) = mh_skin(mh, look, bind);
     corrective_shapes(&mut skin, bind);
     fold_shapes(&mut skin, bind);
     for (gv, _) in &mut gi_proxies {
@@ -2691,6 +2853,9 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
             _ => false,
         })
         .collect();
+    // (made the old way, from shapes placed for the procedural head, they missed the mouth on
+    // MakeHuman's faces: the facial hair's made from the face itself now, `mh_facial_hair`)
+    let facial_hair: Vec<(usize, Shape, V3, f32)> = if MH_BLOB_BEARDS { facial_hair } else { Vec::new() };
     if !facial_hair.is_empty() {
         let fit = |p: V3| [0, 1, 2].map(|i| sc[i] + (p[i] - sc[i]) * k[i]);
         let parts = facial_hair.into_iter().map(|(bone, sh, col, m)| {
@@ -2707,8 +2872,8 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
         over.push(Section { prims: parts.collect(), cuts: Vec::new(), cell: 0.007, soft: 0.015 });
     }
 
-    // (stubble: the jaw and chin, darkened with the hair's colour)
-    if look.facial == 1 && !look.agent {
+    // (stubble: the jaw and chin, darkened with the hair's colour; the old way, see `mh_facial_hair`)
+    if MH_BLOB_BEARDS && look.facial == 1 && !look.agent {
         for v in skin.iter_mut() {
             let q = world(&head_inv, v.pos);
             let e = [(q[0] - 0.025) / 0.0785, (q[1] + 0.08) / 0.0525, q[2] / 0.076];
@@ -3104,6 +3269,7 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
                         weights: src.weights,
                         corr: src.corr,
                         fold: src.fold,
+                        hair: src.hair,
                     });
                 }
             }
@@ -3437,6 +3603,7 @@ fn mh_mesh(mh: &MhBody, look: &Look, bind: &[M4; BONES], bind_inv: [M4; BONES], 
     // Generate realistic 3D sculpted scalp hair locks for all 9 styles directly on the fitted skull
     let skin_snap: Vec<SkinVert> = out.verts[..bare].to_vec();
     mh_generate_hair(&mut out, &skin_snap, &indices, look, bind, &head_inv, k);
+    mh_facial_hair(&mut out, bare, &indices, &mh.marks, look, bind, mouth_corner);
 
     // Real SDF-meshed seamless footwear on B_FOOT[0..2] for shod outfits: organically blends heel
     // counter, midfoot arch, sloped vamp, rounded toe box, padded collar, and flat sole into one

@@ -118,6 +118,9 @@ struct VO {
     @location(5) bn: vec3<f32>,
     /// (ambient occlusion baked into a body's vertex: 1 open, 0 closed in)
     @location(6) ao: f32,
+    /// (facial hair: on skin, the stubble's density and the hair's colour; on a beard's shell, its
+    /// density, layer and thickness; see core's SkinVert)
+    @location(7) hair: vec4<f32>,
 };
 
 @vertex
@@ -143,6 +146,7 @@ fn vs(i: VI) -> VO {
     o.l = pos;
     o.bn = i.nor;
     o.ao = 1.0;
+    o.hair = vec4<f32>(0.0);
     return o;
 }
 
@@ -167,6 +171,7 @@ struct SI {
     @location(10) p: vec4<f32>,
     @location(11) corr: vec4<f32>,
     @location(12) fold: vec4<f32>,
+    @location(13) hair: vec4<f32>,
 };
 
 @vertex
@@ -269,6 +274,7 @@ fn vs_skin(i: SI) -> VO {
     // (the bind pose's position and normal: the pattern stays on the cloth as it moves)
     o.l = i.pos;
     o.bn = i.nor;
+    o.hair = i.hair;
     return o;
 }
 
@@ -795,7 +801,41 @@ fn shade(i: VO) -> vec4<f32> {
         ao *= 1.0 - 0.06 * max(-weave, 0.0) * fine;
     }
     var c: vec3<f32>;
-    if (mode > 7.5 && mode < 8.5) {
+    if (mode > 7.5 && mode < 8.5 && i.hair.w < -0.5) {
+        // a beard's shell (shell texturing): each hair a ~1 mm cell of the skin under it, found from
+        // this layer's height back down its normal; drawn on this layer if it grows this long. The
+        // layer at the skin solid where the beard's dense, so the skin doesn't show through it
+        let t = i.hair.y;
+        let root = i.l - normalize(i.bn) * (t * i.hair.z);
+        let cell = floor(root * 900.0);
+        let h1 = fract(sin(dot(cell, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453);
+        let h2 = fract(sin(dot(cell, vec3<f32>(269.5, 183.3, 246.1))) * 43758.5453);
+        // (no layer forced solid: the skin, its stubble, shows between the hairs, as in a real beard)
+        let grows = h1 < 0.08 + 0.72 * i.hair.x;
+        let long = h2 * (0.55 + 0.6 * i.hair.x) + 0.25 > t;
+        if (!(grows && long)) {
+            discard;
+        }
+        // lit as hair is (Marschner's lobes, as real-time hair approximates them): the colour a
+        // beard shows is its fibres' after light has scattered between many of them, brighter and
+        // more saturated than one fibre's (left out, hair reads black); its diffuse wrapping round;
+        // light through it glowing when it's backlit; a white highlight off the fibres' surface and
+        // a broader one tinted by them. Each hair its own tone, now and then a lighter or a grey one
+        let h3 = fract(sin(dot(cell, vec3<f32>(419.2, 371.9, 168.3))) * 43758.5453);
+        var fibre = albedo * (0.8 + 0.4 * h3);
+        if (h3 > 0.94) { fibre = mix(fibre, vec3<f32>(0.32, 0.31, 0.3), 0.6); }
+        let ms = pow(max(fibre, vec3<f32>(0.004)), vec3<f32>(0.72)) * (0.88 + 0.12 * t);
+        let hao = mix(1.0, ao, 0.5);
+        c = pbr(i.w, n, v, ms, 0.7, 0.0, 0.04, hao, 0.6);
+        let l = u.key_dir.xyz;
+        c += u.key.rgb * ms * pow(max(dot(-l, v), 0.0), 3.0) * 0.55 * (0.35 + 0.65 * t) * hao;
+        let along = normalize(vec3<f32>(0.0, -1.0, 0.0) - n * -n.y + vec3<f32>(0.0001, 0.0, 0.0));
+        let hk = normalize(l + v);
+        let th1 = dot(along, hk) - 0.08;
+        let th2 = dot(along, hk) + 0.12;
+        c += u.key.rgb * (pow(sqrt(max(1.0 - th1 * th1, 0.0)), 70.0) * 0.22 + pow(sqrt(max(1.0 - th2 * th2, 0.0)), 18.0) * 0.3 * ms * 3.0) * hao * (0.4 + 0.6 * t);
+        albedo = ms;
+    } else if (mode > 7.5 && mode < 8.5) {
         // hair: fine multi-frequency strands down its fall, subtle strand micro-normal, and Kajiya-Kay sheen
         let ang = atan2(i.l.z, i.l.x);
         let streak = noise(vec2<f32>(ang * 64.0 + i.l.y * 4.0, i.l.y * 7.0)) * 0.55
@@ -813,6 +853,14 @@ fn shade(i: VO) -> vec4<f32> {
         // skin: matte, with natural micro-texture and subtle warm subsurface scattering
         let pores = noise(i.l.xy * 260.0 + i.l.zz * 190.0);
         let skin_n = normalize(n + (vec3<f32>(noise(i.l.xy * 180.0), noise(i.l.yz * 180.0), noise(i.l.zx * 180.0)) - 0.5) * 0.06);
+        if (i.hair.x > 0.002) {
+            // stubble, the skin's own texture: a shadow of the hair's colour, and its follicles,
+            // fine dots of it, the denser the more of them
+            let f = noise(i.l.xy * 1500.0 + i.l.zz * 1100.0) * 0.6 + noise(i.l.yz * 2300.0 + i.l.xx * 900.0) * 0.4;
+            let dots = smoothstep(0.52 - 0.12 * i.hair.x, 0.72, f);
+            let k = clamp(i.hair.x * (0.3 + 0.7 * dots), 0.0, 1.0);
+            albedo = mix(albedo, i.hair.yzw * 0.5, k * 0.85);
+        }
         c = skin(i.w, skin_n, v, albedo, ao, pores);
     } else if (mode > 6.5 && mode < 7.5) {
         // metal: its colour is its reflection; finer polish the shinier, brushed and scuffed
@@ -1488,6 +1536,14 @@ fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     })
 }
 
+/// Before an arena's made: whether it's for a phone or a slow GPU (no multisampling, and the
+/// scene drawn lite: see `Arena::set_lite`). The page decides (www/fighter.js).
+#[wasm_bindgen]
+pub fn set_low_power(on: bool) {
+    LOW_POWER.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+static LOW_POWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Sets up wgpu on `canvas` (WebGPU, else WebGL2) and returns an Arena.
 #[wasm_bindgen]
 pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, JsValue> {
@@ -1538,7 +1594,7 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
     let depth_format = wgpu::TextureFormat::Depth24Plus;
     let samples = {
         let ok = |f: wgpu::TextureFormat| adapter.get_texture_format_features(f).flags.sample_count_supported(4);
-        if ok(format) && ok(depth_format) { 4 } else { 1 }
+        if ok(format) && ok(depth_format) && !LOW_POWER.load(std::sync::atomic::Ordering::Relaxed) { 4 } else { 1 }
     };
 
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gitFighter"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
@@ -1637,7 +1693,7 @@ pub async fn create_arena(canvas: web_sys::HtmlCanvasElement) -> Result<Arena, J
     });
     let bones_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("bones"), layout: &bones_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: bones.as_entire_binding() }] });
     let skin_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("skin"), bind_group_layouts: &[&layout, &bones_layout], push_constant_ranges: &[] });
-    let skin_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 11 => Float32x4, 12 => Float32x4];
+    let skin_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 11 => Float32x4, 12 => Float32x4, 13 => Float32x4];
     let skin_part_attrs = wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4];
     let skin_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("skin"),
@@ -1919,6 +1975,14 @@ impl Arena {
             r#"{{"age":{},"gender":{},"muscle":{},"weight":{},"height":{},"african":{},"asian":{},"caucasian":{}}}"#,
             b.age, b.gender, b.muscle, b.weight, b.height, b.african, b.asian, b.caucasian
         )
+    }
+    /// Drawn lite (a phone, a slow GPU): no depth of field, two of the room's lamps, no reflection
+    /// of the fighters in the floor. The page turns it on when frames are slow.
+    pub fn set_lite(&mut self, on: bool) {
+        self.game.scene.lite = on;
+    }
+    pub fn lite(&self) -> bool {
+        self.game.scene.lite
     }
     /// The room: an index into `rooms()`.
     pub fn set_room(&mut self, i: u32) {
